@@ -26,6 +26,7 @@ import Anneal.MirCorrespondence.ProfileV2RefMachine
 import Anneal.MirCorrespondence.ProfileV2Correspondence
 import Anneal.MirCorrespondence.ProfileV2Witnesses
 import Anneal.MirCorrespondence.ProfileV2EdgeWitnesses
+import Anneal.MirCorrespondence.ProfileV2ExtendedCodecs
 import Anneal.MirCorrespondence.ProfileV2Canaries
 import Anneal.MirCorrespondence.ProfileV2PosCanaries
 import Anneal.MirCorrespondence.ProfileV2PosCanariesC1

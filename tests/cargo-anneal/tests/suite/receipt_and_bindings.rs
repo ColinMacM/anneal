@@ -183,7 +183,7 @@ fn check_provenance_and_toolchain(ok: &anneal_testkit::VerifySuccessReceipt) {
         assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{sha_field}");
     }
     assert_eq!(minirust["files"].as_object().unwrap().len(), 30);
-    assert_eq!(prov["correspondence_proofs"].as_object().unwrap().len(), 55);
+    assert_eq!(prov["correspondence_proofs"].as_object().unwrap().len(), 56);
     for proof_key in [
         "correspondence/Anneal/MiniRustProof.lean",
         "correspondence/Anneal/MirCorrespondence/InitAndSim.lean",
