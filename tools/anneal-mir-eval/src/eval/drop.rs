@@ -333,7 +333,9 @@ impl DropCtx<'_, '_> {
                             AllocCtx { m: self.m, e: self.e }.read_box(true, pt, sp)?;
                         Val::BoxPtr { ptr, len }
                     }
-                    Ty::Vec { .. } => return Err(unsup("dropping &mut Vec<T> handle is deferred")),
+                    Ty::Vec { elem } => {
+                        AllocCtx { m: self.m, e: self.e }.read_vec(true, elem, sp)?.to_val()
+                    }
                     _ => return Err(unsup("drop handle ref requires Vec or Box pointee")),
                 };
                 let aid = sp.alloc_id.ok_or_else(|| ud("drop handle ref lacks prov"))?;

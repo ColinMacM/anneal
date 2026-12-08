@@ -6,7 +6,7 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-//! Heap allocation contracts (`Box`, recursive drop glue) and
+//! Heap allocation contracts (`Box`, `Vec`, and recursive drop glue) and
 //! `CastKind::BoxAsRef` aligned with `Trusted.MirSemantics.AllocContracts` and
 //! `Trusted.MirSemantics.Step`.
 //!
@@ -18,17 +18,21 @@ use alloc::{boxed::Box, rc::Rc, vec, vec::Vec};
 
 use super::{core_ops_mem::CoreCallOutcome, core_ops_pure::INVALID_CORE_CALL_SIG};
 use crate::{
-    ir::{CoreCallOp as Op, Mutability as Mut, StructTy, Ty},
+    ir::{CoreCallOp as Op, IntWidth, Mutability as Mut, StructTy, Ty},
     memory::{
-        ISIZE_MAX_BYTES, MAX_HOST_DECODE_NODES, MemPlace, MemoryState, TargetEndian,
-        box_pointee_valid_in_mem, dangling_aligned, encode_val, layout_of_ty, load_indirect,
-        load_indirect_with_budget, owned_heap_buf_valid_in_mem, rec_resolve_v2, ref_valid_in_mem,
+        ISIZE_MAX_BYTES, LayoutData, MAX_HOST_ALLOC_BYTES, MAX_HOST_DECODE_NODES, MemPlace,
+        MemoryState, TargetEndian, box_pointee_valid_in_mem, dangling_aligned, encode_val,
+        heap_buf_valid_in_mem, layout_of_ty, load_indirect, load_indirect_with_budget,
+        owned_heap_buf_valid_in_mem, ptr_add_in_mem, rec_resolve_v2, ref_valid_in_mem,
+        store_indirect,
     },
     value::{
         AllocByte, FaultDetail, PtrVal, Val, check_val, is_owned_data_ty_v2,
         is_supported_v2_data_ty, ty_needs_drop_v2,
     },
 };
+
+const U64_BOUND: u128 = 1u128 << 64;
 
 type Res<T> = Result<T, FaultDetail>;
 fn sig() -> FaultDetail {
@@ -45,6 +49,112 @@ fn req(ok: bool) -> Res<()> {
 }
 fn box_inner(pt: &Ty) -> &Ty {
     if let Ty::Slice { elem } = pt { elem } else { pt }
+}
+fn usize_arg(ty: &Ty, val: &Val) -> Res<u64> {
+    match (ty, val) {
+        (t, Val::Scalar(sv)) if t.is_usize() => Ok((sv.bits & IntWidth::Isize.mask()) as u64),
+        _ => Err(sig()),
+    }
+}
+fn unit_out(res: Res<MemoryState>) -> CoreCallOutcome {
+    match res {
+        Ok(m) => CoreCallOutcome::Ok(Val::Unit, m),
+        Err(err) => CoreCallOutcome::Fault(err),
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct VecModel {
+    pub(super) elem: Ty,
+    pub(super) ptr: PtrVal,
+    pub(super) cap: u64,
+    pub(super) len: u64,
+}
+
+impl VecModel {
+    pub(super) fn to_val(&self) -> Val {
+        Val::Vec { ptr: self.ptr, cap: self.cap, len: self.len }
+    }
+}
+
+fn vec_grow_cap(elem_size: u64, cur_cap: u64, min_cap: u128) -> Option<u64> {
+    if min_cap >= U64_BOUND {
+        return None;
+    }
+    if elem_size == 0 {
+        return (min_cap < u128::from(ISIZE_MAX_BYTES)).then_some(ISIZE_MAX_BYTES - 1);
+    }
+    if min_cap.saturating_mul(u128::from(elem_size)) >= u128::from(ISIZE_MAX_BYTES) {
+        return None;
+    }
+    let min_nz: u128 = if elem_size == 1 {
+        8
+    } else if elem_size <= 1024 {
+        4
+    } else {
+        1
+    };
+    let doubled = (u128::from(cur_cap) * 2).max(min_cap.max(min_nz));
+    let bytes = doubled.saturating_mul(u128::from(elem_size));
+    (bytes < u128::from(ISIZE_MAX_BYTES) && doubled < U64_BOUND).then_some(doubled as u64)
+}
+
+fn ensure_vec_capacity(
+    m: &MemoryState,
+    lay: LayoutData,
+    v: &VecModel,
+    min_cap: u128,
+) -> Option<Res<(MemoryState, VecModel)>> {
+    if min_cap < u128::from(v.len) {
+        return Some(Err(ud("Vec min_cap smaller than len")));
+    }
+    if lay.size == 0 {
+        return (min_cap < U64_BOUND).then(|| Ok((m.clone(), v.clone())));
+    }
+    if min_cap <= u128::from(v.cap) {
+        return Some(Ok((m.clone(), v.clone())));
+    }
+    let new_cap = vec_grow_cap(lay.size, v.cap, min_cap)?;
+    Some((|| {
+        let copy_bytes = v.len * lay.size;
+        let old_bytes = if copy_bytes == 0 {
+            Vec::new()
+        } else {
+            let aid = v.ptr.alloc_id.ok_or_else(|| ud("Vec buffer missing prov"))?;
+            m.read_bytes(
+                MemPlace { alloc_id: aid, offset: v.ptr.offset_bytes },
+                copy_bytes,
+                lay.align_log2,
+            )?
+        };
+        let mut next = m.clone();
+        if v.cap > 0 {
+            next.retire_heap_buffer(v.ptr)?;
+        }
+        let new_ptr = next.try_alloc_heap_buffer(new_cap * lay.size, lay.align_log2)?;
+        if copy_bytes > 0 {
+            let aid = new_ptr.alloc_id.ok_or_else(|| ud("fresh Vec buffer missing prov"))?;
+            next.write_bytes(MemPlace { alloc_id: aid, offset: 0 }, lay.align_log2, &old_bytes)?;
+        }
+        Ok((next, VecModel { ptr: new_ptr, cap: new_cap, ..v.clone() }))
+    })())
+}
+
+fn ptr_advance_elem(m: &MemoryState, elem_size: u64, p: PtrVal, count: u64) -> Res<PtrVal> {
+    if elem_size == 0 { Ok(p) } else { ptr_add_in_mem(m, elem_size, p, count) }
+}
+
+fn write_vec_to_ref(m: &mut MemoryState, e: TargetEndian, sp: PtrVal, v: &VecModel) -> Res<()> {
+    let aid = sp.alloc_id.ok_or_else(|| ud("Vec ref lacks provenance"))?;
+    let vty = Ty::Vec { elem: Box::new(v.elem.clone()) };
+    store_indirect(
+        m,
+        e,
+        &vty,
+        MemPlace { alloc_id: aid, offset: sp.offset_bytes },
+        &v.to_val(),
+        true,
+    )
 }
 
 pub(super) fn alloc_and_write_heap(m: &mut MemoryState, al: u32, bs: &[AllocByte]) -> Res<PtrVal> {
@@ -99,6 +209,275 @@ impl AllocCtx<'_> {
             return Err(unsup("Box pointee outside owned data fragment"));
         }
         box_pointee_valid_in_mem(self.m, self.e, is_mut, pt, p, l)
+    }
+
+    pub(super) fn read_vec(&self, req_mut: bool, el: &Ty, sp: PtrVal) -> Res<VecModel> {
+        if !is_owned_data_ty_v2(el) {
+            return Err(unsup("Vec element outside owned data fragment"));
+        }
+        let rm = if req_mut { Mut::Mut } else { Mut::Shared };
+        let vty = Ty::Vec { elem: Box::new(el.clone()) };
+        ref_valid_in_mem(self.m, self.e, rm, &vty, &Val::Ptr(sp))?;
+        let aid = sp.alloc_id.ok_or_else(|| ud("Vec ref lacks provenance"))?;
+        let pl = MemPlace { alloc_id: aid, offset: sp.offset_bytes };
+        match load_indirect(self.m, self.e, &vty, pl, true)? {
+            Some(Val::Vec { ptr, cap, len }) => {
+                self.vec_valid(req_mut, el, ptr, cap, len)?;
+                Ok(VecModel { elem: el.clone(), ptr, cap, len })
+            }
+            _ => Err(ud("uninitialized or malformed Vec handle")),
+        }
+    }
+
+    fn vec_new(&self, el: &Ty) -> Res<Val> {
+        if !is_owned_data_ty_v2(el) {
+            return Err(unsup("Vec::new element outside owned data fragment"));
+        }
+        let lay = layout_of_ty(el, true).ok_or_else(|| unsup("Vec::new layout"))?;
+        Ok(Val::Vec { ptr: dangling_aligned(lay.align_log2), cap: 0, len: 0 })
+    }
+
+    fn vec_with_capacity(&self, el: &Ty, cap: u64) -> CoreCallOutcome {
+        if !is_owned_data_ty_v2(el) {
+            return CoreCallOutcome::Fault(unsup("Vec::with_capacity element unsupported"));
+        }
+        let Some(lay) = layout_of_ty(el, true) else {
+            return CoreCallOutcome::Fault(unsup("Vec::with_capacity layout"));
+        };
+        let total = u128::from(cap) * u128::from(lay.size);
+        if total >= u128::from(ISIZE_MAX_BYTES) {
+            return CoreCallOutcome::Panicked;
+        }
+        if total == 0 {
+            let v = Val::Vec { ptr: dangling_aligned(lay.align_log2), cap: 0, len: 0 };
+            return CoreCallOutcome::Ok(v, self.m.clone());
+        }
+        let mut next = self.m.clone();
+        match next.try_alloc_heap_buffer(total as u64, lay.align_log2) {
+            Ok(ptr) => CoreCallOutcome::Ok(Val::Vec { ptr, cap, len: 0 }, next),
+            Err(err) => CoreCallOutcome::Fault(err),
+        }
+    }
+
+    fn vec_len(&self, el: &Ty, sp: PtrVal) -> Res<Val> {
+        Ok(Val::usize_val(self.read_vec(false, el, sp)?.len))
+    }
+
+    fn vec_push(&self, el: &Ty, sp: PtrVal, val: &Val) -> CoreCallOutcome {
+        if !check_val(val, el, true) {
+            return CoreCallOutcome::Fault(unsup("Vec::push value type mismatch"));
+        }
+        let v = match self.read_vec(true, el, sp) {
+            Ok(v) => v,
+            Err(err) => return CoreCallOutcome::Fault(err),
+        };
+        let Some(lay) = layout_of_ty(el, true) else {
+            return CoreCallOutcome::Fault(unsup("Vec::push layout"));
+        };
+        let bs = match encode_val(self.e, el, val, true) {
+            Ok(bs) => bs,
+            Err(err) => return CoreCallOutcome::Fault(err),
+        };
+        let new_len = u128::from(v.len) + 1;
+        let (mut m1, mut v1) = match ensure_vec_capacity(self.m, lay, &v, new_len) {
+            None => return CoreCallOutcome::Panicked,
+            Some(Err(err)) => return CoreCallOutcome::Fault(err),
+            Some(Ok(ok)) => ok,
+        };
+        unit_out((|| {
+            if lay.size > 0 {
+                let aid = v1.ptr.alloc_id.ok_or_else(|| ud("Vec::push buffer lacks prov"))?;
+                let off = v1.ptr.offset_bytes + v1.len * lay.size;
+                m1.write_bytes(MemPlace { alloc_id: aid, offset: off }, lay.align_log2, &bs)?;
+            }
+            v1.len = new_len as u64;
+            write_vec_to_ref(&mut m1, self.e, sp, &v1)?;
+            Ok(m1)
+        })())
+    }
+
+    fn vec_reserve(&self, el: &Ty, sp: PtrVal, add: u64) -> CoreCallOutcome {
+        let v = match self.read_vec(true, el, sp) {
+            Ok(v) => v,
+            Err(err) => return CoreCallOutcome::Fault(err),
+        };
+        let Some(lay) = layout_of_ty(el, true) else {
+            return CoreCallOutcome::Fault(unsup("Vec::reserve layout"));
+        };
+        let min_cap = u128::from(v.len) + u128::from(add);
+        if min_cap >= U64_BOUND {
+            return CoreCallOutcome::Panicked;
+        }
+        let (mut m1, v1) = match ensure_vec_capacity(self.m, lay, &v, min_cap) {
+            None => return CoreCallOutcome::Panicked,
+            Some(Err(err)) => return CoreCallOutcome::Fault(err),
+            Some(Ok(ok)) => ok,
+        };
+        unit_out(write_vec_to_ref(&mut m1, self.e, sp, &v1).map(|()| m1))
+    }
+
+    fn vec_resize(&self, el: &Ty, sp: PtrVal, new_len: u64, val: &Val) -> CoreCallOutcome {
+        if !is_supported_v2_data_ty(el) || !check_val(val, el, true) {
+            return CoreCallOutcome::Fault(unsup("Vec::resize requires plain data element"));
+        }
+        let v = match self.read_vec(true, el, sp) {
+            Ok(v) => v,
+            Err(err) => return CoreCallOutcome::Fault(err),
+        };
+        let Some(lay) = layout_of_ty(el, true) else {
+            return CoreCallOutcome::Fault(unsup("Vec::resize layout"));
+        };
+        let bs = match encode_val(self.e, el, val, true) {
+            Ok(bs) => bs,
+            Err(err) => return CoreCallOutcome::Fault(err),
+        };
+        if new_len <= v.len {
+            let mut m1 = self.m.clone();
+            let v1 = VecModel { len: new_len, ..v };
+            return unit_out(write_vec_to_ref(&mut m1, self.e, sp, &v1).map(|()| m1));
+        }
+        let (mut m1, mut v1) = match ensure_vec_capacity(self.m, lay, &v, u128::from(new_len)) {
+            None => return CoreCallOutcome::Panicked,
+            Some(Err(err)) => return CoreCallOutcome::Fault(err),
+            Some(Ok(ok)) => ok,
+        };
+        unit_out((|| {
+            if lay.size > 0 {
+                let add = (new_len - v1.len) as usize;
+                let fill_bytes = (add as u64).saturating_mul(lay.size);
+                if fill_bytes > MAX_HOST_ALLOC_BYTES {
+                    return Err(unsup("allocation exceeds evaluator host byte limit"));
+                }
+                let aid = v1.ptr.alloc_id.ok_or_else(|| ud("Vec::resize buffer lacks prov"))?;
+                let off = v1.ptr.offset_bytes + v1.len * lay.size;
+                let mut rep = Vec::with_capacity(add * bs.len());
+                for _ in 0..add {
+                    rep.extend_from_slice(&bs);
+                }
+                m1.write_bytes(MemPlace { alloc_id: aid, offset: off }, lay.align_log2, &rep)?;
+            }
+            v1.len = new_len;
+            write_vec_to_ref(&mut m1, self.e, sp, &v1)?;
+            Ok(m1)
+        })())
+    }
+
+    fn vec_extend_from_slice(
+        &self,
+        el: &Ty,
+        sp: PtrVal,
+        src_p: PtrVal,
+        src_len: u64,
+    ) -> CoreCallOutcome {
+        if !is_supported_v2_data_ty(el) {
+            return CoreCallOutcome::Fault(unsup("Vec::extend_from_slice requires data elem"));
+        }
+        let v = match self.read_vec(true, el, sp) {
+            Ok(v) => v,
+            Err(err) => return CoreCallOutcome::Fault(err),
+        };
+        if let Err(err) = heap_buf_valid_in_mem(self.m, self.e, false, el, src_p, src_len, src_len)
+        {
+            return CoreCallOutcome::Fault(err);
+        }
+        let Some(lay) = layout_of_ty(el, true) else {
+            return CoreCallOutcome::Fault(unsup("Vec::extend_from_slice layout"));
+        };
+        let new_len = u128::from(v.len) + u128::from(src_len);
+        if new_len >= U64_BOUND {
+            return CoreCallOutcome::Panicked;
+        }
+        let (mut m1, mut v1) = match ensure_vec_capacity(self.m, lay, &v, new_len) {
+            None => return CoreCallOutcome::Panicked,
+            Some(Err(err)) => return CoreCallOutcome::Fault(err),
+            Some(Ok(ok)) => ok,
+        };
+        unit_out((|| {
+            let src_bytes_len = src_len * lay.size;
+            if src_bytes_len > 0 {
+                let src_aid = src_p.alloc_id.ok_or_else(|| ud("extend src lacks prov"))?;
+                let copied = m1.read_bytes(
+                    MemPlace { alloc_id: src_aid, offset: src_p.offset_bytes },
+                    src_bytes_len,
+                    lay.align_log2,
+                )?;
+                let dst_aid = v1.ptr.alloc_id.ok_or_else(|| ud("extend dst lacks prov"))?;
+                let dst_off = v1.ptr.offset_bytes + v1.len * lay.size;
+                let (so, doff, n) = (
+                    u128::from(src_p.offset_bytes),
+                    u128::from(dst_off),
+                    u128::from(src_bytes_len),
+                );
+                if src_aid == dst_aid && so < doff + n && doff < so + n {
+                    return Err(ud("Vec::extend_from_slice overlapping ranges"));
+                }
+                m1.write_bytes(
+                    MemPlace { alloc_id: dst_aid, offset: dst_off },
+                    lay.align_log2,
+                    &copied,
+                )?;
+            }
+            v1.len = new_len as u64;
+            write_vec_to_ref(&mut m1, self.e, sp, &v1)?;
+            Ok(m1)
+        })())
+    }
+
+    fn vec_index(&self, rm: Mut, el: &Ty, sp: PtrVal, idx: u64) -> CoreCallOutcome {
+        let v = match self.read_vec(rm == Mut::Mut, el, sp) {
+            Ok(v) => v,
+            Err(err) => return CoreCallOutcome::Fault(err),
+        };
+        let Some(lay) = layout_of_ty(el, true) else {
+            return CoreCallOutcome::Fault(unsup("Vec::index layout"));
+        };
+        if idx >= v.len {
+            return CoreCallOutcome::Panicked;
+        }
+        CoreCallOutcome::of_val(
+            self.m,
+            (|| {
+                let ep = ptr_advance_elem(self.m, lay.size, v.ptr, idx)?;
+                let rv = Val::Ptr(ep);
+                ref_valid_in_mem(self.m, self.e, rm, el, &rv)?;
+                Ok(rv)
+            })(),
+        )
+    }
+
+    fn vec_deref(&self, rm: Mut, el: &Ty, sp: PtrVal) -> Res<Val> {
+        let v = self.read_vec(rm == Mut::Mut, el, sp)?;
+        let rv = Val::SlicePtr { ptr: v.ptr, len: v.len };
+        let sty = Ty::Slice { elem: Box::new(el.clone()) };
+        ref_valid_in_mem(self.m, self.e, rm, &sty, &rv)?;
+        Ok(rv)
+    }
+
+    fn box_from_vec(&self, el: &Ty, p: PtrVal, cap: u64, len: u64) -> Res<(Val, MemoryState)> {
+        self.vec_valid(true, el, p, cap, len)?;
+        let lay = layout_of_ty(el, true).ok_or_else(|| unsup("Box::from(Vec) layout"))?;
+        if lay.size == 0 || cap == len {
+            return Ok((Val::BoxPtr { ptr: p, len: Some(len) }, self.m.clone()));
+        }
+        let byte_count = len * lay.size;
+        let aid = p.alloc_id.ok_or_else(|| ud("Box::from(Vec) buffer lacks prov"))?;
+        let copied = if byte_count == 0 {
+            Vec::new()
+        } else {
+            self.m.read_bytes(
+                MemPlace { alloc_id: aid, offset: p.offset_bytes },
+                byte_count,
+                lay.align_log2,
+            )?
+        };
+        let mut next = self.m.clone();
+        next.retire_heap_buffer(p)?;
+        if byte_count == 0 {
+            let dp = dangling_aligned(lay.align_log2);
+            return Ok((Val::BoxPtr { ptr: dp, len: Some(len) }, next));
+        }
+        let new_ptr = alloc_and_write_heap(&mut next, lay.align_log2, &copied)?;
+        Ok((Val::BoxPtr { ptr: new_ptr, len: Some(len) }, next))
     }
 
     pub(super) fn read_box(
@@ -394,6 +773,133 @@ pub(super) fn try_exec_alloc_core_call(
 ) -> Option<CoreCallOutcome> {
     let ctx = AllocCtx { m, e };
     Some(match op {
+        Op::VecNew { elem } => CoreCallOutcome::of_val(
+            m,
+            match args {
+                [] => req(dst.structural_eq(&Ty::Vec { elem: Box::new(elem.clone()) }))
+                    .and_then(|()| ctx.vec_new(elem)),
+                _ => Err(sig()),
+            },
+        ),
+        Op::VecWithCapacity { elem } => match args {
+            [(ct, cv)] => match usize_arg(ct, cv).and_then(|c| {
+                req(dst.structural_eq(&Ty::Vec { elem: Box::new(elem.clone()) })).map(|()| c)
+            }) {
+                Ok(cap) => ctx.vec_with_capacity(elem, cap),
+                Err(err) => CoreCallOutcome::Fault(err),
+            },
+            _ => CoreCallOutcome::Fault(sig()),
+        },
+        Op::VecLen => CoreCallOutcome::of_val(
+            m,
+            match args {
+                [(Ty::Ref { pointee: a, .. }, Val::Ptr(sp))] => match a.as_ref() {
+                    Ty::Vec { elem } => req(dst.is_usize()).and_then(|()| ctx.vec_len(elem, *sp)),
+                    _ => Err(sig()),
+                },
+                _ => Err(sig()),
+            },
+        ),
+        Op::VecPush => match args {
+            [(Ty::Ref { mutability: Mut::Mut, pointee: a }, Val::Ptr(sp)), (vt, v)] => {
+                match a.as_ref() {
+                    Ty::Vec { elem } if *dst == Ty::Unit && vt.structural_eq(elem) => {
+                        ctx.vec_push(elem, *sp, v)
+                    }
+                    _ => CoreCallOutcome::Fault(sig()),
+                }
+            }
+            _ => CoreCallOutcome::Fault(sig()),
+        },
+        Op::VecReserve => match args {
+            [(Ty::Ref { mutability: Mut::Mut, pointee: a }, Val::Ptr(sp)), (at, av)] => {
+                match (a.as_ref(), usize_arg(at, av)) {
+                    (Ty::Vec { elem }, Ok(add)) if *dst == Ty::Unit => {
+                        ctx.vec_reserve(elem, *sp, add)
+                    }
+                    _ => CoreCallOutcome::Fault(sig()),
+                }
+            }
+            _ => CoreCallOutcome::Fault(sig()),
+        },
+        Op::VecResize => match args {
+            [(Ty::Ref { mutability: Mut::Mut, pointee: a }, Val::Ptr(sp)), (lt, lv), (vt, v)] => {
+                match (a.as_ref(), usize_arg(lt, lv)) {
+                    (Ty::Vec { elem }, Ok(n)) if *dst == Ty::Unit && vt.structural_eq(elem) => {
+                        ctx.vec_resize(elem, *sp, n, v)
+                    }
+                    _ => CoreCallOutcome::Fault(sig()),
+                }
+            }
+            _ => CoreCallOutcome::Fault(sig()),
+        },
+        Op::VecExtendFromSlice => match args {
+            [
+                (Ty::Ref { mutability: Mut::Mut, pointee: a }, Val::Ptr(sp)),
+                (Ty::Ref { pointee: sa, .. }, Val::SlicePtr { ptr: src_p, len: src_l }),
+            ] => match (a.as_ref(), sa.as_ref()) {
+                (Ty::Vec { elem }, Ty::Slice { elem: se })
+                    if *dst == Ty::Unit && se.structural_eq(elem) =>
+                {
+                    ctx.vec_extend_from_slice(elem, *sp, *src_p, *src_l)
+                }
+                _ => CoreCallOutcome::Fault(sig()),
+            },
+            _ => CoreCallOutcome::Fault(sig()),
+        },
+        Op::VecIndex | Op::VecIndexMut => {
+            let rm = if matches!(op, Op::VecIndexMut) { Mut::Mut } else { Mut::Shared };
+            match args {
+                [(Ty::Ref { mutability: im, pointee: a }, Val::Ptr(sp)), (it, iv)]
+                    if rm == Mut::Shared || *im == Mut::Mut =>
+                {
+                    match (a.as_ref(), usize_arg(it, iv)) {
+                        (Ty::Vec { elem }, Ok(idx))
+                            if dst.structural_eq(&Ty::Ref {
+                                mutability: rm,
+                                pointee: elem.clone(),
+                            }) =>
+                        {
+                            ctx.vec_index(rm, elem, *sp, idx)
+                        }
+                        _ => CoreCallOutcome::Fault(sig()),
+                    }
+                }
+                _ => CoreCallOutcome::Fault(sig()),
+            }
+        }
+        Op::VecDeref | Op::VecDerefMut => {
+            let rm = if matches!(op, Op::VecDerefMut) { Mut::Mut } else { Mut::Shared };
+            CoreCallOutcome::of_val(
+                m,
+                match args {
+                    [(Ty::Ref { mutability: im, pointee: a }, Val::Ptr(sp))]
+                        if rm == Mut::Shared || *im == Mut::Mut =>
+                    {
+                        match a.as_ref() {
+                            Ty::Vec { elem } => {
+                                let want = Ty::Ref {
+                                    mutability: rm,
+                                    pointee: Box::new(Ty::Slice { elem: elem.clone() }),
+                                };
+                                req(dst.structural_eq(&want))
+                                    .and_then(|()| ctx.vec_deref(rm, elem, *sp))
+                            }
+                            _ => Err(sig()),
+                        }
+                    }
+                    _ => Err(sig()),
+                },
+            )
+        }
+        Op::BoxFromVec => CoreCallOutcome::of_except(match args {
+            [(Ty::Vec { elem }, Val::Vec { ptr, cap, len })] => {
+                let want = Ty::Box { pointee: Box::new(Ty::Slice { elem: elem.clone() }) };
+                req(dst.structural_eq(&want))
+                    .and_then(|()| ctx.box_from_vec(elem, *ptr, *cap, *len))
+            }
+            _ => Err(sig()),
+        }),
         Op::BoxNew { pointee } => CoreCallOutcome::of_except(match args {
             [(vt, v)] => {
                 let want = Ty::Box { pointee: Box::new(pointee.clone()) };

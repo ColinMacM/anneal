@@ -735,7 +735,7 @@ fn slice_ops_array_eq_partial_eq_ne_ref_int_and_unit_eq() {
     ck_err(&m, Op::SliceSplitAt { mutability: mt, elem: tu16.clone() }, &[sl, u_arg(1)], &sp_m, ud);
 
     // ArrayEq, PartialEqNe (including provenance-free ZST paths),
-    // RefIntPartialEq, UnitPartialEq, and deferred Vec signature check.
+    // RefIntPartialEq, UnitPartialEq, and PanicAbort.
     let aeq2 = Op::ArrayEq { elem: tu8.clone(), len: 2 };
     ck_ok(&m, aeq2.clone(), &[a7.clone(), a7.clone()], &tb, Val::Bool(true));
     ck_ok(&m, aeq2, &[a7.clone(), a8.clone()], &tb, Val::Bool(false));
@@ -773,5 +773,5 @@ fn slice_ops_array_eq_partial_eq_ne_ref_int_and_unit_eq() {
     ck_ok(&m, Op::UnitPartialEq { is_ne: false }, &[u1.clone(), u2], &tb, Val::Bool(true));
     ck_ok(&m, Op::UnitPartialEq { is_ne: true }, &[u1.clone(), u1.clone()], &tb, Val::Bool(false));
     ck_err(&m, Op::UnitPartialEq { is_ne: false }, &[u0, u1], &tb, ud);
-    ck_err(&m, Op::VecNew { elem: tu8.clone() }, &[], &Ty::Vec { elem: Box::new(tu8) }, un);
+    ck_err(&m, Op::PanicAbort, &[], &tb, un);
 }
