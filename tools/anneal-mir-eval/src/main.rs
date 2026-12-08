@@ -127,6 +127,7 @@ fn format_val(val: &Val) -> String {
         Val::Array(xs) => format!("[{}]", xs.iter().map(format_val).collect::<Vec<_>>().join(", ")),
         Val::RangeTo(end) => format!("..{end}"),
         Val::RangeFrom(start) => format!("{start}.."),
+        Val::Range { start, end } => format!("{start}..{end}"),
         Val::OptionVal(None) => "None".into(),
         Val::OptionVal(Some(inner)) => format!("Some({})", format_val(inner)),
         Val::Bytes(bs) => format!("[{} bytes]", bs.len()),

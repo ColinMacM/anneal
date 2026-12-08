@@ -138,6 +138,10 @@ pub enum Val {
     Array(Vec<Val>),
     RangeTo(u64),
     RangeFrom(u64),
+    Range {
+        start: u64,
+        end: u64,
+    },
     /// `Option<T>` value (`Trusted.MirSemantics.Val.optionVal`).
     OptionVal(Option<Box<Val>>),
     Bytes(Vec<AllocByte>),
@@ -205,6 +209,11 @@ impl Val {
     /// Construct a `core::ops::RangeFrom<usize>` value (`start..`).
     pub const fn range_from(start: u64) -> Self {
         Self::RangeFrom(start)
+    }
+
+    /// Construct a `core::ops::Range<usize>` value (`start..end`).
+    pub const fn range(start: u64, end: u64) -> Self {
+        Self::Range { start, end }
     }
 
     /// Construct an `(T, bool)` overflow pair runtime tuple.

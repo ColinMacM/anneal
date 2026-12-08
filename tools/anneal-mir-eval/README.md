@@ -62,10 +62,17 @@ CI ergonomics:
      a dead destination) and otherwise matches `evalCorePanicAbort`
      (`Outcome::Aborted` under `-Cpanic=abort` without a crate-local
      `#[panic_handler]` on a non-cleanup unwind action; `Unsupported`
-     otherwise). `Option` values stay immediate: the evaluator gives them no
-     memory layout, so taking a reference to one, and
-     `OptionIsSome`/`OptionIsNone`/`OptionTake` through a reference, fail
-     closed with `Unsupported`.
+     otherwise). Full-body Profile v2 evaluation reaches `ScalarClone`, scalar
+     `MemReplace`, `SliceIndexRangeFrom`, `SliceSplitAt`, `SliceIsEmpty`,
+     `SliceGetUncheckedIndex` on integer slices, `RefIntPartialEq`,
+     `UnitPartialEq`, and scalar `PartialEqNe`. Direct calls via
+     `exec_core_call_with_mem_outcome` also evaluate
+     `Option{IsSome,IsNone,Take}`, `TryBranch*`, `FromResidual*`,
+     `SliceIndexRange`, `SliceGetUncheckedRange*`, and `ArrayEq` (and
+     `&Option<T>`, `Range`, `&[T; N]`, and `AdtEnum` forms of the other
+     core calls), while full-body evaluation still fails closed until those
+     local types are admitted. `Option` values remain immediate under
+     strict Profile v1.
    - Pure `core` scalar and byte helpers (`NumIsMultipleOf`,
      `NumNextMultipleOf`, `NumDivCeil`, `NumChecked{Add,Mul,Sub,Shl}`,
      `NumSaturatingAdd`, `NumWrapping{Shl,Shr}`, `NumLeadingZeros`,
@@ -73,13 +80,11 @@ CI ergonomics:
      `NumOverflowing{Add,Sub,Mul}`, `Cmp{Min,Max}`, `MemSizeOf`,
      `DefaultVal` for integers and booleans, and `Int{To,From}LeBytes`)
      evaluate under Profile v2 matching `Trusted.MirSemantics.CoreContracts`.
-   - Captured constructs that the evaluator does not model yet (array
-     aggregates and repeats, `Range` values and `AggregateRange`, non-`Deref`
-     `Index`/`ConstantIndex` projections, `Unsize` casts, read-only data
-     constants other than `&str`, and the `ArrayEq`, `SliceIndexRange`,
-     `SliceIndexRangeFrom`, `SliceIsEmpty`, `SliceSplitAt`, `MemReplace`,
-     `OptionIsSome`, `OptionIsNone`, and `OptionTake` core calls) still parse,
-     and evaluating them fails closed with `Unsupported`.
+   - Captured constructs that full-body evaluation does not model yet
+     (array aggregates and repeats, `Range` locals and `AggregateRange`,
+     non-`Deref` `Index`/`ConstantIndex` projections, `Unsize` casts, and
+     read-only data constants other than `&str`) still parse, and
+     evaluating them fails closed with `Unsupported`.
    - Every `Undefined` counterexample is explicitly classified as either
      `replayable_miri_ub` (concrete Rust/Miri UB) or `model_only_unreplayed`
      (documented conservative `Trusted.MirSemantics` over-approximation or

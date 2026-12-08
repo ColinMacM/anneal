@@ -1133,25 +1133,34 @@ pub enum AssertKind {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CoreCallOp {
     SliceLen,
+    /// `<[T]>::get_unchecked(RangeTo)`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `RangeTo` locals).
     SliceGetUncheckedRangeTo,
+    /// `<[T]>::get_unchecked(RangeFrom)`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `RangeFrom`).
     SliceGetUncheckedRangeFrom,
+    /// `<[T]>::get_unchecked(Range)`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `Range` locals).
     SliceGetUncheckedRange,
+    /// `<[T]>::get_unchecked(usize)`; evaluated on integer slices in
+    /// Profile v2.
     SliceGetUncheckedIndex,
-    /// `<[T]>::index(Range)`; captured, but not yet evaluated.
+    /// `<[T]>::index(Range)`; evaluated via `exec_core_call_with_mem_outcome`
+    /// (`eval_body` awaits `Range` local admission).
     SliceIndexRange {
         mutability: Mutability,
         elem: Ty,
     },
-    /// `<[T]>::index(RangeFrom)`; captured, but not yet evaluated.
+    /// `<[T]>::index(RangeFrom)`; evaluated on integer slices in Profile v2.
     SliceIndexRangeFrom {
         mutability: Mutability,
         elem: Ty,
     },
-    /// `<[T]>::is_empty`; captured, but not yet evaluated.
+    /// `<[T]>::is_empty`; evaluated on integer slices in Profile v2.
     SliceIsEmpty {
         elem: Ty,
     },
-    /// `<[T]>::split_at{,_mut}`; captured, but not yet evaluated.
+    /// `<[T]>::split_at{,_mut}`; evaluated on integer slices in Profile v2.
     SliceSplitAt {
         mutability: Mutability,
         elem: Ty,
@@ -1183,7 +1192,8 @@ pub enum CoreCallOp {
     NumOverflowingMul(IntTy),
     CmpMin(IntTy),
     CmpMax(IntTy),
-    /// `core::mem::replace`; captured, but not yet evaluated.
+    /// `core::mem::replace`; scalar forms evaluate in `eval_body`, and wider
+    /// non-ref forms evaluate via `exec_core_call_with_mem_outcome`.
     MemReplace {
         ty: Ty,
     },
@@ -1216,35 +1226,43 @@ pub enum CoreCallOp {
     PtrCast {
         mutability: Mutability,
     },
-    /// `Option::is_some` through `&Option<T>`; captured, but not yet
-    /// evaluated (`Option` values are immediate-only in this evaluator).
+    /// `Option::is_some` through `&Option<T>`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `&Option<T>`).
     OptionIsSome {
         inner: Ty,
     },
-    /// `Option::is_none` through `&Option<T>`; captured, but not yet
-    /// evaluated.
+    /// `Option::is_none` through `&Option<T>`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `&Option<T>`).
     OptionIsNone {
         inner: Ty,
     },
-    /// `Option::take` through `&mut Option<T>`; captured, but not yet
-    /// evaluated.
+    /// `Option::take` through `&mut Option<T>`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `&mut Option<T>`).
     OptionTake {
         inner: Ty,
     },
     OptionUnwrap {
         inner: Ty,
     },
+    /// `core::ops::Try::branch` for `Result<T, E>`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `AdtEnum` locals).
     TryBranchResult {
         ok: Ty,
         err: Ty,
     },
+    /// `core::ops::Try::branch` for `Option<T>`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `AdtEnum` locals).
     TryBranchOption {
         inner: Ty,
     },
+    /// `core::ops::FromResidual::from_residual` for `Result<T, E>`; evaluated
+    /// via `exec_core_call_with_mem_outcome` (`eval_body` awaits `AdtEnum`).
     FromResidualResult {
         ok: Ty,
         err: Ty,
     },
+    /// `core::ops::FromResidual::from_residual` for `Option<T>`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `AdtEnum` locals).
     FromResidualOption {
         inner: Ty,
     },
@@ -1318,7 +1336,8 @@ pub enum CoreCallOp {
     IntFromNeBytes {
         int_ty: IntTy,
     },
-    /// `<[T; N] as PartialEq>::eq`; captured, but not yet evaluated.
+    /// `<[T; N] as PartialEq>::eq`; evaluated via
+    /// `exec_core_call_with_mem_outcome` (`eval_body` awaits `&[T; N]`).
     ArrayEq {
         elem: Ty,
         len: u64,

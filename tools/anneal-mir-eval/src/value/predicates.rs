@@ -126,9 +126,9 @@ pub fn check_val(val: &Val, ty: &Ty, enable_profile_v2: bool) -> bool {
         (Val::BoxPtr { ptr, len: Some(_) }, Ty::Box { pointee }) => {
             matches!(pointee.as_ref(), Ty::Slice { .. }) && ptr.width == IntWidth::Isize
         }
-        (Val::RangeTo(_), Ty::RangeTo { elem }) | (Val::RangeFrom(_), Ty::RangeFrom { elem }) => {
-            elem.is_usize()
-        }
+        (Val::RangeTo(_), Ty::RangeTo { elem })
+        | (Val::RangeFrom(_), Ty::RangeFrom { elem })
+        | (Val::Range { .. }, Ty::Range { elem }) => elem.is_usize(),
         (Val::Array(vals), Ty::Array { elem, len }) => {
             (vals.len() as u64) == *len && vals.iter().all(|v| check_val(v, elem, true))
         }
@@ -238,4 +238,25 @@ pub fn is_primitive_readable_ty(ty: &Ty) -> bool {
 /// Whether `ty` is an integer-like source for `CastKind::IntToInt`.
 pub fn is_int_like_ty(ty: &Ty) -> bool {
     matches!(ty, Ty::Bool | Ty::Int(_) | Ty::Char)
+}
+
+/// Whether `ty` is a sized, reference-free Profile v2 pointee or slice element
+/// with a fixed ABI representation (`Trusted.MirSemantics.isSizedNoRefV2Ty`).
+pub fn is_sized_no_ref_v2_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Bool | Ty::Int(_) | Ty::Char | Ty::Ordering | Ty::Unit | Ty::Never => true,
+        Ty::Enum(ety) => enum_admitted(ety),
+        Ty::Option { elem } => is_sized_no_ref_v2_ty(elem) && is_option_payload_supported_v2(elem),
+        _ => false,
+    }
+}
+
+/// Whether `ty` is supported for structural `ArrayEq` / `PartialEqNe`
+/// comparisons (`Trusted.MirSemantics.isArrayEqElemSupported`).
+pub fn is_array_eq_elem_supported(ty: &Ty) -> bool {
+    match ty {
+        Ty::Bool | Ty::Int(_) | Ty::Char | Ty::Unit | Ty::Ordering => true,
+        Ty::Array { elem, .. } => is_array_eq_elem_supported(elem),
+        _ => false,
+    }
 }

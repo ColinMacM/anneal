@@ -312,7 +312,8 @@ fn max_val_ptr_alloc_id(v: &Val) -> u64 {
         | Val::Unit
         | Val::EnumVal { .. }
         | Val::RangeTo(_)
-        | Val::RangeFrom(_) => 0,
+        | Val::RangeFrom(_)
+        | Val::Range { .. } => 0,
     }
 }
 

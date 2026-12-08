@@ -10,9 +10,12 @@
 //! (`Trusted.MirSemantics.CoreContracts` and `Trusted.MirSemantics.Step`).
 
 use anneal_mir_eval::{
-    Block, Body, CallerMemory, CoreCallOp, EvalConfig, FaultKind, IntTy, IntWidth, MemoryState,
-    Mutability, Operand, Outcome, PanicStrategy, Place, Program, ScalarVal, Scope, TargetEndian,
-    TerminalOut, Terminator, Ty, UnwindAction, Val, eval_body_with_caller_mem, exec_core_call_op,
+    AdtEnumLayout, AdtEnumTy, AdtTagEncoding, AllocByte, Allocation, Block, Body, CallerMemory,
+    CoreCallOp, CoreCallOutcome, EvalConfig, FaultKind, IntTy, IntWidth, MAX_HOST_ZST_ARRAY_ELEMS,
+    MemoryState, Mutability, Operand, OrderingVal, Outcome, PanicStrategy, Place, Program, PtrVal,
+    ScalarVal, Scope, Statement, StructLayout, StructTy, TargetEndian, TerminalOut, Terminator, Ty,
+    UbClass, UnwindAction, Val, encode_val, eval_body_with_caller_mem, exec_core_call_op,
+    exec_core_call_with_mem_outcome,
 };
 
 const LE: TargetEndian = TargetEndian::Little;
@@ -354,4 +357,421 @@ fn mem_size_of_default_val_and_le_byte_conversions() {
             FaultKind::Unsupported
         );
     }
+}
+
+fn rty(m: Mutability, pt: Ty) -> Ty {
+    Ty::Ref { mutability: m, pointee: Box::new(pt) }
+}
+fn sl_ty(e: Ty) -> Ty {
+    Ty::Slice { elem: Box::new(e) }
+}
+fn pv(id: Option<u64>, off: u64) -> Val {
+    Val::Ptr(PtrVal { alloc_id: id, offset_bytes: off, width: IntWidth::Isize })
+}
+fn spv(id: u64, off: u64, len: u64) -> Val {
+    Val::slice_ptr(PtrVal { alloc_id: Some(id), offset_bytes: off, width: IntWidth::Isize }, len)
+}
+fn alloc(id: u64, al: u32, m: Mutability, bytes: Vec<AllocByte>) -> Allocation {
+    Allocation { alloc_id: id, align_log2: al, mutability: m, bytes, live: true }
+}
+fn init_b(bs: &[u8]) -> Vec<AllocByte> {
+    bs.iter().map(|&byte| AllocByte::Init { byte, prov: None }).collect()
+}
+fn adt2(id: u32, size: usize, v0: Vec<Ty>, v1: Vec<Ty>) -> Ty {
+    let mk = |vid, offs: &[usize], fields| {
+        let layout = StructLayout { id: vid, size, align_log2: 0, field_offsets: offs.to_vec() };
+        Ty::Struct(StructTy { layout, fields })
+    };
+    let o0: &[usize] = if v0.is_empty() { &[] } else { &[0] };
+    let o1: &[usize] = if size > 0 { &[1] } else { &[0] };
+    let layout = AdtEnumLayout {
+        id,
+        size,
+        align_log2: 0,
+        tag_offset: 0,
+        tag: U8,
+        discr: U8,
+        encoding: AdtTagEncoding::Direct,
+        tag_valid_start: 0,
+        tag_valid_end: 1,
+        discriminants: vec![0, 1],
+    };
+    let variants = vec![mk(id + 1, o0, v0), mk(id + 2, o1, v1)];
+    Ty::AdtEnum(Box::new(AdtEnumTy { layout, local: true, variants }))
+}
+fn av(variant: usize, fs: Vec<Val>) -> Val {
+    Val::AdtVal { variant, payload: Box::new(Val::Tuple(fs)) }
+}
+fn call(m: &MemoryState, op: CoreCallOp, args: &[(Ty, Val)], dst: &Ty) -> CoreCallOutcome {
+    exec_core_call_with_mem_outcome(m, &op, args, dst, LE)
+}
+fn ck_ok(m: &MemoryState, op: CoreCallOp, args: &[(Ty, Val)], dst: &Ty, want: Val) {
+    assert_eq!(call(m, op, args, dst), CoreCallOutcome::Ok(want, m.clone()));
+}
+fn ck_err(m: &MemoryState, op: CoreCallOp, args: &[(Ty, Val)], dst: &Ty, kind: FaultKind) {
+    assert!(matches!(call(m, op, args, dst), CoreCallOutcome::Fault(f) if f.kind == kind));
+}
+fn run_body(body: Body, vals: &[Val], cm: CallerMemory, panic: PanicStrategy, h: bool) -> Outcome {
+    let prog = Program {
+        scope: Scope::Crate,
+        bodies: vec![body],
+        entry_def_id: 0,
+        pointer_width_bits: 64,
+        mir_profile_version: 2,
+        panic,
+        has_local_panic_handler: h,
+        overflow_checks: false,
+    };
+    eval_body_with_caller_mem(&prog, 0, vals, cm, 32, &EvalConfig::profile_v2(LE)).outcome
+}
+fn eval_m3b(
+    op: CoreCallOp,
+    dst: Ty,
+    args: &[(Ty, Val)],
+    cm: CallerMemory,
+    (panic, h, unwind): (PanicStrategy, bool, UnwindAction),
+) -> Outcome {
+    let ops = (1..=args.len() as u32)
+        .map(|local| Operand::Copy { local, projection: Vec::new() })
+        .collect();
+    let mut local_tys = vec![dst];
+    let vals: Vec<Val> = args
+        .iter()
+        .map(|(t, v)| {
+            local_tys.push(t.clone());
+            v.clone()
+        })
+        .collect();
+    let term =
+        Terminator::CoreCall { op, args: ops, dst: Place::local(0), target: Some(1), unwind };
+    let blocks = vec![
+        Block { statements: Vec::new(), terminator: term, cleanup: false },
+        Block { statements: Vec::new(), terminator: Terminator::Ret, cleanup: false },
+    ];
+    let body =
+        Body { arg_count: args.len(), is_unsafe: false, local_tys, blocks, identity: "t".into() };
+    run_body(body, &vals, cm, panic, h)
+}
+
+#[test]
+fn core_call_panic_outcome_abort_vs_unwind_and_dead_dst() {
+    use CoreCallOp as Op;
+    let (sh, tu8, tu) = (Mutability::Shared, Ty::Int(U8), Ty::Int(USIZE));
+    let cm = CallerMemory { allocations: vec![alloc(2, 0, sh, init_b(&[10, 20]))] };
+    let (sr, sv) = (rty(sh, sl_ty(tu8.clone())), spv(2, 0, 2));
+    let sp_dst = Ty::Tuple { fields: vec![sr.clone(), sr.clone()] };
+    let rf = Ty::RangeFrom { elem: Box::new(tu.clone()) };
+    let a_opt = [(opt(tu8.clone()), Val::OptionVal(None))];
+    let a_rf = [(sr.clone(), sv.clone()), (rf, Val::range_from(3))];
+    let a_sp = [(sr.clone(), sv), (tu, Val::usize_val(5))];
+    let cases = [
+        (Op::OptionUnwrap { inner: tu8.clone() }, tu8.clone(), a_opt.as_slice()),
+        (Op::SliceIndexRangeFrom { mutability: sh, elem: tu8.clone() }, sr, a_rf.as_slice()),
+        (Op::SliceSplitAt { mutability: sh, elem: tu8.clone() }, sp_dst, a_sp.as_slice()),
+    ];
+    for (op, dst, args) in cases {
+        for cfg in [
+            (PanicStrategy::Abort, false, UnwindAction::Continue),
+            (PanicStrategy::Unwind, false, UnwindAction::Terminate),
+        ] {
+            let res = eval_m3b(op.clone(), dst.clone(), args, cm.clone(), cfg);
+            assert!(matches!(res, Outcome::Aborted { .. }));
+        }
+        let unw = (PanicStrategy::Unwind, false, UnwindAction::Continue);
+        let unw_res = eval_m3b(op.clone(), dst.clone(), args, cm.clone(), unw);
+        assert!(matches!(unw_res, Outcome::Returned(TerminalOut::Unwound { .. })));
+        let unreach = (PanicStrategy::Unwind, false, UnwindAction::Unreachable);
+        let unreach_res = eval_m3b(op.clone(), dst.clone(), args, cm.clone(), unreach);
+        assert!(matches!(unreach_res, Outcome::Fault(f) if f.kind == FaultKind::Undefined));
+        for cfg in [
+            (PanicStrategy::Abort, true, UnwindAction::Continue),
+            (PanicStrategy::Unwind, true, UnwindAction::Continue),
+            (PanicStrategy::Abort, false, UnwindAction::Cleanup { block: 1 }),
+            (PanicStrategy::Unwind, false, UnwindAction::Cleanup { block: 1 }),
+        ] {
+            let o = eval_m3b(op.clone(), dst.clone(), args, cm.clone(), cfg);
+            assert!(matches!(o, Outcome::Fault(f) if f.kind == FaultKind::Unsupported));
+        }
+    }
+    // Storage-dead destination local _2 faults Undefined before panicking.
+    let term = Terminator::CoreCall {
+        op: Op::OptionUnwrap { inner: tu8.clone() },
+        args: vec![Operand::Copy { local: 1, projection: Vec::new() }],
+        dst: Place::local(2),
+        target: Some(1),
+        unwind: UnwindAction::Continue,
+    };
+    let st = vec![Statement::StorageDead { local: 2 }];
+    let b0 = Block { statements: st, terminator: term, cleanup: false };
+    let b1 = Block { statements: Vec::new(), terminator: Terminator::Ret, cleanup: false };
+    let tys = vec![Ty::Unit, opt(tu8.clone()), tu8];
+    let body = Body {
+        arg_count: 1,
+        is_unsafe: false,
+        local_tys: tys,
+        blocks: vec![b0, b1],
+        identity: "d".into(),
+    };
+    let none = [Val::OptionVal(None)];
+    let o = run_body(body, &none, CallerMemory::default(), PanicStrategy::Abort, false);
+    let cls = Some(UbClass::DeadLocalAccess);
+    assert!(matches!(o, Outcome::Fault(f) if f.kind == FaultKind::Undefined && f.ub_class == cls));
+}
+
+#[test]
+fn mem_replace_scalar_clone_option_and_try_ops() {
+    use CoreCallOp as Op;
+    let (sh, mt, tu8, tu32) = (Mutability::Shared, Mutability::Mut, Ty::Int(U8), Ty::Int(U32));
+    let (ud, un, tb, tu) = (FaultKind::Undefined, FaultKind::Unsupported, Ty::Bool, Ty::Unit);
+    let mut dead = alloc(5, 2, mt, init_b(&[1, 0, 0, 0]));
+    dead.live = false;
+    let some7 = Val::OptionVal(Some(Box::new(Val::u8(7))));
+    let opt_b = encode_val(LE, &opt(tu8.clone()), &some7, true).unwrap();
+    let adt_o = adt2(9, 2, vec![], vec![tu8.clone()]);
+    let adt_b = encode_val(LE, &adt_o, &av(1, vec![Val::u8(9)]), true).unwrap();
+    let cm = CallerMemory {
+        allocations: vec![
+            alloc(2, 2, mt, init_b(&42u32.to_le_bytes())),
+            alloc(3, 2, sh, init_b(&[1, 0, 0, 0])),
+            alloc(4, 2, sh, init_b(&('Z' as u32).to_le_bytes())),
+            dead,
+            alloc(6, 0, mt, opt_b),
+            alloc(7, 0, sh, adt_b),
+        ],
+    };
+    let m = MemoryState::entry_memory_with_caller(&cm).unwrap();
+    let unw = (PanicStrategy::Unwind, false, UnwindAction::Continue);
+
+    // End-to-end ScalarClone and MemReplace (including write-back).
+    let a_cl = [(rty(sh, tu32.clone()), pv(Some(2), 0))];
+    let cl = eval_m3b(Op::ScalarClone { ty: tu32.clone() }, tu32.clone(), &a_cl, cm.clone(), unw);
+    assert!(
+        matches!(cl, Outcome::Returned(TerminalOut::Returned { ret, .. }) if ret == Val::u32(42))
+    );
+    let mr_a = [(rty(mt, tu32.clone()), pv(Some(2), 0)), (tu32.clone(), Val::u32(99))];
+    let mr = eval_m3b(Op::MemReplace { ty: tu32.clone() }, tu32.clone(), &mr_a, cm, unw);
+    let Outcome::Returned(TerminalOut::Returned { ret, caller_mem }) = mr else { panic!("mr") };
+    assert_eq!(ret, Val::u32(42));
+    assert_eq!(caller_mem.allocations[0].bytes, init_b(&99u32.to_le_bytes()));
+
+    let c4 = [(rty(sh, Ty::Char), pv(Some(4), 0))];
+    ck_ok(&m, Op::ScalarClone { ty: Ty::Char }, &c4, &Ty::Char, Val::Char('Z'));
+    let (mr_u, mu) = (Op::MemReplace { ty: tu.clone() }, rty(mt, tu.clone()));
+    for p in [pv(Some(3), 0), pv(None, 1)] {
+        ck_ok(&m, mr_u.clone(), &[(mu.clone(), p), (tu.clone(), Val::Unit)], &tu, Val::Unit);
+    }
+    for p in [pv(None, 0), pv(Some(3), 100)] {
+        ck_err(&m, mr_u.clone(), &[(mu.clone(), p), (tu.clone(), Val::Unit)], &tu, ud);
+    }
+
+    // Option::{is_some, is_none, take, unwrap} (Option + AdtEnum).
+    let o6 = [(rty(mt, opt(tu8.clone())), pv(Some(6), 0))];
+    let a7 = [(rty(sh, adt_o.clone()), pv(Some(7), 0))];
+    ck_ok(&m, Op::OptionIsSome { inner: tu8.clone() }, &o6, &tb, Val::Bool(true));
+    ck_ok(&m, Op::OptionIsNone { inner: tu8.clone() }, &a7, &tb, Val::Bool(false));
+    let tk = call(&m, Op::OptionTake { inner: tu8.clone() }, &o6, &opt(tu8.clone()));
+    let CoreCallOutcome::Ok(tk_v, m2) = tk else { panic!("take") };
+    assert_eq!(tk_v, some7);
+    ck_ok(&m2, Op::OptionIsNone { inner: tu8.clone() }, &o6, &tb, Val::Bool(true));
+
+    // Try::branch & FromResidual on Result and Option (both layouts).
+    let res_t = adt2(20, 0, vec![tu8.clone()], vec![tb.clone()]);
+    let res_r = adt2(23, 0, vec![Ty::Never], vec![tb.clone()]);
+    let cf_r = adt2(26, 0, vec![tu8.clone()], vec![res_r.clone()]);
+    let opt_r = adt2(30, 0, vec![], vec![Ty::Never]);
+    let cf_o = adt2(33, 0, vec![tu8.clone()], vec![opt_r.clone()]);
+    let tb_r = Op::TryBranchResult { ok: tu8.clone(), err: tb.clone() };
+    let fr_r = Op::FromResidualResult { ok: tu8.clone(), err: tb.clone() };
+    let tb_o = Op::TryBranchOption { inner: tu8.clone() };
+    let fr_o = Op::FromResidualOption { inner: tu8.clone() };
+    let (ok5, et, ef) =
+        (av(0, vec![Val::u8(5)]), av(1, vec![Val::Bool(true)]), av(1, vec![Val::Bool(false)]));
+    let na = av(0, vec![]);
+    let o_none = [(opt(tu8.clone()), Val::OptionVal(None))];
+    let a_some9 = [(adt_o.clone(), av(1, vec![Val::u8(9)]))];
+    ck_ok(&m, tb_r.clone(), &[(res_t.clone(), ok5.clone())], &cf_r, ok5);
+    ck_ok(&m, tb_r, &[(res_t.clone(), et.clone())], &cf_r, av(1, vec![et]));
+    ck_ok(&m, fr_r, &[(res_r.clone(), ef.clone())], &res_t, ef);
+    ck_ok(&m, tb_o.clone(), &o_none, &cf_o, av(1, vec![na.clone()]));
+    ck_ok(&m, tb_o, &a_some9, &cf_o, av(0, vec![Val::u8(9)]));
+    ck_ok(
+        &m,
+        fr_o.clone(),
+        &[(opt_r.clone(), na.clone())],
+        &opt(tu8.clone()),
+        Val::OptionVal(None),
+    );
+    ck_ok(&m, fr_o, &[(opt_r, na.clone())], &adt_o, na);
+
+    // Negative controls: mutability, null/RO/dead, Vec Option, Try aliasing.
+    let (ru8, vt) = (rty(sh, tu8.clone()), Ty::Vec { elem: Box::new(tu8.clone()) });
+    let al_t = Ty::Tuple { fields: vec![rty(mt, tu8.clone()), rty(mt, tu8)] };
+    let al_res = adt2(40, 0, vec![al_t.clone()], vec![tb.clone()]);
+    let al_cf = adt2(43, 0, vec![al_t.clone()], vec![res_r]);
+    let al_v = av(0, vec![Val::Tuple(vec![pv(Some(2), 0), pv(Some(2), 0)])]);
+    let bad_cm = [(rty(mt, tu32.clone()), pv(Some(2), 0))];
+    let bad_cn = [(rty(sh, tu32.clone()), pv(None, 4))];
+    ck_err(&m, Op::ScalarClone { ty: tu32.clone() }, &bad_cm, &tu32, un);
+    ck_err(&m, Op::ScalarClone { ty: tu32.clone() }, &bad_cn, &tu32, ud);
+    for id in [3, 5] {
+        let a = [(rty(mt, tu32.clone()), pv(Some(id), 0)), (tu32.clone(), Val::u32(1))];
+        ck_err(&m, Op::MemReplace { ty: tu32.clone() }, &a, &tu32, ud);
+    }
+    let ov_a = [(rty(sh, opt(vt.clone())), pv(Some(6), 0))];
+    ck_err(&m, Op::OptionIsSome { inner: vt }, &ov_a, &tb, un);
+    let dang = [(opt(ru8.clone()), Val::OptionVal(Some(Box::new(pv(Some(5), 0)))))];
+    ck_err(&m, Op::OptionUnwrap { inner: ru8.clone() }, &dang, &ru8, ud);
+    ck_err(&m, Op::TryBranchResult { ok: al_t, err: tb }, &[(al_res, al_v)], &al_cf, ud);
+
+    // `check_try` preserves host decode-limit `Unsupported` instead of
+    // downgrading it to `Undefined`.
+    let big_box = Ty::Box {
+        pointee: Box::new(Ty::Array {
+            elem: Box::new(Ty::Unit),
+            len: MAX_HOST_ZST_ARRAY_ELEMS + 1,
+        }),
+    };
+    let big_cf = adt2(46, 0, vec![big_box.clone()], vec![adt2(49, 0, vec![], vec![Ty::Never])]);
+    let big_v = Val::OptionVal(Some(Box::new(Val::BoxPtr {
+        ptr: PtrVal { alloc_id: None, offset_bytes: 1, width: IntWidth::Isize },
+        len: None,
+    })));
+    ck_err(
+        &m,
+        Op::TryBranchOption { inner: big_box.clone() },
+        &[(opt(big_box), big_v)],
+        &big_cf,
+        un,
+    );
+}
+
+#[test]
+fn slice_ops_array_eq_partial_eq_ne_ref_int_and_unit_eq() {
+    use CoreCallOp as Op;
+    let (sh, mt, tu8, tu16) = (Mutability::Shared, Mutability::Mut, Ty::Int(U8), Ty::Int(U16));
+    let (tu32, tb, ud, un) = (Ty::Int(U32), Ty::Bool, FaultKind::Undefined, FaultKind::Unsupported);
+    let mut dead = alloc(9, 2, sh, init_b(&[1, 0, 0, 0]));
+    dead.live = false;
+    let ep = |id| encode_val(LE, &rty(sh, tu32.clone()), &pv(Some(id), 0), true).unwrap();
+    let m = MemoryState::new(
+        20,
+        vec![
+            alloc(1, 1, sh, init_b(&[1, 0, 2, 0, 3, 0, 4, 0])),
+            alloc(2, 2, sh, init_b(&7u32.to_le_bytes())),
+            alloc(3, 2, sh, init_b(&8u32.to_le_bytes())),
+            alloc(4, 3, sh, ep(2)),
+            alloc(5, 3, sh, ep(3)),
+            alloc(6, 3, sh, ep(9)),
+            alloc(7, 0, sh, init_b(&[10, 20])),
+            alloc(8, 0, sh, init_b(&[10, 21])),
+            alloc(10, 0, sh, init_b(&[OrderingVal::Less.tag_bits() as u8])),
+            alloc(11, 0, sh, init_b(&[0, 1])),
+            alloc(12, 0, sh, init_b(&[0, 2])),
+            dead,
+        ],
+    );
+    let (s8_s, s16_s) = (rty(sh, sl_ty(tu8.clone())), rty(sh, sl_ty(tu16.clone())));
+    let (s16_m, r16) = (rty(mt, sl_ty(tu16.clone())), rty(sh, tu16.clone()));
+    let sb_s = rty(sh, sl_ty(tb.clone()));
+    let r_ty = Ty::Range { elem: Box::new(Ty::Int(USIZE)) };
+    let rt_ty = Ty::RangeTo { elem: Box::new(Ty::Int(USIZE)) };
+    let rf_ty = Ty::RangeFrom { elem: Box::new(Ty::Int(USIZE)) };
+    let (sl, r13) = ((s16_s.clone(), spv(1, 0, 4)), (r_ty.clone(), Val::range(1, 3)));
+    let (r12, rt2) = ((r_ty.clone(), Val::range(1, 2)), (rt_ty, Val::range_to(2)));
+    let rf1 = (rf_ty, Val::range_from(1));
+    let u_arg = |n| (Ty::Int(USIZE), Val::usize_val(n));
+    let sp_s = Ty::Tuple { fields: vec![s16_s.clone(), s16_s.clone()] };
+    let sp_m = Ty::Tuple { fields: vec![s16_m.clone(), s16_m.clone()] };
+    let arr2 = Ty::Array { elem: Box::new(tu8.clone()), len: 2 };
+    let a7 = (rty(sh, arr2.clone()), pv(Some(7), 0));
+    let a8 = (rty(sh, arr2.clone()), pv(Some(8), 0));
+    let ra0 = (rty(sh, Ty::Array { elem: Box::new(tu8.clone()), len: 0 }), pv(None, 1));
+    let arr_u3 = Ty::Array { elem: Box::new(Ty::Unit), len: 3 };
+    let (rau3, rau3_null) =
+        ((rty(sh, arr_u3.clone()), pv(None, 1)), (rty(sh, arr_u3), pv(None, 0)));
+    let arr_u16_0 = Ty::Array { elem: Box::new(tu16.clone()), len: 0 };
+    let (ra16_ok, ra16_bad) =
+        ((rty(sh, arr_u16_0.clone()), pv(None, 2)), (rty(sh, arr_u16_0), pv(None, 1)));
+    let ro = (rty(sh, Ty::Ordering), pv(Some(10), 0));
+    let rr = rty(sh, rty(sh, tu32.clone()));
+    let (r4, r5, r6) =
+        ((rr.clone(), pv(Some(4), 0)), (rr.clone(), pv(Some(5), 0)), (rr, pv(Some(6), 0)));
+    let ru = rty(sh, Ty::Unit);
+    let (u1, u2, u0) = ((ru.clone(), pv(None, 1)), (ru.clone(), pv(Some(2), 0)), (ru, pv(None, 0)));
+
+    // Slice len on non-integer `<[bool]>::len` plus unchecked RangeTo/RangeFrom
+    // on `&[u16]` (verifying 2-byte stride), Range/RangeFrom indexing, and
+    // split_at (including boundary `mid == len` and `mid > len`).
+    let usz = Ty::Int(USIZE);
+    ck_ok(&m, Op::SliceLen, &[(sb_s.clone(), spv(11, 0, 2))], &usz, Val::usize_val(2));
+    ck_err(&m, Op::SliceLen, &[(sb_s, spv(12, 0, 2))], &usz, ud);
+    ck_err(&m, Op::SliceLen, &[(rty(sh, sl_ty(Ty::Unsupported)), spv(11, 0, 0))], &usz, un);
+    ck_ok(&m, Op::SliceGetUncheckedRangeTo, &[sl.clone(), rt2.clone()], &s16_s, spv(1, 0, 2));
+    ck_err(&m, Op::SliceGetUncheckedRangeTo, &[sl.clone(), rt2], &s16_m, ud);
+    ck_ok(&m, Op::SliceGetUncheckedRangeFrom, &[sl.clone(), rf1.clone()], &s16_s, spv(1, 2, 3));
+    ck_err(&m, Op::SliceGetUncheckedRangeFrom, &[sl.clone(), rf1.clone()], &s16_m, ud);
+    ck_ok(&m, Op::SliceGetUncheckedRange, &[sl.clone(), r13.clone()], &s16_s, spv(1, 2, 2));
+    ck_err(&m, Op::SliceGetUncheckedRange, &[sl.clone(), r13.clone()], &s16_m, ud);
+    ck_ok(&m, Op::SliceGetUncheckedIndex, &[sl.clone(), u_arg(2)], &r16, pv(Some(1), 4));
+    let oob = call(&m, Op::SliceGetUncheckedIndex, &[sl.clone(), u_arg(4)], &r16);
+    let oob_cls = Some(UbClass::SliceGetUncheckedOutOfBounds);
+    assert!(matches!(oob, CoreCallOutcome::Fault(f) if f.kind == ud && f.ub_class == oob_cls));
+    let e_sl = [(s16_s.clone(), spv(1, 0, 0))];
+    ck_ok(&m, Op::SliceIsEmpty { elem: tu16.clone() }, &e_sl, &tb, Val::Bool(true));
+    let sir16 = Op::SliceIndexRange { mutability: sh, elem: tu16.clone() };
+    ck_ok(&m, sir16.clone(), &[sl.clone(), r13], &s16_s, spv(1, 2, 2));
+    let r31 = [(s16_s, spv(1, 0, 4)), (r_ty, Val::range(3, 1))];
+    assert_eq!(call(&m, sir16, &r31, &rty(sh, sl_ty(tu16.clone()))), CoreCallOutcome::Panicked);
+    let sir8 = Op::SliceIndexRange { mutability: sh, elem: tu8.clone() };
+    let sirf8 = Op::SliceIndexRangeFrom { mutability: sh, elem: tu8.clone() };
+    ck_ok(&m, sir8, &[a7.clone(), r12], &s8_s, spv(7, 1, 1));
+    ck_ok(&m, sirf8, &[a7.clone(), rf1], &s8_s, spv(7, 1, 1));
+    let sp_ok = Op::SliceSplitAt { mutability: sh, elem: tu16.clone() };
+    let sp_w = Val::Tuple(vec![spv(1, 0, 1), spv(1, 2, 3)]);
+    ck_ok(&m, sp_ok.clone(), &[sl.clone(), u_arg(1)], &sp_s, sp_w);
+    let sp_end = Val::Tuple(vec![spv(1, 0, 4), spv(1, 8, 0)]);
+    ck_ok(&m, sp_ok.clone(), &[sl.clone(), u_arg(4)], &sp_s, sp_end);
+    assert_eq!(call(&m, sp_ok, &[sl.clone(), u_arg(5)], &sp_s), CoreCallOutcome::Panicked);
+    ck_err(&m, Op::SliceSplitAt { mutability: mt, elem: tu16.clone() }, &[sl, u_arg(1)], &sp_m, ud);
+
+    // ArrayEq, PartialEqNe (including provenance-free ZST paths),
+    // RefIntPartialEq, UnitPartialEq, and deferred Vec signature check.
+    let aeq2 = Op::ArrayEq { elem: tu8.clone(), len: 2 };
+    ck_ok(&m, aeq2.clone(), &[a7.clone(), a7.clone()], &tb, Val::Bool(true));
+    ck_ok(&m, aeq2, &[a7.clone(), a8.clone()], &tb, Val::Bool(false));
+    ck_ok(&m, Op::ArrayEq { elem: tu8.clone(), len: 0 }, &[ra0.clone(), ra0], &tb, Val::Bool(true));
+    let aeq_u3 = Op::ArrayEq { elem: Ty::Unit, len: 3 };
+    ck_ok(&m, aeq_u3.clone(), &[rau3.clone(), rau3.clone()], &tb, Val::Bool(true));
+    ck_err(&m, aeq_u3, &[rau3_null.clone(), rau3.clone()], &tb, ud);
+    let aeq_u16_0 = Op::ArrayEq { elem: tu16, len: 0 };
+    ck_ok(&m, aeq_u16_0.clone(), &[ra16_ok.clone(), ra16_ok.clone()], &tb, Val::Bool(true));
+    ck_err(&m, aeq_u16_0, &[ra16_bad, ra16_ok], &tb, ud);
+    let bad_arr =
+        call(&m, Op::ArrayEq { elem: tu8.clone(), len: 3 }, &[a7.clone(), a7.clone()], &tb);
+    assert!(
+        matches!(bad_arr, CoreCallOutcome::Fault(f) if f.kind == un && f.reason == INVALID_SIG)
+    );
+    ck_ok(&m, Op::PartialEqNe { ty: arr2 }, &[a7, a8], &tb, Val::Bool(true));
+    ck_ok(&m, Op::PartialEqNe { ty: Ty::Ordering }, &[ro.clone(), ro], &tb, Val::Bool(false));
+    ck_ok(&m, Op::PartialEqNe { ty: Ty::Unit }, &[u1.clone(), u1.clone()], &tb, Val::Bool(false));
+    ck_err(&m, Op::PartialEqNe { ty: Ty::Unit }, &[u0.clone(), u1.clone()], &tb, ud);
+    let ne_u3 = Op::PartialEqNe { ty: Ty::Array { elem: Box::new(Ty::Unit), len: 3 } };
+    ck_ok(&m, ne_u3.clone(), &[rau3.clone(), rau3], &tb, Val::Bool(false));
+    ck_err(
+        &m,
+        ne_u3,
+        &[rau3_null, (rty(sh, Ty::Array { elem: Box::new(Ty::Unit), len: 3 }), pv(None, 1))],
+        &tb,
+        ud,
+    );
+    let eq32 = Op::RefIntPartialEq { int_ty: U32, is_ne: false };
+    let ne32 = Op::RefIntPartialEq { int_ty: U32, is_ne: true };
+    ck_ok(&m, eq32.clone(), &[r4.clone(), r4.clone()], &tb, Val::Bool(true));
+    ck_ok(&m, ne32, &[r4.clone(), r5], &tb, Val::Bool(true));
+    ck_err(&m, eq32.clone(), &[r4.clone(), r6], &tb, ud);
+    ck_err(&m, eq32, &[(rty(mt, rty(sh, tu32)), pv(Some(4), 0)), r4], &tb, un);
+    ck_ok(&m, Op::UnitPartialEq { is_ne: false }, &[u1.clone(), u2], &tb, Val::Bool(true));
+    ck_ok(&m, Op::UnitPartialEq { is_ne: true }, &[u1.clone(), u1.clone()], &tb, Val::Bool(false));
+    ck_err(&m, Op::UnitPartialEq { is_ne: false }, &[u0, u1], &tb, ud);
+    ck_err(&m, Op::VecNew { elem: tu8.clone() }, &[], &Ty::Vec { elem: Box::new(tu8) }, un);
 }

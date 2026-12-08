@@ -588,6 +588,7 @@ fn format_val_expr_rust(
         Val::Unit => "()".into(),
         Val::RangeTo(end) => format!("..{end}usize"),
         Val::RangeFrom(start) => format!("{start}usize.."),
+        Val::Range { start, end } => format!("{start}usize..{end}usize"),
         Val::Array(elems) => {
             let elem_ty = match ty {
                 Some(Ty::Array { elem, .. }) => Some(elem.as_ref()),
