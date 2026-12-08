@@ -27,9 +27,10 @@ pub use self::{
         VEC_PTR_OFFSET_V2,
     },
     entry_mem::{
-        is_ref_enum_ty_v2, owned_heap_buf_valid_in_mem, owned_tree_ok_v2, owned_valid_in_mem,
-        rec_ty_wf_v2, ty_has_heap_handle_v2, ty_has_nested_heap_handle_v2, value_access_spans,
-        value_access_spans_list,
+        box_pointee_valid_in_mem, heap_buf_valid_in_mem, is_ref_enum_ty_v2,
+        owned_heap_buf_valid_in_mem, owned_tree_ok_v2, owned_valid_in_mem, rec_resolve_v2,
+        rec_ty_wf_v2, ty_has_heap_handle_v2, ty_has_nested_heap_handle_v2, unfold_rec_v2,
+        value_access_spans, value_access_spans_list,
     },
 };
 use crate::{
@@ -182,6 +183,13 @@ pub fn layout_of_ty(ty: &Ty, enable_profile_v2: bool) -> Option<LayoutData> {
 /// Check whether `offset` is divisible by `2^align_log2`.
 pub const fn offset_is_aligned(offset: u64, align_log2: u32) -> bool {
     if align_log2 >= u64::BITS { offset == 0 } else { offset.is_multiple_of(1u64 << align_log2) }
+}
+
+/// Dangling non-null aligned pointer without provenance for empty or ZST
+/// buffers, matching `Trusted.MirSemantics.danglingAligned`.
+pub const fn dangling_aligned(align_log2: u32) -> PtrVal {
+    let offset_bytes = if align_log2 < u64::BITS { 1u64 << align_log2 } else { 0 };
+    PtrVal { alloc_id: None, offset_bytes, width: IntWidth::Isize }
 }
 
 /// Byte place inside a memory allocation (`MemPlace`).
@@ -435,6 +443,28 @@ impl MemoryState {
         CallerMemory { allocations }
     }
 
+    /// Snapshot caller-visible allocations on Profile v2 return, appending
+    /// live mutable heap buffers created during the call that do not belong
+    /// to `orig` or `frame_local_alloc_ids`, matching
+    /// `Trusted.MirSemantics.extractReturnMemoryV2`.
+    pub fn extract_return_memory_v2(
+        &self,
+        orig: &CallerMemory,
+        frame_local_alloc_ids: &[u64],
+    ) -> CallerMemory {
+        let mut out = self.extract_caller_memory(orig);
+        for alloc in &self.allocations {
+            if alloc.live
+                && alloc.mutability == Mutability::Mut
+                && !orig.allocations.iter().any(|c| c.alloc_id == alloc.alloc_id)
+                && !frame_local_alloc_ids.contains(&alloc.alloc_id)
+            {
+                out.allocations.push(alloc.clone());
+            }
+        }
+        out
+    }
+
     fn reserve_alloc_id(&mut self) -> Result<u64, FaultDetail> {
         let id = self.next_alloc_id;
         let next = self
@@ -511,6 +541,36 @@ impl MemoryState {
     /// [`Self::try_allocate_stack`] so oversized requests fail closed.
     pub fn allocate_stack(&mut self, layout: LayoutData) -> MemPlace {
         self.try_allocate_stack(layout).expect("stack allocation id and size fit host limits")
+    }
+
+    /// Allocate a fresh mutable uninitialized heap buffer of `byte_size` bytes
+    /// and alignment `2^align_log2`, matching
+    /// `Trusted.MirSemantics.allocHeapBuffer` up to [`MAX_HOST_ALLOC_BYTES`].
+    ///
+    /// `AllocContracts.lean:64-78` models an unbounded heap; requests above
+    /// [`MAX_HOST_ALLOC_BYTES`] fail closed with [`FaultKind::Unsupported`]
+    /// instead of aborting the host process on out-of-memory.
+    pub fn try_alloc_heap_buffer(
+        &mut self,
+        byte_size: u64,
+        align_log2: u32,
+    ) -> Result<PtrVal, FaultDetail> {
+        if byte_size > MAX_HOST_ALLOC_BYTES {
+            return Err(FaultDetail::unsupported("allocation exceeds evaluator host byte limit"));
+        }
+        let place = self.try_allocate_stack(LayoutData { size: byte_size, align_log2 })?;
+        Ok(PtrVal { alloc_id: Some(place.alloc_id), offset_bytes: 0, width: IntWidth::Isize })
+    }
+
+    /// Retire an existing backing heap allocation when reallocated or dropped,
+    /// matching `Trusted.MirSemantics.retireHeapBuffer`.
+    pub fn retire_heap_buffer(&mut self, ptr: PtrVal) -> Result<(), FaultDetail> {
+        match ptr.alloc_id {
+            None => Ok(()),
+            Some(alloc_id) => {
+                self.deallocate_stack(MemPlace { alloc_id, offset: ptr.offset_bytes })
+            }
+        }
     }
 
     /// Deallocate the stack allocation beginning at `place`.

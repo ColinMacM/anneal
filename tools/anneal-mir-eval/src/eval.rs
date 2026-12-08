@@ -18,11 +18,13 @@ use alloc::{
 
 use serde::{Deserialize, Serialize};
 
+mod alloc_ops;
 mod core_ops_mem;
 mod core_ops_pure;
 
 pub use self::core_ops_mem::CoreCallOutcome;
 use self::{
+    alloc_ops::{eval_box_as_ref_v2, try_exec_alloc_core_call},
     core_ops_mem::try_exec_mem_core_call,
     core_ops_pure::{INVALID_CORE_CALL_SIG, try_exec_pure_core_call},
 };
@@ -37,9 +39,9 @@ use crate::{
         CallerMemory, ISIZE_MAX_BYTES, LayoutData, MemPlace, MemoryState, TargetEndian, decode_val,
         deinit_indirect, encode_val, eval_const_lit, has_escaping_rodata_ptr, int_layout,
         layout_of_ty, load_indirect, offset_is_aligned, owned_tree_ok_v2, ptr_add_in_mem,
-        ref_valid_in_mem, refs_stay_in_caller_mem, refs_valid_in_mem, refs_valid_in_mem_list,
-        slice_get_unchecked_check, spans_pairwise_disjoint, store_indirect, str_slice_utf8_in_mem,
-        valid_caller_memory, value_access_spans, value_access_spans_list,
+        rec_ty_wf_v2, ref_valid_in_mem, refs_stay_in_caller_mem, refs_valid_in_mem,
+        refs_valid_in_mem_list, slice_get_unchecked_check, spans_pairwise_disjoint, store_indirect,
+        str_slice_utf8_in_mem, valid_caller_memory, value_access_spans, value_access_spans_list,
     },
     ops::{eval_bin_op, eval_int_to_int_cast, eval_un_op},
     value::{
@@ -1542,9 +1544,19 @@ impl MachineState {
                         "returned references violate mutable-borrow disjointness",
                     ));
                 }
+                let frame_local_alloc_ids: Vec<u64> = self.frames[0]
+                    .locals
+                    .iter()
+                    .filter_map(|slot| match slot {
+                        LocalSlot::Indirect { place } => Some(place.alloc_id),
+                        _ => None,
+                    })
+                    .collect();
                 StepOutcome::Done(TerminalOut::Returned {
                     ret: ret_val,
-                    caller_mem: self.mem.extract_caller_memory(&self.caller_mem),
+                    caller_mem: self
+                        .mem
+                        .extract_return_memory_v2(&self.caller_mem, &frame_local_alloc_ids),
                 })
             }
             Terminator::Unreachable => StepOutcome::Fault(FaultDetail::undefined_classified(
@@ -1807,12 +1819,12 @@ impl MachineState {
                 })
             }
             Terminator::CoreCall { target: None, .. }
+            | Terminator::Drop { .. }
             | Terminator::Call { .. }
             | Terminator::SysrootCall { .. }
             | Terminator::CallNe { .. }
             | Terminator::CallVia { .. }
             | Terminator::CallIndirect { .. }
-            | Terminator::Drop { .. }
             | Terminator::Unsupported => {
                 StepOutcome::Fault(FaultDetail::unsupported("unmodeled Profile v2 MIR terminator"))
             }
@@ -2731,6 +2743,9 @@ pub fn validate_body_entry(body: &Body, config: &EvalConfig) -> Result<(), Fault
     }
     if !body.local_tys.iter().all(|ty| is_supported_local_ty(ty, config.enable_profile_v2())) {
         return Err(FaultDetail::unsupported("body contains unsupported local variable type"));
+    }
+    if config.enable_profile_v2() && !body.local_tys.iter().all(|ty| rec_ty_wf_v2(None, ty)) {
+        return Err(FaultDetail::unsupported("body contains ill-formed recursive local type"));
     }
     Ok(())
 }
@@ -3964,7 +3979,7 @@ fn copy_repr_of_ty_v2(ty: &Ty) -> CopyReprV2 {
         Ty::RangeTo { elem } | Ty::RangeFrom { elem } if elem.is_usize() => {
             CopyReprV2::Scalar { align_log2: 3 }
         }
-        Ty::Ref { pointee, .. } | Ty::RawPtr { pointee, .. } => {
+        Ty::Ref { pointee, .. } | Ty::RawPtr { pointee, .. } | Ty::Box { pointee } => {
             if pointee.is_unsized() {
                 CopyReprV2::ScalarPair { elem_align_log2: 3 }
             } else {
@@ -4052,7 +4067,6 @@ fn copy_repr_of_ty_v2(ty: &Ty) -> CopyReprV2 {
         | Ty::Simd { .. }
         | Ty::Struct(_)
         | Ty::Vec { .. }
-        | Ty::Box { .. }
         | Ty::RecAdt { .. }
         | Ty::RecSelf { .. }
         | Ty::AdtEnum(_)
@@ -4775,12 +4789,13 @@ fn promote_local_to_memory(
             // Intentional fail-closed lag vs. `Step.lean:1127`
             // (`promoteLocalToMemory`): Lean promotes any local with a
             // `layoutOfTyV2` layout, while Profile v2 here still rejects
-            // address-taken `Option` locals until `&Option<T>` locals are
-            // admitted (preserving edge-test coverage).
-            let Some(lay) = (!matches!(local_ty, Ty::Option { .. }))
-                .then(|| layout_of_ty(local_ty, true))
-                .flatten()
-            else {
+            // address-taken non-handle `Option` locals until `&Option<T>`
+            // locals are admitted (preserving edge-test coverage).
+            let allow_layout = !matches!(
+                local_ty,
+                Ty::Option { elem } if !matches!(elem.as_ref(), Ty::Box { .. } | Ty::Vec { .. })
+            );
+            let Some(lay) = allow_layout.then(|| layout_of_ty(local_ty, true)).flatten() else {
                 return Err(FaultDetail::unsupported(
                     "address-taken local has no Profile v2 layout",
                 ));
@@ -6348,6 +6363,18 @@ fn eval_rvalue_v2(
             };
             Ok(Val::Scalar(ScalarVal::new(dst_int.width, dst_int.signed, addr64 as u128)))
         }
+        Rvalue::Cast { cast_kind: CastKind::BoxAsRef, operand, ty } => {
+            let (src_ty, slot_val) =
+                eval_operand_to_slot_v2(body_locals, locals, moved, mem, operand, endian)?;
+            let ReadSlotVal::Init(v) = slot_val else {
+                let ReadSlotVal::Uninit(class) = slot_val else { unreachable!() };
+                return Err(FaultDetail::undefined_classified(
+                    class,
+                    "BoxAsRef reading uninitialized Box operand",
+                ));
+            };
+            eval_box_as_ref_v2(mem, endian, dst_ty, &src_ty, v, ty)
+        }
         Rvalue::Discriminant { place } => eval_discriminant_rvalue(
             body_locals,
             locals,
@@ -6485,7 +6512,6 @@ fn eval_rvalue_v2(
             cast_kind:
                 CastKind::Unsize
                 | CastKind::BoxAsRawPtr
-                | CastKind::BoxAsRef
                 | CastKind::Transmute
                 | CastKind::UnsafeFnPointer
                 | CastKind::Unsupported,
@@ -6585,7 +6611,9 @@ fn exec_core_call_op_with_mem(
     if let Some(res) = try_exec_pure_core_call(op, args, dst_ty) {
         return res.map(CoreCallValue::Returned);
     }
-    if let Some(outcome) = try_exec_mem_core_call(mem, op, args, dst_ty, endian) {
+    if let Some(outcome) = try_exec_alloc_core_call(mem, op, args, dst_ty, endian)
+        .or_else(|| try_exec_mem_core_call(mem, op, args, dst_ty, endian))
+    {
         return match outcome {
             CoreCallOutcome::Ok(v, next_mem) => {
                 *mem = next_mem;

@@ -181,14 +181,71 @@ pub fn is_supported_nested_ref_v2(inner_mut: Mutability, inner_pt: &Ty) -> bool 
     }
 }
 
-/// Whether `ty` belongs to the Profile v2 local type fragment, matching
-/// `Trusted.MirSemantics.isSupportedV2LocalTy`.
+/// Whether `ty` is a Profile v2 plain data type (scalars, fieldless enums,
+/// arrays, and structs thereof), matching `isSupportedV2DataTy`.
+pub fn is_supported_v2_data_ty(ty: &Ty) -> bool {
+    match ty {
+        Ty::Array { elem, .. } => is_supported_v2_data_ty(elem),
+        Ty::Struct(s) => s.fields.iter().all(is_supported_v2_data_ty),
+        t => t.as_overflow_pair().is_none() && is_supported_v1_local_ty(t),
+    }
+}
+
+fn box_inner(pt: &Ty) -> &Ty {
+    if let Ty::Slice { elem } = pt { elem } else { pt }
+}
+
+/// Whether `ty` is owned Profile v2 data (`isOwnedDataTyV2`).
+pub fn is_owned_data_ty_v2(ty: &Ty) -> bool {
+    match ty {
+        Ty::Vec { elem: p } | Ty::Box { pointee: p } if matches!(**p, Ty::RecSelf { .. }) => true,
+        Ty::Vec { elem } | Ty::Array { elem, .. } => is_owned_data_ty_v2(elem),
+        Ty::Box { pointee } => is_owned_data_ty_v2(box_inner(pointee)),
+        Ty::Struct(s) => s.fields.iter().all(is_owned_data_ty_v2),
+        Ty::Option { elem } => {
+            (matches!(**elem, Ty::Vec { .. } | Ty::Box { .. }) && is_owned_data_ty_v2(elem))
+                || (is_sized_no_ref_v2_ty(elem) && is_option_payload_supported_v2(elem))
+        }
+        Ty::RecAdt { defn, .. } => is_owned_data_ty_v2(defn),
+        Ty::AdtEnum(a) => a.variants.iter().all(is_owned_data_ty_v2),
+        t => is_supported_v2_data_ty(t),
+    }
+}
+
+/// Whether `ty` has drop glue in Profile v2 (`tyNeedsDropV2`).
+pub fn ty_needs_drop_v2(ty: &Ty) -> bool {
+    match ty {
+        Ty::Vec { .. }
+        | Ty::Box { .. }
+        | Ty::Unsupported
+        | Ty::RecAdt { .. }
+        | Ty::RecSelf { .. } => true,
+        Ty::Tuple { fields: xs } | Ty::Struct(StructTy { fields: xs, .. }) => {
+            xs.iter().any(ty_needs_drop_v2)
+        }
+        Ty::AdtEnum(a) => a.variants.iter().any(ty_needs_drop_v2),
+        Ty::Array { elem, len } => *len != 0 && ty_needs_drop_v2(elem),
+        Ty::Slice { elem }
+        | Ty::Option { elem }
+        | Ty::RangeTo { elem }
+        | Ty::RangeFrom { elem }
+        | Ty::Range { elem } => ty_needs_drop_v2(elem),
+        _ => false,
+    }
+}
+
+/// Whether `ty` belongs to the Profile v2 local type fragment
+/// (`Trusted.MirSemantics.isSupportedV2LocalTy`), failing closed on bare
+/// arrays, array references/raw pointers (`&[T; N]`, `*const/*mut [T; N]`),
+/// non-handle `&Option<T>`, and raw pointers to `Option<T>`.
 pub fn is_supported_v2_local_ty(ty: &Ty) -> bool {
     match ty {
         Ty::Bool | Ty::Int(_) | Ty::Char | Ty::Ordering | Ty::Unit | Ty::Never => true,
         Ty::Enum(ety) => enum_admitted(ety),
         Ty::OverflowPair(_) => true,
         Ty::Tuple { fields } => fields.iter().all(is_supported_v2_local_ty),
+        Ty::Vec { elem } => is_owned_data_ty_v2(elem),
+        Ty::Box { pointee } => is_owned_data_ty_v2(box_inner(pointee)),
         Ty::Ref { mutability: Mutability::Shared, pointee } if **pointee == Ty::Str => true,
         Ty::Ref { mutability: Mutability::Shared, pointee }
             if matches!(pointee.as_ref(), Ty::Ref { .. }) =>
@@ -200,14 +257,28 @@ pub fn is_supported_v2_local_ty(ty: &Ty) -> bool {
                 _ => unreachable!(),
             }
         }
-        Ty::Ref { pointee, .. } | Ty::RawPtr { pointee, .. } => match pointee.as_ref() {
-            Ty::Slice { elem } => matches!(elem.as_ref(), Ty::Int(_)),
-            other => other.as_overflow_pair().is_none() && is_supported_v1_local_ty(other),
+        Ty::Ref { pointee, .. } => match pointee.as_ref() {
+            Ty::Slice { elem } => is_sized_no_ref_v2_ty(elem) || is_owned_data_ty_v2(elem),
+            Ty::Vec { elem } => is_owned_data_ty_v2(elem),
+            Ty::Box { pointee: pt } => is_owned_data_ty_v2(box_inner(pt)),
+            Ty::Option { elem } => {
+                matches!(**elem, Ty::Box { .. } | Ty::Vec { .. }) && is_owned_data_ty_v2(elem)
+            }
+            Ty::Array { .. } => false,
+            other => is_sized_no_ref_v2_ty(other) || is_owned_data_ty_v2(other),
         },
-        Ty::RangeTo { elem } | Ty::RangeFrom { elem } => elem.is_usize(),
+        Ty::RawPtr { pointee, .. } => match pointee.as_ref() {
+            Ty::Slice { elem } => is_sized_no_ref_v2_ty(elem),
+            Ty::Array { .. } | Ty::Option { .. } => false,
+            other => is_sized_no_ref_v2_ty(other) || is_supported_v2_data_ty(other),
+        },
+        Ty::RangeTo { elem } | Ty::RangeFrom { elem } | Ty::Range { elem } => elem.is_usize(),
         Ty::Option { elem } => {
-            is_supported_v2_local_ty(elem) && is_option_payload_supported_v2(elem)
+            (is_supported_v2_local_ty(elem) && is_option_payload_supported_v2(elem))
+                || is_owned_data_ty_v2(ty)
         }
+        Ty::Struct(_) | Ty::RecAdt { .. } => is_owned_data_ty_v2(ty),
+        Ty::AdtEnum(_) => is_owned_data_ty_v2(ty) || crate::memory::is_ref_enum_ty_v2(ty),
         _ => false,
     }
 }

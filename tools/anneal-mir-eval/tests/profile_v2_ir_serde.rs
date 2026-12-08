@@ -100,8 +100,24 @@ fn ty_adt_heap_and_rec_serde_predicates_and_fail_closed() {
         assert_eq!(err.kind, FaultKind::Unsupported);
         let b = body_of(vec![Ty::Unit, ty.clone()], vec![], Terminator::Ret);
         let rep = probe_body(&prog_of(b.clone(), 2), 0, &ProbeConfig::default(), &cfg);
-        assert_eq!(rep.unsupported_count, 1);
-        assert_v2_unsup(b);
+        if matches!(ty, Ty::RecSelf { .. } | Ty::NonZero(_) | Ty::Float { .. }) {
+            assert_eq!(rep.unsupported_count, 1);
+            assert_v2_unsup(b);
+        } else {
+            assert_eq!(rep.unsupported_count, 0);
+            let tr = eval_body_with_caller_mem(
+                &prog_of(b, 2),
+                0,
+                &[],
+                CallerMemory::default(),
+                64,
+                &cfg,
+            );
+            assert!(matches!(
+                tr.outcome,
+                Outcome::Returned(TerminalOut::Returned { ret: Val::Unit, .. })
+            ));
+        }
     }
 
     let ref_u8 = Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(U8) };

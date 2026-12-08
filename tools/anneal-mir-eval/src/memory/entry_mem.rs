@@ -14,14 +14,14 @@ use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 
 use super::{
     Allocation, ISIZE_MAX_BYTES, MAX_HOST_DECODE_NODES, MemoryState, OWNED_WALK_PTR_REF_MSG,
-    RefAccessSpan, TargetEndian, WALK_DEPTH_LIMIT_MSG, decode_val_with_budget, layout_of_ty,
-    offset_is_aligned, preserves_unsupported, slice_from_raw_parts_check,
+    RefAccessSpan, TargetEndian, WALK_DEPTH_LIMIT_MSG, decode_val_with_budget, is_slice_all_init,
+    layout_of_ty, offset_is_aligned, preserves_unsupported, slice_from_raw_parts_check,
 };
 use crate::{
     ir::{AdtEnumTy, IntWidth, Mutability, StructTy, Ty},
     value::{
         AllocByte, FaultDetail, FaultKind, PtrVal, UbClass, Val, enum_admitted,
-        is_supported_v1_local_ty,
+        is_owned_data_ty_v2 as is_owned_data,
     },
 };
 
@@ -87,22 +87,6 @@ fn is_inhabited(ty: &Ty) -> bool {
         }
         Ty::Box { pointee } => matches!(**pointee, Ty::Slice { .. }) || is_inhabited(pointee),
         Ty::RangeTo { elem } | Ty::RangeFrom { elem } | Ty::Range { elem } => elem.is_usize(),
-    }
-}
-
-fn is_owned_data(ty: &Ty) -> bool {
-    match ty {
-        Ty::Vec { elem: p } | Ty::Box { pointee: p } if matches!(**p, Ty::RecSelf { .. }) => true,
-        Ty::Vec { elem } | Ty::Array { elem, .. } => is_owned_data(elem),
-        Ty::Box { pointee } => is_owned_data(box_inner(pointee)),
-        Ty::Struct(s) => s.fields.iter().all(is_owned_data),
-        Ty::Option { elem } => {
-            matches!(**elem, Ty::Bool | Ty::Unit | Ty::Int(_))
-                || (matches!(**elem, Ty::Vec { .. } | Ty::Box { .. }) && is_owned_data(elem))
-        }
-        Ty::RecAdt { defn, .. } => is_owned_data(defn),
-        Ty::AdtEnum(a) => a.variants.iter().all(is_owned_data),
-        t => t.as_overflow_pair().is_none() && is_supported_v1_local_ty(t),
     }
 }
 
@@ -241,6 +225,18 @@ fn close_rec(sb: Option<(u32, &Ty)>, ty: &Ty) -> Ty {
     }
 }
 
+/// Unfold a self-recursive binder `RecAdt(id, defn)` by replacing back-edges
+/// with the closed binder, matching `Trusted.MirSemantics.unfoldRecV2`.
+pub fn unfold_rec_v2(id: u32, defn: &Ty) -> Ty {
+    close_rec(Some((id, defn)), defn)
+}
+
+/// Close a handle element or pointee type under enclosing recursive binder `sb`
+/// and verify closed well-formedness (`Trusted.MirSemantics.recResolveV2`).
+pub fn rec_resolve_v2(sb: Option<(u32, &Ty)>, ty: &Ty) -> Option<Ty> {
+    let closed = close_rec(sb, ty);
+    rec_ty_wf_v2(None, &closed).then_some(closed)
+}
 fn raw_range_check(
     mem: &MemoryState,
     is_mut: bool,
@@ -325,6 +321,61 @@ fn heap_elems_with_budget(
         .collect()
 }
 
+/// Validate `len` initialized `elem` elements within `cap` capacity slots at
+/// `p` in `mem` (`Trusted.MirSemantics.heapBufValidInMem`).
+pub fn heap_buf_valid_in_mem(
+    mem: &MemoryState,
+    endian: TargetEndian,
+    is_mut: bool,
+    elem: &Ty,
+    p: PtrVal,
+    cap: u64,
+    len: u64,
+) -> Result<(), FaultDetail> {
+    let mut budget = MAX_HOST_DECODE_NODES;
+    heap_buf_valid_in_mem_with_budget(mem, endian, is_mut, elem, p, cap, len, &mut budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn heap_buf_valid_in_mem_with_budget(
+    mem: &MemoryState,
+    endian: TargetEndian,
+    is_mut: bool,
+    elem: &Ty,
+    p: PtrVal,
+    cap: u64,
+    len: u64,
+    budget: &mut u64,
+) -> Result<(), FaultDetail> {
+    req(p.width == IntWidth::Isize, "heap ptr width")?;
+    let lay = layout_of_ty(elem, true).ok_or_else(|| unsup("heap elem layout"))?;
+    req_ud(lay.size == 0 || len <= cap, "heap len > cap")?;
+    let chk = if lay.size == 0 { 0 } else { cap };
+    let opt_a = raw_range_check(mem, is_mut && chk > 0, lay.size, lay.align_log2, p, chk)?;
+    if lay.size == 0 || cap == 0 {
+        if lay.size == 0 && len > 0 {
+            dec_valid_with_budget(endian, elem, &[], budget)?;
+        }
+        return Ok(());
+    }
+    let a = opt_a.ok_or_else(|| ud("no prov"))?;
+    let (s, st) = (p.offset_bytes as usize, lay.size as usize);
+    if matches!(elem, Ty::Int(_)) {
+        let end = s + (len as usize) * st;
+        if !is_slice_all_init(&a.bytes[s..end]) {
+            return Err(FaultDetail::undefined_classified(
+                UbClass::RefPointeeUninitOrInvalid,
+                "uninitialized integer heap element",
+            ));
+        }
+        return Ok(());
+    }
+    (0..len as usize).try_for_each(|i| {
+        dec_valid_with_budget(endian, elem, &a.bytes[s + i * st..s + (i + 1) * st], budget)
+            .map(|_| ())
+    })
+}
+
 /// Validate an owned `Vec`/`Box` heap buffer (`ownedHeapBufValidInMem`).
 pub fn owned_heap_buf_valid_in_mem(
     mem: &MemoryState,
@@ -350,27 +401,38 @@ fn owned_heap_buf_valid_in_mem_with_budget(
     len: u64,
     budget: &mut u64,
 ) -> Result<(), FaultDetail> {
-    req(p.width == IntWidth::Isize, "heap ptr width")?;
+    heap_buf_valid_in_mem_with_budget(mem, endian, is_mut, elem, p, cap, len, budget)?;
     let lay = layout_of_ty(elem, true).ok_or_else(|| unsup("heap elem layout"))?;
-    req_ud(lay.size == 0 || len <= cap, "heap len > cap")?;
-    let chk = if lay.size == 0 { 0 } else { cap };
-    let opt_a = raw_range_check(mem, is_mut && chk > 0, lay.size, lay.align_log2, p, chk)?;
     if lay.size == 0 || cap == 0 {
-        if lay.size == 0 && len > 0 {
-            dec_valid_with_budget(endian, elem, &[], budget)?;
-        }
         return Ok(());
     }
-    let a = opt_a.ok_or_else(|| ud("no prov"))?;
-    let (s, st) = (p.offset_bytes as usize, lay.size as usize);
-    (0..len as usize).try_for_each(|i| {
-        dec_valid_with_budget(endian, elem, &a.bytes[s + i * st..s + (i + 1) * st], budget)
-            .map(|_| ())
-    })?;
+    let a = p.alloc_id.and_then(|id| mem.find(id)).ok_or_else(|| ud("no prov"))?;
     let exact = p.offset_bytes == 0
         && a.bytes.len() as u64 == cap * lay.size
         && a.align_log2 == lay.align_log2;
     req_ud(exact, "owned heap buffer layout mismatch")
+}
+
+/// Validate an owned `Box<pointee>` handle `(p, opt_len)` in `mem`
+/// (`Trusted.MirSemantics.boxPointeeValidInMem`).
+pub fn box_pointee_valid_in_mem(
+    mem: &MemoryState,
+    endian: TargetEndian,
+    is_mut: bool,
+    pointee: &Ty,
+    p: PtrVal,
+    opt_len: Option<u64>,
+) -> Result<(), FaultDetail> {
+    match (pointee, opt_len) {
+        (Ty::Slice { elem }, Some(len)) => {
+            owned_heap_buf_valid_in_mem(mem, endian, is_mut, elem, p, len, len)
+        }
+        (pt, None) => {
+            req(!pt.is_unsized(), "thin Box with unsized pointee")?;
+            owned_heap_buf_valid_in_mem(mem, endian, is_mut, pt, p, 1, 1)
+        }
+        _ => Err(unsup("Box pointee disagrees with metadata length")),
+    }
 }
 
 const MAX_WALK_DEPTH: usize = 512;

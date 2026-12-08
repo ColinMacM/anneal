@@ -311,7 +311,22 @@ fn remap_val_allocs(val: &Val, delta: u64) -> Val {
     map_val_allocs(val, &|id| id + delta)
 }
 
-fn materialize_case(candidates: &[ArgCandidate]) -> (Vec<Val>, CallerMemory) {
+fn charge_probe_bytes(remaining: &mut u64, bytes: u64) -> Option<()> {
+    *remaining = remaining.checked_sub(bytes)?;
+    Some(())
+}
+
+fn materialize_case_with_budget(
+    candidates: &[ArgCandidate],
+    remaining: &mut u64,
+) -> Option<(Vec<Val>, CallerMemory)> {
+    let mut total_bytes = 0u64;
+    for cand in candidates {
+        for alloc in &cand.allocs {
+            total_bytes = total_bytes.checked_add(alloc.bytes.len() as u64)?;
+        }
+    }
+    charge_probe_bytes(remaining, total_bytes)?;
     let mut args = Vec::with_capacity(candidates.len());
     let mut allocations = Vec::new();
     let mut next_alloc_id: u64 = 2;
@@ -331,7 +346,7 @@ fn materialize_case(candidates: &[ArgCandidate]) -> (Vec<Val>, CallerMemory) {
             next_alloc_id += max_local;
         }
     }
-    (args, CallerMemory { allocations })
+    Some((args, CallerMemory { allocations }))
 }
 
 fn boundary_values_for_int(ity: IntTy) -> Vec<Val> {
@@ -417,6 +432,7 @@ fn boundary_candidates_for_ref(
     mutability: Mutability,
     pointee: &Ty,
     endian: TargetEndian,
+    remaining_bytes: &mut u64,
 ) -> Option<Vec<ArgCandidate>> {
     match pointee {
         Ty::Slice { elem } => {
@@ -424,6 +440,7 @@ fn boundary_candidates_for_ref(
                 return None;
             };
             let lay = int_layout(ity.width);
+            charge_probe_bytes(remaining_bytes, lay.size.checked_mul(9)?)?;
             let elem_size = lay.size as usize;
             let align_addr = 1u64 << lay.align_log2;
             let mut out = Vec::new();
@@ -519,6 +536,7 @@ fn boundary_candidates_for_ref(
             for (bytes, offset_bytes, len) in
                 [(&b"a"[..], 0, 1), (multi_byte, 0, 6), (offset, 2, 3), (&[0xFF, 0xC0][..], 0, 2)]
             {
+                charge_probe_bytes(remaining_bytes, bytes.len() as u64)?;
                 out.push(ArgCandidate {
                     val: Val::SlicePtr {
                         ptr: PtrVal { alloc_id: Some(1), offset_bytes, width: IntWidth::Isize },
@@ -540,10 +558,10 @@ fn boundary_candidates_for_ref(
         }
         other => {
             let lay = layout_of_ty(other, true)?;
-            if lay.size > MAX_HOST_ALLOC_BYTES / 2 {
+            if lay.size > *remaining_bytes {
                 return None;
             }
-            let pointee_vals = boundary_candidates_for_ty(other, true, endian)?;
+            let pointee_vals = boundary_candidates_for_ty(other, true, endian, remaining_bytes)?;
             if pointee_vals.is_empty() {
                 // `&!` / `&mut !` is uninhabited because `refValidInMem`
                 // requires a valid pointee value.
@@ -559,6 +577,7 @@ fn boundary_candidates_for_ref(
                 })));
             }
             for cand in pointee_vals.into_iter().take(4) {
+                charge_probe_bytes(remaining_bytes, lay.size)?;
                 let bytes = encode_val(endian, other, &cand.val, true).ok()?;
                 out.push(ArgCandidate {
                     val: Val::Ptr(PtrVal {
@@ -584,6 +603,7 @@ fn boundary_candidates_for_raw_ptr(
     mutability: Mutability,
     pointee: &Ty,
     endian: TargetEndian,
+    remaining_bytes: &mut u64,
 ) -> Option<Vec<ArgCandidate>> {
     match pointee {
         Ty::Slice { elem } => {
@@ -591,6 +611,7 @@ fn boundary_candidates_for_raw_ptr(
                 return None;
             };
             let lay = int_layout(ity.width);
+            charge_probe_bytes(remaining_bytes, lay.size.checked_mul(4)?)?;
             let elem_size = lay.size as usize;
             let mut out = Vec::new();
             // Valid live 4-element raw slice pointer.
@@ -627,33 +648,43 @@ fn boundary_candidates_for_raw_ptr(
         }
         other => {
             let lay = layout_of_ty(other, true)?;
-            if lay.size > MAX_HOST_ALLOC_BYTES / 2 {
-                return None;
-            }
+            let fixed_copies = 2u64
+                + u64::from(lay.align_log2 > 0)
+                + u64::from(mutability == Mutability::Mut && lay.size > 0)
+                + u64::from(lay.size > 0);
+            let fixed_bytes = lay
+                .size
+                .checked_mul(fixed_copies)
+                .and_then(|n| n.checked_add(if lay.align_log2 > 0 { 4 } else { 0 }))?;
+            charge_probe_bytes(remaining_bytes, fixed_bytes)?;
             let mut out = Vec::new();
             // 1. Valid live mutable aligned allocation (for inhabited pointee).
-            if let Some(pointee_cands) = boundary_candidates_for_ty(other, true, endian)
+            if let Some(pointee_cands) =
+                boundary_candidates_for_ty(other, true, endian, remaining_bytes)
                 && let Some(first) = pointee_cands.first()
-                && let Ok(bytes) = encode_val(endian, other, &first.val, true)
             {
-                let mut padded = bytes.clone();
-                if lay.size > 0 {
-                    padded.extend_from_slice(&bytes);
+                let padded_len = if lay.size > 0 { lay.size.checked_mul(2)? } else { 0 };
+                charge_probe_bytes(remaining_bytes, padded_len)?;
+                if let Ok(bytes) = encode_val(endian, other, &first.val, true) {
+                    let mut padded = bytes.clone();
+                    if lay.size > 0 {
+                        padded.extend_from_slice(&bytes);
+                    }
+                    out.push(ArgCandidate {
+                        val: Val::Ptr(PtrVal {
+                            alloc_id: Some(1),
+                            offset_bytes: 0,
+                            width: IntWidth::Isize,
+                        }),
+                        allocs: vec![Allocation {
+                            alloc_id: 1,
+                            align_log2: lay.align_log2,
+                            mutability: Mutability::Mut,
+                            bytes: padded,
+                            live: true,
+                        }],
+                    });
                 }
-                out.push(ArgCandidate {
-                    val: Val::Ptr(PtrVal {
-                        alloc_id: Some(1),
-                        offset_bytes: 0,
-                        width: IntWidth::Isize,
-                    }),
-                    allocs: vec![Allocation {
-                        alloc_id: 1,
-                        align_log2: lay.align_log2,
-                        mutability: Mutability::Mut,
-                        bytes: padded,
-                        live: true,
-                    }],
-                });
             }
             // 2. Null raw pointer.
             out.push(ArgCandidate::pure(Val::Ptr(PtrVal {
@@ -760,6 +791,7 @@ fn boundary_candidates_for_ty(
     ty: &Ty,
     enable_profile_v2: bool,
     endian: TargetEndian,
+    remaining_bytes: &mut u64,
 ) -> Option<Vec<ArgCandidate>> {
     if let Some(ity) = ty.as_overflow_pair() {
         let mut out = Vec::new();
@@ -815,10 +847,10 @@ fn boundary_candidates_for_ty(
                 .collect(),
         ),
         Ty::Ref { mutability, pointee } if enable_profile_v2 && is_supported_v2_local_ty(ty) => {
-            boundary_candidates_for_ref(*mutability, pointee, endian)
+            boundary_candidates_for_ref(*mutability, pointee, endian, remaining_bytes)
         }
         Ty::RawPtr { mutability, pointee } if enable_profile_v2 && is_supported_v2_local_ty(ty) => {
-            boundary_candidates_for_raw_ptr(*mutability, pointee, endian)
+            boundary_candidates_for_raw_ptr(*mutability, pointee, endian, remaining_bytes)
         }
         Ty::Tuple { fields } if enable_profile_v2 => {
             if fields.is_empty() {
@@ -830,7 +862,7 @@ fn boundary_candidates_for_ty(
                 // Validate every field shape before short-circuiting on an
                 // uninhabited field (so `(Never, Unsupported)` returns `None`,
                 // not `Some([])`).
-                let vals = boundary_candidates_for_ty(f, true, endian)?;
+                let vals = boundary_candidates_for_ty(f, true, endian, remaining_bytes)?;
                 if vals.is_empty() {
                     uninhabited = true;
                 }
@@ -846,7 +878,7 @@ fn boundary_candidates_for_ty(
                 for vs in &per_field {
                     field_cands.push(vs[i % vs.len()].clone());
                 }
-                let (vals, cm) = materialize_case(&field_cands);
+                let (vals, cm) = materialize_case_with_budget(&field_cands, remaining_bytes)?;
                 // Re-base allocation ids back to `1..=k` for template storage.
                 let base_shift = 1u64;
                 let norm_vals: Vec<Val> =
@@ -864,7 +896,7 @@ fn boundary_candidates_for_ty(
             Some(tuples)
         }
         Ty::Option { elem } if enable_profile_v2 && is_supported_v2_local_ty(ty) => {
-            let inner_cands = boundary_candidates_for_ty(elem, true, endian)?;
+            let inner_cands = boundary_candidates_for_ty(elem, true, endian, remaining_bytes)?;
             let mut out = Vec::with_capacity(1 + inner_cands.len());
             out.push(ArgCandidate::pure(Val::OptionVal(None)));
             for cand in inner_cands {
@@ -889,6 +921,7 @@ fn random_candidate_for_ty(
     rng: &mut SplitMix64,
     enable_profile_v2: bool,
     endian: TargetEndian,
+    remaining_bytes: &mut u64,
 ) -> Option<ArgCandidate> {
     if !boundary_pool.is_empty() && (rng.next_u64() & 1) == 0 {
         return Some(boundary_pool[rng.choose_index(boundary_pool.len())].clone());
@@ -995,10 +1028,17 @@ fn random_candidate_for_ty(
         Ty::Tuple { fields } if enable_profile_v2 => {
             let mut field_cands = Vec::with_capacity(fields.len());
             for f in fields {
-                let pool = boundary_candidates_for_ty(f, true, endian)?;
-                field_cands.push(random_candidate_for_ty(f, &pool, rng, true, endian)?);
+                let pool = boundary_candidates_for_ty(f, true, endian, remaining_bytes)?;
+                field_cands.push(random_candidate_for_ty(
+                    f,
+                    &pool,
+                    rng,
+                    true,
+                    endian,
+                    remaining_bytes,
+                )?);
             }
-            let (vals, cm) = materialize_case(&field_cands);
+            let (vals, cm) = materialize_case_with_budget(&field_cands, remaining_bytes)?;
             let norm_vals: Vec<Val> =
                 vals.into_iter().map(|v| shift_val_allocs_down(&v, 1)).collect();
             let norm_allocs: Vec<Allocation> = cm
@@ -1015,11 +1055,11 @@ fn random_candidate_for_ty(
             if (rng.next_u64() & 3) == 0 {
                 return Some(ArgCandidate::pure(Val::OptionVal(None)));
             }
-            let pool = boundary_candidates_for_ty(elem, true, endian)?;
+            let pool = boundary_candidates_for_ty(elem, true, endian, remaining_bytes)?;
             if pool.is_empty() {
                 return Some(ArgCandidate::pure(Val::OptionVal(None)));
             }
-            let inner = random_candidate_for_ty(elem, &pool, rng, true, endian)?;
+            let inner = random_candidate_for_ty(elem, &pool, rng, true, endian, remaining_bytes)?;
             Some(ArgCandidate {
                 val: Val::OptionVal(Some(Box::new(inner.val))),
                 allocs: inner.allocs,
@@ -1035,20 +1075,25 @@ fn push_cartesian_prefix(
     idx: usize,
     cur: &mut Vec<ArgCandidate>,
     out: &mut Vec<(Vec<Val>, CallerMemory)>,
+    remaining_bytes: &mut u64,
+    exhausted: &mut bool,
 ) {
-    if out.len() >= budget {
+    if out.len() >= budget || *exhausted {
         return;
     }
     if idx == pools.len() {
-        out.push(materialize_case(cur));
+        match materialize_case_with_budget(cur, remaining_bytes) {
+            Some(case) => out.push(case),
+            None => *exhausted = true,
+        }
         return;
     }
     for cand in &pools[idx] {
-        if out.len() >= budget {
+        if out.len() >= budget || *exhausted {
             break;
         }
         cur.push(cand.clone());
-        push_cartesian_prefix(pools, budget, idx + 1, cur, out);
+        push_cartesian_prefix(pools, budget, idx + 1, cur, out, remaining_bytes, exhausted);
         cur.pop();
     }
 }
@@ -1150,12 +1195,18 @@ pub fn probe_body_with_policy(
 
     // Validate every parameter shape before short-circuiting on uninhabited
     // parameters (`!` or a tuple containing `!`) so an unsupported parameter
-    // after `!` still reports `unsupported_param_shape`.
+    // after `!` still reports `unsupported_param_shape`. Track a cumulative
+    // `MAX_HOST_ALLOC_BYTES` budget across all pools and materialized cases.
+    let mut remaining_bytes = MAX_HOST_ALLOC_BYTES;
     let mut pools = Vec::with_capacity(param_tys.len());
     let mut has_uninhabited = false;
     for ty in param_tys {
-        let Some(pool) = boundary_candidates_for_ty(ty, config.enable_profile_v2(), config.endian)
-        else {
+        let Some(pool) = boundary_candidates_for_ty(
+            ty,
+            config.enable_profile_v2(),
+            config.endian,
+            &mut remaining_bytes,
+        ) else {
             report.unsupported_param_shape = true;
             return report;
         };
@@ -1172,12 +1223,25 @@ pub fn probe_body_with_policy(
     let mut cases: Vec<(Vec<Val>, CallerMemory)> = Vec::new();
     let cartesian_budget = if param_tys.is_empty() { 1 } else { probe.max_cases / 2 + 1 };
     let mut cur = Vec::with_capacity(param_tys.len());
-    push_cartesian_prefix(&pools, cartesian_budget.min(probe.max_cases), 0, &mut cur, &mut cases);
+    let mut byte_budget_exhausted = false;
+    push_cartesian_prefix(
+        &pools,
+        cartesian_budget.min(probe.max_cases),
+        0,
+        &mut cur,
+        &mut cases,
+        &mut remaining_bytes,
+        &mut byte_budget_exhausted,
+    );
 
     let mut rng = SplitMix64::new(probe.seed);
     let mut attempts = 0usize;
     let max_attempts = probe.max_cases.saturating_mul(4).max(16);
-    while !param_tys.is_empty() && cases.len() < probe.max_cases && attempts < max_attempts {
+    while !param_tys.is_empty()
+        && !byte_budget_exhausted
+        && cases.len() < probe.max_cases
+        && attempts < max_attempts
+    {
         attempts += 1;
         let mut cands = Vec::with_capacity(param_tys.len());
         let mut ok = true;
@@ -1188,6 +1252,7 @@ pub fn probe_body_with_policy(
                 &mut rng,
                 config.enable_profile_v2(),
                 config.endian,
+                &mut remaining_bytes,
             ) {
                 Some(c) => cands.push(c),
                 None => {
@@ -1199,10 +1264,17 @@ pub fn probe_body_with_policy(
         if !ok {
             break;
         }
-        let materialized = materialize_case(&cands);
+        let Some(materialized) = materialize_case_with_budget(&cands, &mut remaining_bytes) else {
+            break;
+        };
         if !cases.contains(&materialized) {
             cases.push(materialized);
         }
+    }
+    drop(pools);
+    if cases.is_empty() && probe.max_cases > 0 {
+        report.unsupported_param_shape = true;
+        return report;
     }
 
     let mk_ce = |args, caller_mem, trace| {
