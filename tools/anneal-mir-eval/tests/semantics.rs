@@ -1240,8 +1240,10 @@ fn strict_profile_v1_rejections_and_semantic_edge_precedence() {
 fn profile_v2_refuses_call_sysroot_call_and_panicking_assert() {
     let v2_cfg = EvalConfig::profile_v2(TargetEndian::Little);
 
-    // 1. Profile v2 refuses `Terminator::Call` (`Unsupported`).
-    let prog_call = Program {
+    // 1. Profile v2 admits safe and intra-crate `unsafe fn` `Terminator::Call`
+    //    callees plus cleanup unwind edges under `-Cpanic=unwind`, while
+    //    rejecting cleanup unwind edges under `-Cpanic=abort` (`Unsupported`).
+    let mut prog_call = Program {
         scope: Scope::Crate,
         entry_def_id: 0,
         pointer_width_bits: 64,
@@ -1284,6 +1286,20 @@ fn profile_v2_refuses_call_sysroot_call_and_panicking_assert() {
         panic: PanicStrategy::Unwind,
         has_local_panic_handler: true,
     };
+    assert_returned(&eval_body_with_config(&prog_call, 0, &[], 32, &v2_cfg), Val::Unit);
+    prog_call.bodies[1].is_unsafe = true;
+    assert_returned(&eval_body_with_config(&prog_call, 0, &[], 32, &v2_cfg), Val::Unit);
+    prog_call.bodies[1].is_unsafe = false;
+    prog_call.bodies[0].blocks[0].terminator = Terminator::Call {
+        callee: 1,
+        args: vec![],
+        dst_local: 0,
+        dst_projection: Vec::new(),
+        target: Some(1),
+        unwind: UnwindAction::Cleanup { block: 1 },
+    };
+    assert_returned(&eval_body_with_config(&prog_call, 0, &[], 32, &v2_cfg), Val::Unit);
+    prog_call.panic = PanicStrategy::Abort;
     assert_fault(&eval_body_with_config(&prog_call, 0, &[], 32, &v2_cfg), FaultKind::Unsupported);
 
     // 2. Profile v2 refuses `Terminator::SysrootCall` (`Unsupported`).
@@ -2236,7 +2252,7 @@ fn zero_sized_memory_ops_check_allocation_and_alignment_only() {
 }
 
 #[test]
-fn profile_v2_ill_typed_tuple_and_call_fault_unsupported_before_uninit_ub() {
+fn profile_v2_ill_typed_tuple_and_call_arg_eval_order() {
     let cfg = EvalConfig::profile_v2(TargetEndian::Little);
 
     // Tuple aggregate assigning an uninitialized `bool` into a `u32` local
@@ -2272,9 +2288,12 @@ fn profile_v2_ill_typed_tuple_and_call_fault_unsupported_before_uninit_ub() {
         other => panic!("expected Unsupported fault, got {other:?}"),
     }
 
-    // `Terminator::Call` with mismatched arity/type and an uninitialized local
-    // must classify as `FaultKind::Unsupported` rather than `Undefined`.
-    let bad_call = Program {
+    // `Terminator::Call` evaluates argument operands before checking callee
+    // parameter types (`Trusted.MirSemantics.Step.evalCallV2`): an
+    // uninitialized local with a mismatched type faults `Undefined`
+    // (`UninitLocalRead`), while an initialized mismatched argument faults
+    // `Unsupported`.
+    let mut bad_call = Program {
         scope: Scope::Crate,
         entry_def_id: 0,
         pointer_width_bits: 64,
@@ -2324,6 +2343,21 @@ fn profile_v2_ill_typed_tuple_and_call_fault_unsupported_before_uninit_ub() {
         panic: PanicStrategy::Unwind,
         has_local_panic_handler: true,
     };
+    match eval_body_with_config(&bad_call, 0, &[], 100, &cfg).outcome {
+        Outcome::Fault(f) => {
+            assert_eq!(f.kind, FaultKind::Undefined, "{f:?}");
+            assert_eq!(f.ub_class, Some(UbClass::UninitLocalRead), "{f:?}");
+        }
+        other => panic!("expected Undefined fault, got {other:?}"),
+    }
+    bad_call.bodies[0].blocks[0].statements.push(Statement::Assign {
+        local: 1,
+        projection: vec![],
+        value: Rvalue::Use {
+            operand: Operand::Constant { ty: Ty::Bool, lit: ConstLit::Scalar { bits: 1 } },
+            with_retag: false,
+        },
+    });
     match eval_body_with_config(&bad_call, 0, &[], 100, &cfg).outcome {
         Outcome::Fault(f) => assert_eq!(f.kind, FaultKind::Unsupported, "{f:?}"),
         other => panic!("expected Unsupported fault, got {other:?}"),

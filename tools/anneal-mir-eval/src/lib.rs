@@ -14,9 +14,9 @@
 //! - Profile v1 executes scalar, enum, and overflow-pair bodies with
 //!   multi-frame intra-crate `Call` (refusing `unsafe fn` callees) and pinned
 //!   `core::num` `SysrootCall` frames.
-//! - Profile v2 executes single-frame pointer, reference, slice, `RangeTo`/
-//!   `RangeFrom`, `CoreCall`, `Assert`, and single-level `PartialTuple` bodies
-//!   over explicit `CallerMemory`.
+//! - Profile v2 executes multi-frame pointer, reference, slice, heap,
+//!   `RangeTo`/`RangeFrom`, `CoreCall`, `Assert`, `Drop`, and single-level
+//!   `PartialTuple` bodies over explicit `CallerMemory`.
 //! - Byte-level memory reads and writes (`MemoryState::{read_bytes,
 //!   write_bytes, write_uninit}`) always resolve `alloc_id` first and check
 //!   alignment even at size 0, matching `Trusted.MirSemantics.Memory`.
@@ -41,11 +41,11 @@ pub use counterexample::{
 pub use eval::{
     CallReturnTarget, CoreCallOutcome, EvalConfig, EvalProfile, FrameState, LocalSlot,
     MachineState, Outcome, Query, StepEvent, StepOutcome, StepTrace, TerminalOut,
-    body_mixes_refs_and_raw_ptrs_v2, drop_glue_v2, eval_body, eval_body_auto,
-    eval_body_by_identity, eval_body_with_caller_mem, eval_body_with_config, eval_body_with_query,
-    exec_core_call_op, exec_core_call_with_mem_outcome, is_drop_handle_ref_v2, is_undefined_fault,
-    sysroot_num_bin_op, sysroot_num_body, validate_body_entry, validate_body_in_program,
-    validate_program_config,
+    body_call_admitted_v2, body_has_nested_ref_signature_v2, body_mixes_refs_and_raw_ptrs_v2,
+    drop_glue_v2, eval_body, eval_body_auto, eval_body_by_identity, eval_body_with_caller_mem,
+    eval_body_with_config, eval_body_with_query, exec_core_call_op,
+    exec_core_call_with_mem_outcome, is_drop_handle_ref_v2, is_undefined_fault, sysroot_num_bin_op,
+    sysroot_num_body, validate_body_entry, validate_body_in_program, validate_program_config,
 };
 pub use ir::{
     AdtEnumLayout, AdtEnumTy, AdtTagEncoding, AggregateKind, AssertKind, BinOp, Block, Body,

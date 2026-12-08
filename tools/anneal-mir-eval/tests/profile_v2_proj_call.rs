@@ -7,16 +7,19 @@
 // those terms.
 
 //! Integration tests for Profile v2 `ProjectionElem::{Index, ConstantIndex}`
-//! reads, writes, borrows, copy-overlap hazards, projected discriminants, and
-//! projected drops.
+//! reads, writes, borrows, copy-overlap hazards, projected discriminants,
+//! projected drops, and multi-frame intra-crate `Call` / `CallNe` / `CallVia`
+//! / `Return`.
 
 #![forbid(unsafe_code)]
 
 use anneal_mir_eval::{
-    AllocByte, Allocation, Block, Body, CallerMemory, ConstLit, EvalConfig, FaultKind, IntTy,
-    IntWidth, Mutability, Operand, Outcome, PanicStrategy, Place, Program, ProjectionElem, PtrVal,
-    Rvalue, Scope, Statement, StructLayout, StructTy, TargetEndian, TerminalOut, Terminator, Ty,
-    UbClass, UnwindAction, Val, encode_val, eval_body_with_caller_mem,
+    AllocByte, Allocation, AssertKind, BinOp, Block, Body, CallVia, CallerMemory, ConstLit,
+    CoreCallOp, EvalConfig, FaultKind, IntTy, IntWidth, Mutability, Operand, Outcome,
+    PanicStrategy, Place, Program, ProjectionElem, PtrVal, RodataByte, Rvalue, Scope, Statement,
+    StructLayout, StructTy, TargetEndian, TerminalOut, Terminator, Ty, UbClass, UnwindAction, Val,
+    body_call_admitted_v2, body_has_nested_ref_signature_v2, encode_val, eval_body_with_caller_mem,
+    is_supported_v2_local_ty, validate_body_entry,
 };
 
 const U32: Ty = Ty::Int(IntTy { width: IntWidth::I32, signed: false });
@@ -699,5 +702,640 @@ fn deref_struct_field_borrows_and_copy_spans() {
     assert!(
         f.kind == FaultKind::Unsupported
             && f.reason == "unsupported AddressOf place projection in Profile v2"
+    );
+}
+
+fn b_of(ac: usize, tys: Vec<Ty>, blks: Vec<Block>) -> Body {
+    Body { arg_count: ac, is_unsafe: false, local_tys: tys, blocks: blks, identity: "t::f".into() }
+}
+fn blk(s: Vec<Statement>, t: Terminator) -> Block {
+    Block { statements: s, terminator: t, cleanup: false }
+}
+fn c1(ac: usize, tys: Vec<Ty>, s: Vec<Statement>, t: Terminator) -> Body {
+    b_of(ac, tys, vec![blk(s, t), ret_blk(vec![])])
+}
+fn set(l: u32, rv: Rvalue) -> Statement {
+    assign_p(l, vec![], rv)
+}
+fn cp(l: u32) -> Operand {
+    Operand::Copy { local: l, projection: vec![] }
+}
+fn mv(l: u32) -> Operand {
+    Operand::Move { local: l, projection: vec![] }
+}
+fn cu32(v: u128) -> Operand {
+    Operand::Constant { ty: U32, lit: ConstLit::Scalar { bits: v } }
+}
+fn rl(m: Mutability, l: u32) -> Rvalue {
+    Rvalue::Ref { mutability: m, place: Place::local(l) }
+}
+fn bin(op: BinOp, left: Operand, right: Operand) -> Rvalue {
+    Rvalue::Binary { op, left, right }
+}
+fn ct(callee: u32, args: Vec<Operand>, dst_local: u32, target: Option<u32>) -> Terminator {
+    let (dst_projection, unwind) = (vec![], UnwindAction::Continue);
+    Terminator::Call { callee, args, dst_local, dst_projection, target, unwind }
+}
+fn run_p(mut bodies: Vec<Body>, args: &[Val], cm: CallerMemory) -> Outcome {
+    bodies.iter_mut().enumerate().for_each(|(i, b)| b.identity = format!("t::f{i}"));
+    let p = Program {
+        scope: Scope::Crate,
+        bodies,
+        entry_def_id: 0,
+        pointer_width_bits: 64,
+        overflow_checks: false,
+        panic: PanicStrategy::Unwind,
+        has_local_panic_handler: false,
+        mir_profile_version: 2,
+    };
+    eval_body_with_caller_mem(&p, 0, args, cm, 256, &EvalConfig::profile_v2(LE)).outcome
+}
+fn ok_v(bs: Vec<Body>, args: &[Val], cm: CallerMemory) -> Val {
+    expect_ret(run_p(bs, args, cm)).0
+}
+
+#[test]
+fn profile_v2_multi_frame_call_call_ne_recursion_and_caller_mem() {
+    let (bx, empty) = (Ty::Box { pointee: Box::new(U32) }, CallerMemory::default());
+    let (r_sh, r_mt) = (ref_t(SH, U32), ref_t(MT, U32));
+    // 1. CallerMemory isolation: mutate caller_mem `&mut u32`, promote callee
+    //    stack local (stays excluded), return fresh heap `Box<u32>`.
+    let (op, dst, target, unwind) =
+        (CoreCallOp::BoxNew { pointee: U32 }, Place::local(0), Some(1), UnwindAction::Continue);
+    let bnew = Terminator::CoreCall {
+        op,
+        args: vec![Operand::Copy { local: 2, projection: vec![D] }],
+        dst,
+        target,
+        unwind,
+    };
+    let s1 = vec![assign_p(1, vec![D], use_u32(77)), set(3, use_u32(99)), set(4, rl(SH, 3))];
+    let bm = c1(2, vec![bx.clone(), r_mt.clone(), r_sh.clone(), U32, r_sh.clone()], s1, bnew);
+    let s0 = vec![set(2, use_u32(42)), set(3, rl(SH, 2))];
+    let e0 = c1(1, vec![bx, r_mt, U32, r_sh.clone()], s0, ct(1, vec![cp(1), cp(3)], 0, Some(1)));
+    let cm0 = CallerMemory { allocations: vec![alloc(1, 2, MT, u32_bytes(&[5]))] };
+    let (rb, rcm) = expect_ret(run_p(vec![e0, bm], &[Val::Ptr(ptr(1, 0))], cm0));
+    let Val::BoxPtr { ptr: bp, len: None } = rb else { panic!("expected BoxPtr") };
+    let by = |id| rcm.allocations.iter().find(|a| a.alloc_id == id).unwrap().bytes.clone();
+    let got = (rcm.allocations.len(), by(1), by(bp.alloc_id.unwrap()));
+    assert_eq!(got, (2, u32_bytes(&[77]), u32_bytes(&[42])));
+
+    // 2. Callee returns `&u32` into caller's stack local; caller reads it.
+    let id_r = b_of(1, vec![r_sh.clone(); 2], vec![ret_blk(vec![set(0, use_cp(1, vec![]))])]);
+    let cr0 = blk(vec![set(1, use_u32(123)), set(2, rl(SH, 1))], ct(1, vec![cp(2)], 3, Some(1)));
+    let cr_blks = vec![cr0, ret_blk(vec![set(0, use_cp(3, vec![D]))])];
+    let cr = b_of(0, vec![U32, U32, r_sh.clone(), r_sh], cr_blks);
+    assert_eq!(ok_v(vec![cr, id_r], &[], empty.clone()), Val::u32(123));
+
+    // 3. Recursive call: sum(4) == 10.
+    let sw = Terminator::SwitchInt { operand: cp(1), targets: vec![(0, 1)], otherwise: 2 };
+    let r2 = blk(vec![set(2, bin(BinOp::Sub, cp(1), cu32(1)))], ct(0, vec![cp(2)], 3, Some(3)));
+    let r3 = ret_blk(vec![set(0, bin(BinOp::Add, cp(1), cp(3)))]);
+    let rec =
+        b_of(1, vec![U32; 4], vec![blk(vec![], sw), ret_blk(vec![set(0, use_u32(0))]), r2, r3]);
+    assert_eq!(ok_v(vec![rec], &[Val::u32(4)], empty.clone()), Val::u32(10));
+
+    // 4. CallNe negates bool return; non-bool return faults Unsupported.
+    let eq_s = vec![set(0, bin(BinOp::Eq, cp(1), cp(2)))];
+    let eq = b_of(2, vec![Ty::Bool, U32, U32], vec![ret_blk(eq_s)]);
+    let ne_t = |args| {
+        let (dst_local, dst_projection, target, unwind) =
+            (0, vec![], Some(1), UnwindAction::Continue);
+        Terminator::CallNe { eq_callee: 1, args, dst_local, dst_projection, target, unwind }
+    };
+    let ne = c1(2, vec![Ty::Bool, U32, U32], vec![], ne_t(vec![cp(1), cp(2)]));
+    for (b, want) in [(5, false), (6, true)] {
+        let got = ok_v(vec![ne.clone(), eq.clone()], &[Val::u32(5), Val::u32(b)], empty.clone());
+        assert_eq!(got, Val::Bool(want));
+    }
+    let ret1 = b_of(0, vec![U32], vec![ret_blk(vec![set(0, use_u32(1))])]);
+    let bne = c1(0, vec![U32], vec![], ne_t(vec![]));
+    expect_fault(run_p(vec![bne, ret1], &[], empty), FaultKind::Unsupported, None);
+}
+
+#[test]
+fn profile_v2_call_via_ref_partial_eq_and_box_clone() {
+    let (r_sh, d_cp) = (ref_t(SH, U32), |l| Operand::Copy { local: l, projection: vec![D] });
+    let via_t = |via, args| {
+        let (dst_local, dst_projection, target, unwind) =
+            (0, vec![], Some(1), UnwindAction::Continue);
+        Terminator::CallVia { via, callee: 1, args, dst_local, dst_projection, target, unwind }
+    };
+    let eq_s = vec![set(0, bin(BinOp::Eq, d_cp(1), d_cp(2)))];
+    let eq_r = b_of(2, vec![Ty::Bool, r_sh.clone(), r_sh.clone()], vec![ret_blk(eq_s)]);
+    let rpe = |negate, im| {
+        let (r1, r2) = (ref_t(im, U32), ref_t(SH, ref_t(im, U32)));
+        let t = via_t(CallVia::RefPartialEq { negate }, vec![cp(3), cp(4)]);
+        let st = vec![set(3, rl(SH, 1)), set(4, rl(SH, 2))];
+        c1(2, vec![Ty::Bool, r1.clone(), r1, r2.clone(), r2], st, t)
+    };
+    let cm = CallerMemory {
+        allocations: vec![
+            alloc(1, 2, MT, u32_bytes(&[9])),
+            alloc(2, 2, MT, u32_bytes(&[9])),
+            alloc(3, 2, MT, u32_bytes(&[4])),
+        ],
+    };
+    let (p1, p2, p3) = (Val::Ptr(ptr(1, 0)), Val::Ptr(ptr(2, 0)), Val::Ptr(ptr(3, 0)));
+    for (neg, r, w) in [(false, p2.clone(), true), (true, p2.clone(), false), (true, p3, true)] {
+        let got = ok_v(vec![rpe(neg, SH), eq_r.clone()], &[p1.clone(), r], cm.clone());
+        assert_eq!(got, Val::Bool(w));
+    }
+    expect_fault(run_p(vec![rpe(false, MT), eq_r], &[p1, p2], cm), FaultKind::Unsupported, None);
+
+    // BoxClone for sized Box<u32> (fresh distinct heap alloc) and ZST Box<()>.
+    let bc_c = |pt: Ty| {
+        let bt = Ty::Box { pointee: Box::new(pt.clone()) };
+        let t = via_t(CallVia::BoxClone { pointee: pt }, vec![cp(1)]);
+        c1(1, vec![bt.clone(), ref_t(SH, bt)], vec![], t)
+    };
+    let bx = Ty::Box { pointee: Box::new(U32) };
+    let cl = b_of(1, vec![U32, r_sh], vec![ret_blk(vec![set(0, use_cp(1, vec![D]))])]);
+    let bh = encode_val(LE, &bx, &Val::BoxPtr { ptr: ptr(2, 0), len: None }, true).unwrap();
+    let cm_bc =
+        CallerMemory { allocations: vec![alloc(1, 3, SH, bh), alloc(2, 2, MT, u32_bytes(&[55]))] };
+    let (cv, rcm) = expect_ret(run_p(vec![bc_c(U32), cl], &[Val::Ptr(ptr(1, 0))], cm_bc));
+    let Val::BoxPtr { ptr: cp_p, len: None } = cv else { panic!("expected BoxPtr") };
+    let naid = cp_p.alloc_id.unwrap();
+    assert_ne!(naid, 2);
+    assert_eq!(
+        rcm.allocations.iter().find(|a| a.alloc_id == naid).unwrap().bytes,
+        u32_bytes(&[55])
+    );
+
+    let bu = Ty::Box { pointee: Box::new(Ty::Unit) };
+    let clu = b_of(1, vec![Ty::Unit, ref_t(SH, Ty::Unit)], vec![ret_blk(vec![])]);
+    let dang = PtrVal { alloc_id: None, offset_bytes: 1, width: IntWidth::Isize };
+    let ub = encode_val(LE, &bu, &Val::BoxPtr { ptr: dang, len: None }, true).unwrap();
+    let cm_u = CallerMemory { allocations: vec![alloc(1, 3, SH, ub)] };
+    let got_u = ok_v(vec![bc_c(Ty::Unit), clu], &[Val::Ptr(ptr(1, 0))], cm_u);
+    assert_eq!(got_u, Val::BoxPtr { ptr: dang, len: None });
+}
+
+#[test]
+fn profile_v2_call_admission_uaf_and_aliasing_rejections() {
+    let (empty, r_sh, r_mt) = (CallerMemory::default(), ref_t(SH, U32), ref_t(MT, U32));
+    assert!(is_supported_v2_local_ty(&ref_t(SH, r_sh.clone())));
+    assert!(is_supported_v2_local_ty(&ref_t(SH, r_mt.clone())));
+    assert!(is_supported_v2_local_ty(&ref_t(SH, ref_t(SH, sl_t(U32)))));
+    for bad in [
+        ref_t(MT, r_sh.clone()),
+        ref_t(MT, ref_t(SH, sl_t(U32))),
+        ref_t(SH, ref_t(SH, r_sh.clone())),
+        ref_t(SH, ref_t(SH, sl_t(raw_t(SH, U32)))),
+        Ty::Option { elem: Box::new(ref_t(SH, r_sh.clone())) },
+        arr_t(U32, 2),
+        ref_t(SH, arr_t(U32, 2)),
+        raw_t(SH, arr_t(U32, 2)),
+    ] {
+        assert!(!is_supported_v2_local_ty(&bad), "must reject {bad:?}");
+    }
+
+    let nsig = b_of(1, vec![Ty::Unit, ref_t(SH, r_sh.clone())], vec![ret_blk(vec![])]);
+    assert!(body_has_nested_ref_signature_v2(&nsig));
+    assert!(validate_body_entry(&nsig, &EvalConfig::profile_v2(LE)).is_err());
+    let mut unsf = b_of(0, vec![Ty::Unit], vec![ret_blk(vec![])]);
+    unsf.is_unsafe = true;
+    let (cond, expected, msg, target, unwind) =
+        (cu32(1), true, AssertKind::BoundsCheck, 1, UnwindAction::Continue);
+    let ba_t = Terminator::Assert { cond, expected, msg, target, unwind };
+    let bad_callees = [
+        nsig,
+        b_of(0, vec![Ty::Unit], vec![]),
+        b_of(0, vec![Ty::Unit, r_sh.clone(), raw_t(SH, U32)], vec![ret_blk(vec![])]),
+        c1(0, vec![Ty::Unit], vec![], ba_t),
+    ];
+    assert!(body_call_admitted_v2(&unsf));
+    assert!(bad_callees.iter().all(|b| !body_call_admitted_v2(b)));
+
+    // Escaping callee frame local ref -> UAF Undefined on callee Ret.
+    let esc_s = vec![set(1, use_u32(7)), set(0, rl(SH, 1))];
+    let esc = b_of(0, vec![r_sh.clone(), U32], vec![ret_blk(esc_s)]);
+    let ec_b =
+        vec![blk(vec![], ct(1, vec![], 1, Some(1))), ret_blk(vec![set(0, use_cp(1, vec![D]))])];
+    let esc_c = b_of(0, vec![U32, r_sh.clone()], ec_b);
+    expect_fault(run_p(vec![esc_c, esc], &[], empty.clone()), FaultKind::Undefined, None);
+
+    // Dead dst (UB), move==dst, indirect args/dst (Unsupported).
+    let id1 = b_of(1, vec![U32, U32], vec![ret_blk(vec![set(0, use_cp(1, vec![]))])]);
+    let id2 = b_of(2, vec![U32; 3], vec![ret_blk(vec![set(0, use_cp(1, vec![]))])]);
+    let ds = vec![Statement::StorageLive { local: 1 }, Statement::StorageDead { local: 1 }];
+    let dead = c1(0, vec![Ty::Unit, U32], ds, ct(1, vec![cu32(1)], 1, Some(1)));
+    let (u, c0) = (FaultKind::Undefined, |a| ct(1, a, 0, Some(1)));
+    expect_fault(
+        run_p(vec![dead, id1.clone()], &[], empty.clone()),
+        u,
+        Some(UbClass::DeadLocalAccess),
+    );
+    let u1 = c1(1, vec![U32, U32], vec![], ct(1, vec![mv(1)], 1, Some(1)));
+    let u2 = c1(1, vec![U32, U32, r_sh.clone()], vec![set(2, rl(SH, 1))], c0(vec![mv(1)]));
+    let u3 =
+        c1(2, vec![U32, U32, U32, r_sh.clone()], vec![set(3, rl(SH, 1))], c0(vec![cp(1), mv(2)]));
+    let u4 = c1(0, vec![U32, r_sh], vec![set(0, use_u32(1)), set(1, rl(SH, 0))], c0(vec![cu32(2)]));
+    for (ca, cb, args) in [
+        (u1, id1.clone(), vec![Val::u32(3)]),
+        (u2, id1.clone(), vec![Val::u32(3)]),
+        (u3, id2, vec![Val::u32(3), Val::u32(4)]),
+        (u4, id1, vec![]),
+    ] {
+        expect_fault(run_p(vec![ca, cb], &args, empty.clone()), FaultKind::Unsupported, None);
+    }
+
+    // Overlapping `&mut` passed to callee AND returned from callee.
+    let cm_m = CallerMemory { allocations: vec![alloc(1, 2, MT, u32_bytes(&[1]))] };
+    let two_m = b_of(2, vec![Ty::Unit, r_mt.clone(), r_mt.clone()], vec![ret_blk(vec![])]);
+    let reb = Rvalue::Ref { mutability: MT, place: Place { local: 1, projection: vec![D] } };
+    let ala = c1(
+        1,
+        vec![Ty::Unit, r_mt.clone(), r_mt.clone()],
+        vec![set(2, reb.clone())],
+        c0(vec![cp(1), cp(2)]),
+    );
+    let arg_p = [Val::Ptr(ptr(1, 0))];
+    expect_fault(
+        run_p(vec![ala, two_m], &arg_p, cm_m.clone()),
+        u,
+        Some(UbClass::EntryInvalidRefArg),
+    );
+    let pm = Ty::Tuple { fields: vec![r_mt.clone(), r_mt.clone()] };
+    let ral_s = vec![set(2, reb), set(0, Rvalue::AggregateTuple { fields: vec![cp(1), cp(2)] })];
+    let ral = b_of(1, vec![pm.clone(), r_mt.clone(), r_mt.clone()], vec![ret_blk(ral_s)]);
+    let alr = c1(1, vec![pm, r_mt], vec![], c0(vec![cp(1)]));
+    expect_fault(run_p(vec![alr, ral], &arg_p, cm_m), u, Some(UbClass::OverlappingMutRefsReturned));
+
+    // Argument evaluation precedes callee parameter-type checking
+    // (`Step/CallsTermV2.lean:740` `evalCallV2`): an uninitialized local whose
+    // type disagrees with the callee parameter faults `Undefined`
+    // (`UninitLocalRead`), whereas an initialized mismatched argument faults
+    // `Unsupported`.
+    let callee_u32 = b_of(1, vec![U32, U32], vec![ret_blk(vec![set(0, use_cp(1, vec![]))])]);
+    let uninit_mismatch = c1(0, vec![U32, Ty::Bool], vec![], c0(vec![cp(1)]));
+    expect_fault(
+        run_p(vec![uninit_mismatch, callee_u32.clone()], &[], empty.clone()),
+        u,
+        Some(UbClass::UninitLocalRead),
+    );
+    let init_mismatch = c1(
+        0,
+        vec![U32, Ty::Bool],
+        vec![set(
+            1,
+            Rvalue::Use {
+                operand: Operand::Constant { ty: Ty::Bool, lit: ConstLit::Scalar { bits: 1 } },
+                with_retag: false,
+            },
+        )],
+        c0(vec![cp(1)]),
+    );
+    expect_fault(run_p(vec![init_mismatch, callee_u32], &[], empty), FaultKind::Unsupported, None);
+}
+
+#[test]
+fn copy_deref_of_nested_ref_enforces_inner_validity() {
+    let tu8 = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
+    let c7 = Operand::Constant { ty: tu8.clone(), lit: ConstLit::Scalar { bits: 7 } };
+    let deref_cp = Operand::Copy { local: 3, projection: vec![D] };
+    let deref_mv = Operand::Move { local: 3, projection: vec![D] };
+    let empty = CallerMemory::default();
+
+    for inner_mut in [SH, MT] {
+        let r1 = ref_t(inner_mut, tu8.clone());
+        let r2 = ref_t(SH, r1.clone());
+        let tys = vec![Ty::Unit, tu8.clone(), r1.clone(), r2, r1];
+        let mk_base = |dead_inner: bool| {
+            let mut s = vec![
+                Statement::StorageLive { local: 1 },
+                assign_p(1, vec![], Rvalue::Use { operand: c7.clone(), with_retag: false }),
+                assign_p(2, vec![], Rvalue::Ref { mutability: inner_mut, place: Place::local(1) }),
+                assign_p(3, vec![], Rvalue::Ref { mutability: SH, place: Place::local(2) }),
+            ];
+            if dead_inner {
+                s.push(Statement::StorageDead { local: 1 });
+            }
+            s
+        };
+
+        // `Use(copy (*_3))` and `UseRetag(copy (*_3))` both fault `Undefined`
+        // when the inner referent is dead, and return `Unit` when alive
+        // (`Step/RvaluesV2.lean:929-952`).
+        for rval in [
+            Rvalue::Use { operand: deref_cp.clone(), with_retag: false },
+            Rvalue::UseRetag { operand: deref_cp.clone() },
+        ] {
+            let mut dead_s = mk_base(true);
+            dead_s.push(assign_p(4, vec![], rval.clone()));
+            expect_fault(
+                run_v2(0, tys.clone(), vec![ret_blk(dead_s)], &[], empty.clone()),
+                FaultKind::Undefined,
+                None,
+            );
+            let mut live_s = mk_base(false);
+            live_s.push(assign_p(4, vec![], rval));
+            let (ret, _) =
+                expect_ret(run_v2(0, tys.clone(), vec![ret_blk(live_s)], &[], empty.clone()));
+            assert_eq!(ret, Val::Unit);
+        }
+
+        // `Move` through a dereference projection stays `Unsupported` for both
+        // `Use` and `UseRetag` (`Step/PlacesV2.lean` `readPlaceV2`).
+        for mv_rv in [
+            Rvalue::Use { operand: deref_mv.clone(), with_retag: false },
+            Rvalue::UseRetag { operand: deref_mv.clone() },
+        ] {
+            let mut mv_s = mk_base(false);
+            mv_s.push(assign_p(4, vec![], mv_rv));
+            expect_fault(
+                run_v2(0, tys.clone(), vec![ret_blk(mv_s)], &[], empty.clone()),
+                FaultKind::Unsupported,
+                None,
+            );
+        }
+    }
+
+    // Deinitializing the inner referent via move also faults `Undefined` on
+    // `Use(copy (*_3))`.
+    let r1 = ref_t(SH, tu8.clone());
+    let r2 = ref_t(SH, r1.clone());
+    let uninit_s = vec![
+        assign_p(1, vec![], Rvalue::Use { operand: c7, with_retag: false }),
+        assign_p(2, vec![], Rvalue::Ref { mutability: SH, place: Place::local(1) }),
+        assign_p(3, vec![], Rvalue::Ref { mutability: SH, place: Place::local(2) }),
+        assign_p(
+            5,
+            vec![],
+            Rvalue::Use {
+                operand: Operand::Move { local: 1, projection: vec![] },
+                with_retag: false,
+            },
+        ),
+        assign_p(4, vec![], Rvalue::Use { operand: deref_cp, with_retag: false }),
+    ];
+    expect_fault(
+        run_v2(
+            0,
+            vec![Ty::Unit, tu8.clone(), r1.clone(), r2, r1, tu8],
+            vec![ret_blk(uninit_s)],
+            &[],
+            empty,
+        ),
+        FaultKind::Undefined,
+        None,
+    );
+}
+
+#[test]
+fn profile_v2_multi_frame_unwind_cleanup_and_box_clone_retirement() {
+    let (r_sh, r_mt) = (ref_t(SH, U32), ref_t(MT, U32));
+    let cfalse = Operand::Constant { ty: Ty::Bool, lit: ConstLit::Scalar { bits: 0 } };
+    let panic_assert = |uw| Terminator::Assert {
+        cond: cfalse.clone(),
+        expected: true,
+        msg: AssertKind::BoundsCheck,
+        target: 1,
+        unwind: uw,
+    };
+    let cleanup_blk = |stmts, term| Block { statements: stmts, terminator: term, cleanup: true };
+    let call_uw = |callee, args, dst_local, uw| Terminator::Call {
+        callee,
+        args,
+        dst_local,
+        dst_projection: vec![],
+        target: Some(1),
+        unwind: uw,
+    };
+
+    // Callee panics into its cleanup block, writes caller_mem &mut u32 = 33,
+    // executes UnwindResume (deallocating callee locals), then caller runs its
+    // cleanup block writing 77 and finishes via UnwindResume -> Unwound.
+    let callee = b_of(
+        1,
+        vec![Ty::Unit, r_mt.clone(), U32],
+        vec![
+            blk(vec![set(2, use_u32(11))], panic_assert(UnwindAction::Cleanup { block: 2 })),
+            ret_blk(vec![]),
+            cleanup_blk(vec![assign_p(1, vec![D], use_u32(33))], Terminator::UnwindResume),
+        ],
+    );
+    let caller = b_of(
+        1,
+        vec![Ty::Unit, r_mt],
+        vec![
+            blk(vec![], call_uw(1, vec![cp(1)], 0, UnwindAction::Cleanup { block: 2 })),
+            ret_blk(vec![]),
+            cleanup_blk(vec![assign_p(1, vec![D], use_u32(77))], Terminator::UnwindResume),
+        ],
+    );
+    let cm = CallerMemory { allocations: vec![alloc(1, 2, MT, u32_bytes(&[5]))] };
+    let Outcome::Returned(TerminalOut::Unwound { caller_mem }) =
+        run_p(vec![caller.clone(), callee.clone()], &[Val::Ptr(ptr(1, 0))], cm.clone())
+    else {
+        panic!("expected multi-frame Unwound");
+    };
+    assert_eq!(caller_mem.allocations.len(), 1);
+    assert_eq!(caller_mem.allocations[0].bytes, u32_bytes(&[77]));
+
+    // Under -Cpanic=abort, a Call with UnwindAction::Cleanup fails closed.
+    let mut bodies_abort = vec![caller, callee];
+    bodies_abort.iter_mut().enumerate().for_each(|(i, b)| b.identity = format!("t::a{i}"));
+    let p_abort = Program {
+        scope: Scope::Crate,
+        bodies: bodies_abort,
+        entry_def_id: 0,
+        pointer_width_bits: 64,
+        overflow_checks: false,
+        panic: PanicStrategy::Abort,
+        has_local_panic_handler: false,
+        mir_profile_version: 2,
+    };
+    let abort_out = eval_body_with_caller_mem(
+        &p_abort,
+        0,
+        &[Val::Ptr(ptr(1, 0))],
+        cm,
+        64,
+        &EvalConfig::profile_v2(LE),
+    )
+    .outcome;
+    assert!(matches!(abort_out, Outcome::Fault(f) if f.kind == FaultKind::Unsupported));
+
+    // Caller UnwindAction::{Terminate, Unreachable} on callee Continue unwind.
+    let panicking_callee = c1(0, vec![Ty::Unit], vec![], panic_assert(UnwindAction::Continue));
+    let call_term = c1(0, vec![Ty::Unit], vec![], call_uw(1, vec![], 0, UnwindAction::Terminate));
+    assert!(matches!(
+        run_p(vec![call_term, panicking_callee.clone()], &[], CallerMemory::default()),
+        Outcome::Aborted { .. }
+    ));
+    let call_unreach =
+        c1(0, vec![Ty::Unit], vec![], call_uw(1, vec![], 0, UnwindAction::Unreachable));
+    expect_fault(
+        run_p(vec![call_unreach, panicking_callee], &[], CallerMemory::default()),
+        FaultKind::Undefined,
+        None,
+    );
+
+    // CallVia::BoxClone unwinding from T::clone retires the pending heap buffer
+    // before propagating to caller's UnwindAction.
+    let bx = Ty::Box { pointee: Box::new(U32) };
+    let bc_panic_callee =
+        b_of(1, vec![U32, r_sh], vec![blk(vec![], panic_assert(UnwindAction::Continue))]);
+    let bc_caller = b_of(
+        1,
+        vec![bx.clone(), ref_t(SH, bx.clone())],
+        vec![
+            blk(
+                vec![],
+                Terminator::CallVia {
+                    via: CallVia::BoxClone { pointee: U32 },
+                    callee: 1,
+                    args: vec![cp(1)],
+                    dst_local: 0,
+                    dst_projection: vec![],
+                    target: Some(1),
+                    unwind: UnwindAction::Cleanup { block: 2 },
+                },
+            ),
+            ret_blk(vec![]),
+            cleanup_blk(vec![], Terminator::UnwindResume),
+        ],
+    );
+    let bh = encode_val(LE, &bx, &Val::BoxPtr { ptr: ptr(2, 0), len: None }, true).unwrap();
+    let cm_bc =
+        CallerMemory { allocations: vec![alloc(1, 3, SH, bh), alloc(2, 2, MT, u32_bytes(&[55]))] };
+    let Outcome::Returned(TerminalOut::Unwound { caller_mem: bc_cm }) =
+        run_p(vec![bc_caller, bc_panic_callee.clone()], &[Val::Ptr(ptr(1, 0))], cm_bc.clone())
+    else {
+        panic!("expected BoxClone unwind cleanup -> Unwound");
+    };
+    assert_eq!(bc_cm.allocations.len(), 2);
+
+    // Sized & ZST BoxClone unwind retire any heap buffer and reset dst_local.
+    let mk_bc_uw = |pt: Ty, cl_stmts| {
+        let box_t = Ty::Box { pointee: Box::new(pt.clone()) };
+        b_of(
+            1,
+            vec![box_t.clone(), ref_t(SH, box_t)],
+            vec![
+                blk(
+                    vec![],
+                    Terminator::CallVia {
+                        via: CallVia::BoxClone { pointee: pt },
+                        callee: 1,
+                        args: vec![cp(1)],
+                        dst_local: 0,
+                        dst_projection: vec![],
+                        target: Some(1),
+                        unwind: UnwindAction::Cleanup { block: 2 },
+                    },
+                ),
+                ret_blk(vec![]),
+                cleanup_blk(cl_stmts, Terminator::UnwindResume),
+            ],
+        )
+    };
+    expect_fault(
+        run_p(
+            vec![mk_bc_uw(U32, vec![set(0, use_cp(0, vec![]))]), bc_panic_callee],
+            &[Val::Ptr(ptr(1, 0))],
+            cm_bc,
+        ),
+        FaultKind::Undefined,
+        Some(UbClass::UninitLocalRead),
+    );
+    let bu = Ty::Box { pointee: Box::new(Ty::Unit) };
+    let dang = PtrVal { alloc_id: None, offset_bytes: 1, width: IntWidth::Isize };
+    let ub = encode_val(LE, &bu, &Val::BoxPtr { ptr: dang, len: None }, true).unwrap();
+    let cm_u = CallerMemory { allocations: vec![alloc(1, 3, SH, ub)] };
+    let bu_callee = b_of(
+        1,
+        vec![Ty::Unit, ref_t(SH, Ty::Unit)],
+        vec![blk(vec![], panic_assert(UnwindAction::Continue))],
+    );
+    let Outcome::Returned(TerminalOut::Unwound { caller_mem: bu_cm }) =
+        run_p(vec![mk_bc_uw(Ty::Unit, vec![]), bu_callee], &[Val::Ptr(ptr(1, 0))], cm_u)
+    else {
+        panic!("expected ZST BoxClone unwind -> Unwound");
+    };
+    assert_eq!(bu_cm.allocations.len(), 1);
+
+    // 3-frame unwind (`root Cleanup -> mid Continue -> leaf Continue`),
+    // 2-frame `Continue -> Continue -> Unwound`, non-root CoreCall/PanicAbort,
+    // and intra-crate `unsafe fn` calls (`#950`).
+    let mid = b_of(
+        0,
+        vec![Ty::Unit, U32, U32],
+        vec![
+            blk(vec![set(1, use_u32(9))], call_uw(2, vec![], 2, UnwindAction::Continue)),
+            ret_blk(vec![]),
+        ],
+    );
+    let leaf_core = b_of(
+        0,
+        vec![U32, Ty::Option { elem: Box::new(U32) }],
+        vec![
+            blk(
+                vec![set(
+                    1,
+                    Rvalue::AggregateOption { variant_idx: 0, inner_ty: U32, payload: None },
+                )],
+                Terminator::CoreCall {
+                    op: CoreCallOp::OptionUnwrap { inner: U32 },
+                    args: vec![cp(1)],
+                    dst: Place::local(0),
+                    target: Some(1),
+                    unwind: UnwindAction::Continue,
+                },
+            ),
+            ret_blk(vec![]),
+        ],
+    );
+    let root3 = b_of(
+        0,
+        vec![Ty::Unit],
+        vec![
+            blk(vec![], call_uw(1, vec![], 0, UnwindAction::Cleanup { block: 2 })),
+            ret_blk(vec![]),
+            cleanup_blk(vec![], Terminator::UnwindResume),
+        ],
+    );
+    assert!(matches!(
+        run_p(vec![root3, mid, leaf_core], &[], CallerMemory::default()),
+        Outcome::Returned(TerminalOut::Unwound { .. })
+    ));
+
+    let leaf_pabort = b_of(
+        0,
+        vec![Ty::Never],
+        vec![blk(
+            vec![],
+            Terminator::CoreCall {
+                op: CoreCallOp::PanicAbort,
+                args: vec![Operand::Constant {
+                    ty: ref_t(SH, Ty::Str),
+                    lit: ConstLit::RodataRef {
+                        bytes: b"boom".iter().map(|&byte| RodataByte::Init { byte }).collect(),
+                        align_log2: 0,
+                        offset_bytes: 0,
+                        slice_len: Some(4),
+                    },
+                }],
+                dst: Place::local(0),
+                target: None,
+                unwind: UnwindAction::Continue,
+            },
+        )],
+    );
+    let root_cont =
+        c1(0, vec![Ty::Unit, Ty::Never], vec![], call_uw(1, vec![], 1, UnwindAction::Continue));
+    assert!(matches!(
+        run_p(vec![root_cont, leaf_pabort], &[], CallerMemory::default()),
+        Outcome::Returned(TerminalOut::Unwound { .. })
+    ));
+
+    let mut unsf_callee = b_of(1, vec![U32, U32], vec![ret_blk(vec![set(0, use_cp(1, vec![]))])]);
+    unsf_callee.is_unsafe = true;
+    let safe_caller = c1(1, vec![U32, U32], vec![], ct(1, vec![cp(1)], 0, Some(1)));
+    assert_eq!(
+        ok_v(vec![safe_caller, unsf_callee], &[Val::u32(41)], CallerMemory::default()),
+        Val::u32(41)
     );
 }

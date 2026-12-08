@@ -234,6 +234,17 @@ pub fn ty_needs_drop_v2(ty: &Ty) -> bool {
     }
 }
 
+/// Whether `pt` may be the inner pointee of an intra-body `&&T` or `& &mut T`
+/// local (`Trusted.MirSemantics.isNestedRefInnerPointeeV2`).
+pub fn is_nested_ref_inner_pointee_v2(pt: &Ty) -> bool {
+    match pt {
+        Ty::Slice { .. } | Ty::Ref { .. } | Ty::RawPtr { .. } => false,
+        Ty::Vec { elem } => is_owned_data_ty_v2(elem),
+        Ty::Box { pointee } => is_owned_data_ty_v2(box_inner(pointee)),
+        other => is_sized_no_ref_v2_ty(other) || is_owned_data_ty_v2(other),
+    }
+}
+
 /// Whether `ty` belongs to the Profile v2 local type fragment
 /// (`Trusted.MirSemantics.isSupportedV2LocalTy`), failing closed on bare
 /// arrays, array references/raw pointers (`&[T; N]`, `*const/*mut [T; N]`),
@@ -247,22 +258,18 @@ pub fn is_supported_v2_local_ty(ty: &Ty) -> bool {
         Ty::Vec { elem } => is_owned_data_ty_v2(elem),
         Ty::Box { pointee } => is_owned_data_ty_v2(box_inner(pointee)),
         Ty::Ref { mutability: Mutability::Shared, pointee } if **pointee == Ty::Str => true,
-        Ty::Ref { mutability: Mutability::Shared, pointee }
-            if matches!(pointee.as_ref(), Ty::Ref { .. }) =>
-        {
-            match pointee.as_ref() {
-                Ty::Ref { mutability: inner_mut, pointee: inner_pt } => {
-                    is_supported_nested_ref_v2(*inner_mut, inner_pt)
-                }
-                _ => unreachable!(),
-            }
-        }
-        Ty::Ref { pointee, .. } => match pointee.as_ref() {
+        Ty::Ref { mutability, pointee } => match pointee.as_ref() {
             Ty::Slice { elem } => is_sized_no_ref_v2_ty(elem) || is_owned_data_ty_v2(elem),
             Ty::Vec { elem } => is_owned_data_ty_v2(elem),
             Ty::Box { pointee: pt } => is_owned_data_ty_v2(box_inner(pt)),
             Ty::Option { elem } => {
                 matches!(**elem, Ty::Box { .. } | Ty::Vec { .. }) && is_owned_data_ty_v2(elem)
+            }
+            Ty::Ref { mutability: inner_mut, pointee: inner_pt }
+                if *mutability == Mutability::Shared =>
+            {
+                is_supported_nested_ref_v2(*inner_mut, inner_pt)
+                    || is_nested_ref_inner_pointee_v2(inner_pt)
             }
             Ty::Array { .. } => false,
             other => is_sized_no_ref_v2_ty(other) || is_owned_data_ty_v2(other),

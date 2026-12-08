@@ -33,14 +33,19 @@ CI ergonomics:
      `SysrootCall`, and unchecked arithmetic.
    - Profile v2 matches `Trusted.MirSemantics.{Layout,Memory,Bytes,Step}`
      including `CallerMemory`, thin and wide slice pointers, `PtrMetadata`,
-     `BinOp::Offset`, `CastKind::{PtrToPtr,IntToPtr}`, `Rvalue::{UseRetag,Ref,
-     AddressOf,AggregateRangeTo,AggregateRangeFrom}`, `CoreCallOp`, `Assert`
+     `BinOp::Offset`, `CastKind::{PtrToPtr,IntToPtr}`,
+     `Rvalue::{UseRetag,Ref,AddressOf,AggregateRangeTo,AggregateRangeFrom}`,
+     `CoreCallOp`, multi-frame intra-crate `Call` / `CallNe` /
+     `CallVia::{RefPartialEq, BoxClone}` (safe and `unsafe fn` callees, plus
+     `-Cpanic=unwind` cleanup and `UnwindResume` propagation and pending
+     `BoxClone` heap-buffer retirement) and non-root `Return`, `Assert`
      (`MisalignedPtrDeref`/`NullPtrDeref` -> `Unsupported`; safe panicking
      asserts (`BoundsCheck`, `DivByZero`, `RemByZero`, `Overflow(Div|Rem)`,
      plus `Overflow(Add|Sub|Mul|Shl|Shr)` and `OverflowNeg` when
-     `overflow_checks` is enabled) match `evalAssertFailure` and end in
-     `Outcome::Aborted` under `-Cpanic=abort` without a crate-local
-     `#[panic_handler]` on a non-cleanup unwind action, and `Unsupported`
+     `overflow_checks` is enabled) match `evalAssertFailure` without a
+     crate-local `#[panic_handler]`, routing `-Cpanic=abort` to `Aborted`,
+     `-Cpanic=unwind` `Continue`/`Terminate`/`Unreachable`/`Cleanup` to
+     `Unwound`/`Aborted`/`Undefined`/cleanup blocks, and `Unsupported`
      otherwise), chained `Deref` + `Index`/`ConstantIndex`/`Field` place
      projections (reads, writes, `Ref`, `AddressOf`, and copy-hazard spans),
      single-level `PartialTuple` moves, and allocation-checked zero-sized
@@ -49,9 +54,9 @@ CI ergonomics:
      `&str` arm of `evalRodataRefConstV2`; initialized non-UTF-8 bytes fail
      closed with `Unsupported`, checked with `core::str::from_utf8`. Diverging
      `CoreCallOp::PanicAbort` (`core::panicking::{panic, panic_nounwind}`)
-     matches `validatePanicAbortArgs` and `evalCorePanicAbort`: it ends in
-     `Outcome::Aborted` under `-Cpanic=abort` without a crate-local
-     `#[panic_handler]` on a non-cleanup unwind action, and is `Unsupported`
+     matches `validatePanicAbortArgs` and `evalCorePanicAbort`, routing
+     panics via `eval_unwind_panic_v2` / `propagate_unwind_v2` without a
+     crate-local `#[panic_handler]`, and failing closed as `Unsupported`
      otherwise.
    - `Option<T>` locals (`T` one of `()`, `bool`, a reference, an integer,
      or a raw pointer, per `isOptionPayloadSupportedV2`) match
@@ -59,14 +64,12 @@ CI ergonomics:
      the `.downcast 1` then `.field 0` payload copy (`Undefined` on `None`),
      and the `NumChecked{Add,Sub,Mul}` and `OptionUnwrap` core calls. On
      `None`, `OptionUnwrap` checks destination liveness first (`Undefined` on
-     a dead destination) and otherwise matches `evalCorePanicAbort`
-     (`Outcome::Aborted` under `-Cpanic=abort` without a crate-local
-     `#[panic_handler]` on a non-cleanup unwind action; `Unsupported`
-     otherwise). Full-body Profile v2 evaluation reaches `ScalarClone`, scalar
-     `MemReplace`, `SliceIndexRangeFrom`, `SliceSplitAt`, `SliceIsEmpty`,
-     `SliceGetUncheckedIndex` on integer slices, `RefIntPartialEq`,
-     `UnitPartialEq`, and scalar `PartialEqNe`. Direct calls via
-     `exec_core_call_with_mem_outcome` also evaluate
+     a dead destination) and otherwise matches `eval_unwind_panic_v2` /
+     `propagate_unwind_v2`. Full-body Profile v2 evaluation reaches
+     `ScalarClone`, scalar `MemReplace`, `SliceIndexRangeFrom`,
+     `SliceSplitAt`, `SliceIsEmpty`, `SliceGetUncheckedIndex` on integer
+     slices, `RefIntPartialEq`, `UnitPartialEq`, and scalar `PartialEqNe`.
+     Direct calls via `exec_core_call_with_mem_outcome` also evaluate
      `Option{IsSome,IsNone,Take}`, `TryBranch*`, `FromResidual*`,
      `SliceIndexRange`, `SliceGetUncheckedRange*`, and `ArrayEq` (and
      `&Option<T>`, `Range`, `&[T; N]`, and `AdtEnum` forms of the other
