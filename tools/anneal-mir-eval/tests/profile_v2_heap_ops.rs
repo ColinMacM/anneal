@@ -6,16 +6,18 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-//! Integration tests for Profile v2 heap `Box` contracts and
-//! `CastKind::BoxAsRef` (`AllocContracts.lean` & `Step.lean`).
+//! Integration tests for Profile v2 heap `Box`/`Vec` contracts,
+//! `CastKind::BoxAsRef`, and `Terminator::Drop` (`AllocContracts.lean` &
+//! `Step.lean`).
 
 use anneal_mir_eval::{
-    AllocByte, Allocation, Block, Body, CallerMemory, CastKind, ConstLit, CoreCallOp,
-    CoreCallOutcome, EvalConfig, FaultKind, IntTy, IntWidth, MAX_HOST_ALLOC_BYTES,
-    MAX_HOST_ZST_ARRAY_ELEMS, MemoryState, Mutability, Operand, Outcome, PanicStrategy, Place,
-    ProbeConfig, Program, PtrVal, Rvalue, Scope, Statement, StructLayout, StructTy, TargetEndian,
-    TerminalOut, Terminator, Ty, UnwindAction, Val, dangling_aligned, encode_val,
-    eval_body_with_caller_mem, exec_core_call_with_mem_outcome, probe_body,
+    AdtEnumLayout, AdtEnumTy, AdtTagEncoding, AllocByte, Allocation, Block, Body, CallerMemory,
+    CastKind, ConstLit, CoreCallOp, CoreCallOutcome, EvalConfig, FaultKind, IntTy, IntWidth,
+    MAX_HOST_ALLOC_BYTES, MAX_HOST_ZST_ARRAY_ELEMS, MemoryState, Mutability, Operand, Outcome,
+    PanicStrategy, Place, ProbeConfig, Program, ProjectionElem, PtrVal, Rvalue, Scope, Statement,
+    StructLayout, StructTy, TargetEndian, TerminalOut, Terminator, Ty, UnwindAction, Val,
+    dangling_aligned, drop_glue_v2, encode_val, eval_body_with_caller_mem,
+    exec_core_call_with_mem_outcome, is_drop_handle_ref_v2, probe_body, ty_needs_drop_v2,
 };
 
 const LE: TargetEndian = TargetEndian::Little;
@@ -33,6 +35,15 @@ fn sl(t: Ty) -> Ty {
 }
 fn rty(m: Mutability, pt: Ty) -> Ty {
     Ty::Ref { mutability: m, pointee: Box::new(pt) }
+}
+fn opt(t: Ty) -> Ty {
+    Ty::Option { elem: Box::new(t) }
+}
+fn st(id: u32, size: usize, al: u32, offs: &[usize], fields: Vec<Ty>) -> Ty {
+    Ty::Struct(StructTy {
+        layout: StructLayout { id, size, align_log2: al, field_offsets: offs.to_vec() },
+        fields,
+    })
 }
 fn ptr(id: Option<u64>, off: u64) -> PtrVal {
     PtrVal { alloc_id: id, offset_bytes: off, width: IntWidth::Isize }
@@ -68,6 +79,10 @@ fn run_v2(ac: usize, tys: Vec<Ty>, blks: Vec<Block>, args: &[Val], cm: CallerMem
 }
 fn ret_blk(statements: Vec<Statement>) -> Block {
     Block { statements, terminator: Terminator::Ret, cleanup: false }
+}
+fn drop_blk(place: Place, target: u32) -> Block {
+    let terminator = Terminator::Drop { place, target, unwind: UnwindAction::Continue };
+    Block { statements: Vec::new(), terminator, cleanup: false }
 }
 fn assign(local: u32, value: Rvalue) -> Statement {
     Statement::Assign { local, projection: Vec::new(), value }
@@ -370,4 +385,275 @@ fn box_new_host_cap_zst_entry_duplicate_buf_and_probe_bounds() {
     let one_3m = probe_tys(vec![Ty::Unit, rp_3m.clone()], 16);
     assert!(!one_3m.unsupported_param_shape && one_3m.cases_run <= 4);
     assert!(probe_tys(vec![Ty::Unit, rp_3m.clone(), rp_3m], 16).unsupported_param_shape);
+}
+
+#[test]
+fn drop_terminator_glue_projected_places_rec_adt_and_uaf() {
+    let (tu8, tu32) = (Ty::Int(U8), Ty::Int(U32));
+    let bu32 = bx(tu32.clone());
+    let bv = bxv(Some(3), None);
+    assert!(ty_needs_drop_v2(&bu32) && !ty_needs_drop_v2(&tu32));
+    assert!(
+        is_drop_handle_ref_v2(&[rty(MT, bu32.clone())], 0)
+            && !is_drop_handle_ref_v2(&[rty(SH, bu32.clone())], 0)
+    );
+
+    // Unprojected Drop retires Box buffer; reading a saved &u32 afterward
+    // faults Undefined (UAF).
+    let cm3 = CallerMemory { allocations: vec![alloc(3, 2, MT, init_b(&5u32.to_le_bytes()))] };
+    let b0 = Block {
+        statements: vec![assign(
+            2,
+            Rvalue::Cast {
+                cast_kind: CastKind::BoxAsRef,
+                operand: Operand::Copy { local: 1, projection: vec![] },
+                ty: rty(SH, tu32.clone()),
+            },
+        )],
+        terminator: Terminator::Drop {
+            place: Place::local(1),
+            target: 1,
+            unwind: UnwindAction::Continue,
+        },
+        cleanup: false,
+    };
+    let b1 = ret_blk(vec![assign(
+        0,
+        Rvalue::Use {
+            operand: Operand::Copy { local: 2, projection: vec![ProjectionElem::Deref] },
+            with_retag: false,
+        },
+    )]);
+    let uaf = run_v2(
+        1,
+        vec![tu32.clone(), bu32.clone(), rty(SH, tu32.clone())],
+        vec![b0, b1],
+        std::slice::from_ref(&bv),
+        cm3.clone(),
+    );
+    assert!(is_fault(&uaf, FaultKind::Undefined));
+
+    // Handle-ref Drop(*r) on &mut Box<u32> retires & deinits; &mut Vec<u8>
+    // stays deferred.
+    let cm_h = CallerMemory {
+        allocations: vec![
+            alloc(2, 3, MT, encode_val(LE, &bu32, &bv, true).unwrap()),
+            alloc(3, 2, MT, init_b(&9u32.to_le_bytes())),
+        ],
+    };
+    let dh = run_v2(
+        1,
+        vec![Ty::Unit, rty(MT, bu32.clone())],
+        vec![
+            drop_blk(Place { local: 1, projection: vec![ProjectionElem::Deref] }, 1),
+            ret_blk(vec![]),
+        ],
+        &[Val::Ptr(ptr(Some(2), 0))],
+        cm_h,
+    );
+    let Outcome::Returned(TerminalOut::Returned { caller_mem, .. }) = dh else { panic!("{dh:?}") };
+    assert!(
+        !caller_mem.allocations[1].live
+            && caller_mem.allocations[0].bytes.iter().all(|b| matches!(b, AllocByte::Uninit))
+    );
+    let vty = Ty::Vec { elem: Box::new(tu8.clone()) };
+    let dv = run_v2(
+        1,
+        vec![Ty::Unit, rty(MT, vty.clone())],
+        vec![
+            drop_blk(Place { local: 1, projection: vec![ProjectionElem::Deref] }, 1),
+            ret_blk(vec![]),
+        ],
+        &[Val::Ptr(ptr(Some(2), 0))],
+        CallerMemory {
+            allocations: vec![alloc(
+                2,
+                3,
+                MT,
+                encode_val(LE, &vty, &Val::Vec { ptr: dangling_aligned(0), cap: 0, len: 0 }, true)
+                    .unwrap(),
+            )],
+        },
+    );
+    assert!(is_fault(&dv, FaultKind::Unsupported));
+
+    // Projected drops: tuple field t.0, deref struct field (*r).0, Option
+    // downcast, RecAdt, AdtEnum, and Index refusal.
+    let f0 = ProjectionElem::Field { field_idx: 0, ty: bu32.clone() };
+    let f1 = ProjectionElem::Field { field_idx: 1, ty: bu32.clone() };
+    let cm34 = CallerMemory {
+        allocations: vec![
+            alloc(3, 2, MT, init_b(&1u32.to_le_bytes())),
+            alloc(4, 2, MT, init_b(&2u32.to_le_bytes())),
+        ],
+    };
+    let tup_drop = run_v2(
+        1,
+        vec![bu32.clone(), Ty::Tuple { fields: vec![bu32.clone(), bu32.clone()] }],
+        vec![
+            drop_blk(Place { local: 1, projection: vec![f0.clone()] }, 1),
+            ret_blk(vec![assign(
+                0,
+                Rvalue::Use {
+                    operand: Operand::Move { local: 1, projection: vec![f1] },
+                    with_retag: false,
+                },
+            )]),
+        ],
+        &[Val::Tuple(vec![bv.clone(), bxv(Some(4), None)])],
+        cm34.clone(),
+    );
+    let Outcome::Returned(TerminalOut::Returned { caller_mem: cm_td, .. }) = tup_drop else {
+        panic!("{tup_drop:?}")
+    };
+    assert!(!cm_td.allocations[0].live && cm_td.allocations[1].live);
+
+    let pair_s = st(20, 16, 3, &[0, 8], vec![bu32.clone(), tu32.clone()]);
+    let cm_s = CallerMemory {
+        allocations: vec![
+            alloc(
+                2,
+                3,
+                MT,
+                encode_val(LE, &pair_s, &Val::Tuple(vec![bv.clone(), Val::u32(7)]), true).unwrap(),
+            ),
+            alloc(3, 2, MT, init_b(&5u32.to_le_bytes())),
+        ],
+    };
+    let sd = run_v2(
+        1,
+        vec![Ty::Unit, rty(MT, pair_s.clone())],
+        vec![
+            drop_blk(Place { local: 1, projection: vec![ProjectionElem::Deref, f0.clone()] }, 1),
+            ret_blk(vec![]),
+        ],
+        &[Val::Ptr(ptr(Some(2), 0))],
+        cm_s,
+    );
+    let Outcome::Returned(TerminalOut::Returned { caller_mem: cm_sd, .. }) = sd else {
+        panic!("{sd:?}")
+    };
+    assert!(
+        !cm_sd.allocations[1].live
+            && cm_sd.allocations[0].bytes[8..12] == init_b(&7u32.to_le_bytes())
+    );
+
+    let dc = Place { local: 1, projection: vec![ProjectionElem::Downcast { variant_idx: 1 }, f0] };
+    let ob = opt(bu32.clone());
+    let ob_some = run_v2(
+        1,
+        vec![Ty::Unit, ob.clone()],
+        vec![drop_blk(dc.clone(), 1), ret_blk(vec![])],
+        &[Val::OptionVal(Some(Box::new(bv)))],
+        cm3,
+    );
+    let Outcome::Returned(TerminalOut::Returned { caller_mem: cm_ob, .. }) = ob_some else {
+        panic!("{ob_some:?}")
+    };
+    assert!(!cm_ob.allocations[0].live);
+    assert!(is_fault(
+        &run_v2(
+            1,
+            vec![Ty::Unit, ob],
+            vec![drop_blk(dc, 1), ret_blk(vec![])],
+            &[Val::OptionVal(None)],
+            CallerMemory::default()
+        ),
+        FaultKind::Undefined
+    ));
+
+    let node_s = st(30, 16, 3, &[0, 8], vec![tu32.clone(), opt(bx(Ty::RecSelf { id: 30 }))]);
+    let node_ty = Ty::RecAdt { id: 30, defn: Box::new(node_s) };
+    let n2 = Val::Tuple(vec![Val::u32(2), Val::OptionVal(None)]);
+    let n1 = Val::Tuple(vec![Val::u32(1), Val::OptionVal(Some(Box::new(bxv(Some(4), None))))]);
+    let mut rm = MemoryState::new(
+        10,
+        vec![
+            alloc(3, 3, MT, encode_val(LE, &node_ty, &n1, true).unwrap()),
+            alloc(4, 3, MT, encode_val(LE, &node_ty, &n2, true).unwrap()),
+        ],
+    );
+    drop_glue_v2(&mut rm, LE, &bx(node_ty), &bxv(Some(3), None)).unwrap();
+    assert!(!rm.find(3).unwrap().live && !rm.find(4).unwrap().live);
+
+    let elay = AdtEnumLayout {
+        id: 40,
+        size: 16,
+        align_log2: 3,
+        tag_offset: 0,
+        tag: U8,
+        discr: U8,
+        encoding: AdtTagEncoding::Direct,
+        tag_valid_start: 0,
+        tag_valid_end: 1,
+        discriminants: vec![0, 1],
+    };
+    let adt_ty = Ty::AdtEnum(Box::new(AdtEnumTy {
+        layout: elay,
+        local: true,
+        variants: vec![st(41, 16, 3, &[], vec![]), st(42, 16, 3, &[8], vec![bu32.clone()])],
+    }));
+    let mut am = MemoryState::new(10, vec![alloc(3, 2, MT, init_b(&11u32.to_le_bytes()))]);
+    drop_glue_v2(
+        &mut am,
+        LE,
+        &adt_ty,
+        &Val::AdtVal { variant: 1, payload: Box::new(Val::Tuple(vec![bxv(Some(3), None)])) },
+    )
+    .unwrap();
+    assert!(!am.find(3).unwrap().live);
+
+    // Dropping a caller-owned `Box<u32>` marks `live = false` while preserving
+    // its bytes in the returned `CallerMemory` (`Memory.lean:176-178`,
+    // `449-451`).
+    let b42 = init_b(&42u32.to_le_bytes());
+    let cm20 = CallerMemory { allocations: vec![alloc(20, 2, MT, b42.clone())] };
+    let free_caller = run_v2(
+        1,
+        vec![Ty::Unit, bu32],
+        vec![drop_blk(Place::local(1), 1), ret_blk(vec![])],
+        &[bxv(Some(20), None)],
+        cm20,
+    );
+    let Outcome::Returned(TerminalOut::Returned { caller_mem: cm_dead, .. }) = free_caller else {
+        panic!("{free_caller:?}")
+    };
+    assert_eq!(cm_dead.allocations.len(), 1);
+    assert!(!cm_dead.allocations[0].live && cm_dead.allocations[0].bytes == b42);
+
+    let idx_drop = run_v2(
+        1,
+        vec![Ty::Unit, pair_s],
+        vec![
+            drop_blk(Place { local: 1, projection: vec![ProjectionElem::Index { local: 1 }] }, 1),
+            ret_blk(vec![]),
+        ],
+        &[Val::Tuple(vec![bxv(Some(3), None), Val::u32(0)])],
+        cm34,
+    );
+    assert!(is_fault(&idx_drop, FaultKind::Unsupported));
+
+    // Iterative drop worklist handles deep 520-node `RecAdt` chains without
+    // overflowing the host stack and still fails closed via fuel on cycles.
+    let deep_s = st(31, 16, 3, &[0, 8], vec![tu32, opt(bx(Ty::RecSelf { id: 31 }))]);
+    let deep_ty = Ty::RecAdt { id: 31, defn: Box::new(deep_s) };
+    let mut deep_allocs = Vec::with_capacity(520);
+    for id in 10u64..530 {
+        let nxt = if id + 1 < 530 { Some(bxv(Some(id + 1), None)) } else { None };
+        let nv = Val::Tuple(vec![Val::u32(id as u32), Val::OptionVal(nxt.map(Box::new))]);
+        deep_allocs.push(alloc(id, 3, MT, encode_val(LE, &deep_ty, &nv, true).unwrap()));
+    }
+    let mut deep_m = MemoryState::new(1000, deep_allocs);
+    drop_glue_v2(&mut deep_m, LE, &bx(deep_ty.clone()), &bxv(Some(10), None)).unwrap();
+    assert!(deep_m.allocations.iter().all(|a| !a.live));
+    let cyc_nv =
+        Val::Tuple(vec![Val::u32(10), Val::OptionVal(Some(Box::new(bxv(Some(10), None))))]);
+    let mut cyc_m = MemoryState::new(
+        10,
+        vec![alloc(10, 3, MT, encode_val(LE, &deep_ty, &cyc_nv, true).unwrap())],
+    );
+    assert_eq!(
+        drop_glue_v2(&mut cyc_m, LE, &bx(deep_ty), &bxv(Some(10), None)).unwrap_err().kind,
+        FaultKind::Unsupported
+    );
 }

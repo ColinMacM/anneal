@@ -21,12 +21,16 @@ use serde::{Deserialize, Serialize};
 mod alloc_ops;
 mod core_ops_mem;
 mod core_ops_pure;
+mod drop;
 
-pub use self::core_ops_mem::CoreCallOutcome;
+pub use self::{
+    alloc_ops::drop_glue_v2, core_ops_mem::CoreCallOutcome, drop::is_drop_handle_ref_v2,
+};
 use self::{
     alloc_ops::{eval_box_as_ref_v2, try_exec_alloc_core_call},
     core_ops_mem::try_exec_mem_core_call,
     core_ops_pure::{INVALID_CORE_CALL_SIG, try_exec_pure_core_call},
+    drop::eval_drop_terminator_v2,
 };
 use crate::{
     ir::{
@@ -1803,6 +1807,31 @@ impl MachineState {
                     "panicAbort",
                 )
             }
+            Terminator::Drop { place, target, unwind: _ } => {
+                let mut next_locals = self.frames[0].locals.clone();
+                let mut next_moved = self.moved_locals_per_frame[0].clone();
+                let mut next_move_bytes = self.move_deinit_bytes.clone();
+                let mut next_mem = self.mem.clone();
+                let mut moved =
+                    MoveTracker { locals: &mut next_moved, bytes: &mut next_move_bytes };
+                if let Err(err) = eval_drop_terminator_v2(
+                    &body.local_tys,
+                    &mut next_locals,
+                    &mut moved,
+                    &mut next_mem,
+                    place,
+                    config.endian,
+                ) {
+                    return StepOutcome::Fault(err);
+                }
+                self.frames[0].locals = next_locals;
+                self.moved_locals_per_frame[0] = next_moved;
+                self.move_deinit_bytes = next_move_bytes;
+                self.mem = next_mem;
+                self.frames[0].block_idx = *target as usize;
+                self.frames[0].stmt_idx = 0;
+                StepOutcome::Stepped { summary: format!("drop(_{}->bb{target})", place.local) }
+            }
             Terminator::UnwindResume => {
                 if !bb.cleanup {
                     return StepOutcome::Fault(FaultDetail::unsupported(
@@ -1819,7 +1848,6 @@ impl MachineState {
                 })
             }
             Terminator::CoreCall { target: None, .. }
-            | Terminator::Drop { .. }
             | Terminator::Call { .. }
             | Terminator::SysrootCall { .. }
             | Terminator::CallNe { .. }

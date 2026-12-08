@@ -6,25 +6,27 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-//! Heap allocation contracts (`Box`) and `CastKind::BoxAsRef` aligned with
-//! `Trusted.MirSemantics.AllocContracts` and `Trusted.MirSemantics.Step`.
+//! Heap allocation contracts (`Box`, recursive drop glue) and
+//! `CastKind::BoxAsRef` aligned with `Trusted.MirSemantics.AllocContracts` and
+//! `Trusted.MirSemantics.Step`.
 //!
 //! Unlike `AllocContracts.lean:64-78` (unbounded heap), concrete host
 //! allocations above `MAX_HOST_ALLOC_BYTES` fail closed with
 //! `FaultKind::Unsupported`.
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, rc::Rc, vec, vec::Vec};
 
 use super::{core_ops_mem::CoreCallOutcome, core_ops_pure::INVALID_CORE_CALL_SIG};
 use crate::{
-    ir::{CoreCallOp as Op, Mutability as Mut, Ty},
+    ir::{CoreCallOp as Op, Mutability as Mut, StructTy, Ty},
     memory::{
-        MemPlace, MemoryState, TargetEndian, box_pointee_valid_in_mem, dangling_aligned,
-        encode_val, layout_of_ty, load_indirect, ref_valid_in_mem,
+        ISIZE_MAX_BYTES, MAX_HOST_DECODE_NODES, MemPlace, MemoryState, TargetEndian,
+        box_pointee_valid_in_mem, dangling_aligned, encode_val, layout_of_ty, load_indirect,
+        load_indirect_with_budget, owned_heap_buf_valid_in_mem, rec_resolve_v2, ref_valid_in_mem,
     },
     value::{
         AllocByte, FaultDetail, PtrVal, Val, check_val, is_owned_data_ty_v2,
-        is_supported_v2_data_ty,
+        is_supported_v2_data_ty, ty_needs_drop_v2,
     },
 };
 
@@ -75,6 +77,23 @@ pub(super) struct AllocCtx<'a> {
 }
 
 impl AllocCtx<'_> {
+    pub(super) fn vec_valid(
+        &self,
+        is_mut: bool,
+        el: &Ty,
+        p: PtrVal,
+        cap: u64,
+        len: u64,
+    ) -> Res<()> {
+        if !is_owned_data_ty_v2(el) {
+            return Err(unsup("Vec element outside owned data fragment"));
+        }
+        if cap >= ISIZE_MAX_BYTES {
+            return Err(ud("Vec capacity exceeds isize::MAX"));
+        }
+        owned_heap_buf_valid_in_mem(self.m, self.e, is_mut, el, p, cap, len)
+    }
+
     pub(super) fn box_valid(&self, is_mut: bool, pt: &Ty, p: PtrVal, l: Option<u64>) -> Res<()> {
         if !is_owned_data_ty_v2(box_inner(pt)) {
             return Err(unsup("Box pointee outside owned data fragment"));
@@ -175,6 +194,193 @@ pub(super) fn eval_box_as_ref_v2(
         return Err(unsup("BoxAsRef pointee type mismatch"));
     }
     box_to_ref(m, e, Mut::Shared, pt, p, len)
+}
+
+enum DropTask {
+    Glue {
+        fuel: Option<usize>,
+        sb: Option<(u32, Rc<Ty>)>,
+        ty: Ty,
+        val: Val,
+    },
+    LoadElem {
+        fuel: Option<usize>,
+        elem: Ty,
+        aid: u64,
+        base: u64,
+        elem_size: u64,
+        idx: u64,
+        count: u64,
+    },
+    Retire(PtrVal),
+}
+
+fn push_heap_buf(
+    work: &mut Vec<DropTask>,
+    m: &mut MemoryState,
+    fuel: Option<usize>,
+    elem: Ty,
+    ptr: PtrVal,
+    elem_count: u64,
+    alloc_count: u64,
+) -> Res<()> {
+    let lay = layout_of_ty(&elem, true).ok_or_else(|| unsup("heap elem layout"))?;
+    let non_zero = u128::from(alloc_count) * u128::from(lay.size) != 0;
+    if ty_needs_drop_v2(&elem) && elem_count > 0 {
+        if lay.size == 0 {
+            return Err(unsup("zero-sized element with drop glue"));
+        }
+        let aid = ptr.alloc_id.ok_or_else(|| ud("dropping owned elements without prov"))?;
+        if non_zero {
+            work.push(DropTask::Retire(ptr));
+        }
+        work.push(DropTask::LoadElem {
+            fuel,
+            elem,
+            aid,
+            base: ptr.offset_bytes,
+            elem_size: lay.size,
+            idx: 0,
+            count: elem_count,
+        });
+        return Ok(());
+    }
+    if !non_zero {
+        return Ok(());
+    }
+    if ptr.alloc_id.is_none() {
+        return Err(ud("dropping non-empty heap buffer without prov"));
+    }
+    m.retire_heap_buffer(ptr)
+}
+
+/// Run the Profile v2 drop glue of `val : ty` against `mem`, matching
+/// `Trusted.MirSemantics.dropGlueV2` up to `MAX_HOST_DECODE_NODES` (iterative
+/// worklist avoids host call-stack overflow on deep `RecAdt` chains).
+pub fn drop_glue_v2(mem: &mut MemoryState, endian: TargetEndian, ty: &Ty, val: &Val) -> Res<()> {
+    let mut budget = MAX_HOST_DECODE_NODES;
+    let mut work = vec![DropTask::Glue { fuel: None, sb: None, ty: ty.clone(), val: val.clone() }];
+    while let Some(task) = work.pop() {
+        match task {
+            DropTask::Retire(ptr) => mem.retire_heap_buffer(ptr)?,
+            DropTask::LoadElem { fuel, elem, aid, base, elem_size, idx, count } => {
+                let offset = idx
+                    .checked_mul(elem_size)
+                    .and_then(|d| base.checked_add(d))
+                    .ok_or_else(|| unsup("heap element offset overflow"))?;
+                let pl = MemPlace { alloc_id: aid, offset };
+                let v = load_indirect_with_budget(mem, endian, &elem, pl, true, &mut budget)?
+                    .ok_or_else(|| ud("dropping uninitialized heap element"))?;
+                let next = match fuel {
+                    None => None,
+                    Some(f) => Some(
+                        f.checked_sub(1).ok_or_else(|| unsup("recursive drop fuel exhausted"))?,
+                    ),
+                };
+                if idx + 1 < count {
+                    work.push(DropTask::LoadElem {
+                        fuel,
+                        elem: elem.clone(),
+                        aid,
+                        base,
+                        elem_size,
+                        idx: idx + 1,
+                        count,
+                    });
+                }
+                work.push(DropTask::Glue { fuel: next, sb: None, ty: elem, val: v });
+            }
+            DropTask::Glue { fuel, sb, ty, val } => {
+                let sb_ref = sb.as_ref().map(|(id, d)| (*id, d.as_ref()));
+                match (ty, val) {
+                    (Ty::RecAdt { id, defn }, v) => {
+                        let f = fuel.unwrap_or(mem.allocations.len() + 1);
+                        let rc = Rc::new(*defn);
+                        work.push(DropTask::Glue {
+                            fuel: Some(f),
+                            sb: Some((id, Rc::clone(&rc))),
+                            ty: (*rc).clone(),
+                            val: v,
+                        });
+                    }
+                    (Ty::Vec { elem }, Val::Vec { ptr, cap, len }) => {
+                        let el = match fuel {
+                            Some(_) => rec_resolve_v2(sb_ref, &elem)
+                                .ok_or_else(|| unsup("unbound rec Vec"))?,
+                            None => *elem,
+                        };
+                        AllocCtx { m: mem, e: endian }.vec_valid(true, &el, ptr, cap, len)?;
+                        push_heap_buf(&mut work, mem, fuel, el, ptr, len, cap)?;
+                    }
+                    (Ty::Box { pointee }, Val::BoxPtr { ptr, len }) => {
+                        let (el, cpt) = match (fuel, pointee.as_ref()) {
+                            (Some(_), Ty::Slice { elem }) => {
+                                let c = rec_resolve_v2(sb_ref, elem)
+                                    .ok_or_else(|| unsup("unbound rec Box<[T]>"))?;
+                                (c.clone(), Ty::Slice { elem: Box::new(c) })
+                            }
+                            (Some(_), pt) => {
+                                let c = rec_resolve_v2(sb_ref, pt)
+                                    .ok_or_else(|| unsup("unbound rec Box<T>"))?;
+                                (c.clone(), c)
+                            }
+                            (None, pt) => (box_inner(pt).clone(), pt.clone()),
+                        };
+                        AllocCtx { m: mem, e: endian }.box_valid(true, &cpt, ptr, len)?;
+                        let n = len.unwrap_or(1);
+                        push_heap_buf(&mut work, mem, fuel, el, ptr, n, n)?;
+                    }
+                    (
+                        Ty::Tuple { fields: ts } | Ty::Struct(StructTy { fields: ts, .. }),
+                        Val::Tuple(vs),
+                    ) => {
+                        if ts.len() != vs.len() {
+                            return Err(unsup("drop field count mismatch"));
+                        }
+                        for (t, v) in ts.into_iter().zip(vs).rev() {
+                            work.push(DropTask::Glue { fuel, sb: sb.clone(), ty: t, val: v });
+                        }
+                    }
+                    (Ty::Option { .. }, Val::OptionVal(None)) => {}
+                    (Ty::Option { elem }, Val::OptionVal(Some(v))) => {
+                        work.push(DropTask::Glue { fuel, sb, ty: *elem, val: *v });
+                    }
+                    (Ty::AdtEnum(a), Val::AdtVal { variant, payload }) => {
+                        let vty = a
+                            .variants
+                            .into_iter()
+                            .nth(variant)
+                            .ok_or_else(|| unsup("drop variant oob"))?;
+                        work.push(DropTask::Glue { fuel, sb, ty: vty, val: *payload });
+                    }
+                    (arr_ty @ Ty::Array { .. }, Val::Array(vs)) => {
+                        if !ty_needs_drop_v2(&arr_ty) {
+                            continue;
+                        }
+                        let Ty::Array { elem, len } = arr_ty else { continue };
+                        if vs.len() as u64 != len {
+                            return Err(unsup("drop array len mismatch"));
+                        }
+                        for v in vs.into_iter().rev() {
+                            work.push(DropTask::Glue {
+                                fuel,
+                                sb: sb.clone(),
+                                ty: (*elem).clone(),
+                                val: v,
+                            });
+                        }
+                    }
+                    (Ty::RecSelf { .. }, _) => return Err(unsup("inline RecSelf in drop glue")),
+                    (ty, _) => {
+                        if ty_needs_drop_v2(&ty) {
+                            return Err(unsup("drop value shape"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Try executing an allocation `CoreCallOp`, matching
