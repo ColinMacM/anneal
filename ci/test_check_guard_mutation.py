@@ -1136,6 +1136,8 @@ class GuardMutationUnitTests(unittest.TestCase):
             "hasMalformedRootOrPrivate",
             "isAutoParamConst",
             "validateSpecAliasTarget",
+            "resolveSpecExportTargets",
+            "validateSpecExport",
             "isForbiddenSpecAliasUser",
             "kind",
             "sameConstantShape",

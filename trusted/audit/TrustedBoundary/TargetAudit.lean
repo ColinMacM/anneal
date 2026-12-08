@@ -257,6 +257,8 @@ def targetAuditObligation (sess : SessionState) (j : Json)
     (fun r => r matches .source .capture)
   let isExpectedConst := constHasRole env roles
     (fun r => r matches .source .expected)
+  let isSpecConst := constHasRole env roles
+    (fun r => r matches .source .specification)
   let proofModByName : Std.HashMap Name ExportedProofModule :=
     proofExport.modules.foldl (init := {}) fun acc pm =>
       acc.insert pm.moduleName pm
@@ -347,6 +349,22 @@ def targetAuditObligation (sess : SessionState) (j : Json)
         !(targetRole == .proof &&
           isBundledTheoryHelper modBundledDefs.contains
             modBundledCongr.contains ci)
+    else if userRoot == `Specs then
+      let ciUser := stripRootAndPrivatePrefixes ci.name
+      let hasMoreSpecificSpecsTarget : Bool :=
+        roles.fold (init := false) fun found otherMod origin =>
+          found || match origin with
+            | .source _ =>
+              otherMod != modName &&
+                modName.isPrefixOf otherMod &&
+                (otherMod == ciUser || otherMod.isPrefixOf ciUser)
+            | _ => false
+      !(targetRole == .specification &&
+        modName.getRoot == `Specs && modName != `Specs &&
+        modName.isPrefixOf ciUser &&
+        !hasMoreSpecificSpecsTarget) &&
+        !isRealizedOrCompilerHelper env allMatchers isSpecConst ci
+          allowUnimportedProofSparse
     else
       reservedKernelRoots.contains userRoot &&
         !isRealizedOrCompilerHelper env allMatchers isSysrootConst ci
@@ -1209,6 +1227,7 @@ def targetAuditObligation (sess : SessionState) (j : Json)
                 targetRole != TargetRole.proof || isAnnealModuleName m.module
               else if aliasRoot == `Anneal then
                 targetRole != TargetRole.proof || !isAnnealModuleName m.module
+              else if aliasRoot == `Specs then true
               else reservedKernelRoots.contains aliasRoot
             if badAliasReserved then
               fail (s!"target module {m.module} cannot export alias " ++
@@ -1258,6 +1277,64 @@ def targetAuditObligation (sess : SessionState) (j : Json)
                     targetOv.implementedBy.contains targetName then
                   fail (s!"specification export {aliasName} in {m.module} " ++
                     s!"references compiler override declaration {targetName}")
+              unless targetOriginRole == .foundation &&
+                  allowedSystemPlatformDecls.contains targetName do
+                let mut seenAliasDeps : NameSet := {}
+                let mut aliasDepQueue : List Name := [targetName]
+                while !aliasDepQueue.isEmpty do
+                  let cur :: rest := aliasDepQueue | break
+                  aliasDepQueue := rest
+                  if seenAliasDeps.contains cur then
+                    continue
+                  seenAliasDeps := seenAliasDeps.insert cur
+                  let (depOrig, depOriginRole) ← provenance cur
+                  let depCi ← lookup cur
+                  if cur != targetName then
+                    if depCi.isUnsafe then
+                      fail (s!"target export {aliasName} in {m.module} " ++
+                        s!"references unsafe declaration {cur}")
+                    if isForbiddenSpecTransitiveConst cur ||
+                        isAutoParamConst cur ||
+                        (depOriginRole == .source .specification &&
+                          (isLeanSyntaxConst cur ||
+                            isPanicSpecConst cur)) then
+                      fail (s!"specification export {aliasName} in {m.module} " ++
+                        s!"references disallowed declaration {cur}")
+                    if depCi.isPartial then
+                      fail (s!"specification export {aliasName} in {m.module} " ++
+                        s!"references partial declaration {cur}")
+                    if depCi matches .axiomInfo _ &&
+                        !axiomPolicy.contains
+                          (cur.toString, depOrig.toString) then
+                      fail (s!"specification export {aliasName} in {m.module} " ++
+                        s!"references unapproved axiom {cur}")
+                    if depCi matches .opaqueInfo _ &&
+                        !(depOriginRole == .foundation &&
+                          allowedSystemPlatformDecls.contains cur) then
+                      fail (s!"specification export {aliasName} in {m.module} " ++
+                        s!"references opaque declaration {cur}")
+                    if depOriginRole != .foundation then
+                      let depOv ← match targetOverridesCache.get? depOrig with
+                        | some cached => pure cached
+                        | none =>
+                          let loaded ←
+                            collectModuleCompilerOverrides env arts depOrig
+                          targetOverridesCache :=
+                            targetOverridesCache.insert depOrig loaded
+                          pure loaded
+                      if depOv.externDecls.contains cur ||
+                          depOv.implementedBy.contains cur then
+                        fail (s!"specification export {aliasName} in {m.module} " ++
+                          s!"references compiler override declaration {cur}")
+                  let depEdges ←
+                    if depCi matches .thmInfo _ ||
+                        depCi matches .opaqueInfo _ then
+                      expressionEdges depCi.type
+                    else
+                      declarationEdges depCi
+                  for nextDep in depEdges do
+                    if !seenAliasDeps.contains nextDep then
+                      aliasDepQueue := nextDep :: aliasDepQueue
   rejectForbiddenCompilerOverrides proofExport.overrides "" false
   for n in reached do
     if sourceOverrides.implementedBy.contains n ||

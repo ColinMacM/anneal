@@ -410,6 +410,19 @@ replacement = "              if false then"
 fixture_id = "target_spec_alias_partial"
 
 [[guards]]
+guard_id = "target_audit_reject_spec_alias_transitive_partial"
+target_file = "trusted/audit/TrustedBoundary/TargetAudit.lean"
+mode = "target-audit"
+description = "targetAudit aliasExtension scan walks non-theorem dependencies to reject transitively partial export aliases in Spec"
+anchor = """
+                while !aliasDepQueue.isEmpty do
+                  let cur :: rest := aliasDepQueue | break"""
+replacement = """
+                while false do
+                  let cur :: rest := aliasDepQueue | break"""
+fixture_id = "target_spec_alias_transitive_partial"
+
+[[guards]]
 guard_id = "target_audit_reject_spec_alias_axiom"
 target_file = "trusted/audit/TrustedBoundary/TargetAudit.lean"
 mode = "target-audit"
@@ -604,6 +617,87 @@ anchor = """
     validateSpecAliasTarget "export" (currNs ++ itemId)"""
 replacement = "  let _ := (currNs, itemIds)"
 fixture_id = "spec_export_reserved_alias"
+
+[[guards]]
+guard_id = "spec_preflight_reject_export_opaque"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+mode = "spec-preflight"
+description = "validateSpecExport rejects `export` of opaque declarations outside System.Platform"
+anchor = """
+            if depCi matches .opaqueInfo _ &&
+                !allowedSystemPlatformDecls.contains depUser then"""
+replacement = """
+            if false &&
+                !allowedSystemPlatformDecls.contains depUser then"""
+fixture_id = "spec_export_string_hash"
+
+[[guards]]
+guard_id = "spec_preflight_reject_export_open_renaming_opaque"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+mode = "spec-preflight"
+description = "resolveSpecExportTargets resolves exact open-renaming explicit aliases before checking export target opacity"
+anchor = """
+          let next? : Option Name :=
+            if aliasUser == u then
+              some (resolved.replacePrefix rootNamespace .anonymous)"""
+replacement = """
+          let next? : Option Name :=
+            if false then
+              some (resolved.replacePrefix rootNamespace .anonymous)"""
+fixture_id = "spec_export_open_renaming_opaque"
+
+[[guards]]
+guard_id = "spec_preflight_reject_export_open_renaming_prefix_opaque"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+mode = "spec-preflight"
+description = "resolveSpecExportTargets resolves prefix open-renaming explicit aliases before checking transitive partial/opaque dependencies"
+anchor = """
+            else if aliasUser != u && aliasUser.isPrefixOf u then
+              let suffix := u.replacePrefix aliasUser .anonymous
+              some ((resolved ++ suffix).replacePrefix rootNamespace .anonymous)"""
+replacement = """
+            else if false then
+              let suffix := u.replacePrefix aliasUser .anonymous
+              some ((resolved ++ suffix).replacePrefix rootNamespace .anonymous)"""
+fixture_id = "spec_export_open_renaming_prefix_opaque"
+
+[[guards]]
+guard_id = "spec_preflight_reject_export_transitive_partial"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+mode = "spec-preflight"
+description = "validateSpecExport traverses non-theorem definition bodies to reject transitively partial export targets"
+anchor = """
+                if !(depCi matches .thmInfo _) then
+                  if let some val := depCi.value? (allowOpaque := false) then"""
+replacement = """
+                if false then
+                  if let some val := depCi.value? (allowOpaque := false) then"""
+fixture_id = "spec_export_transitive_partial"
+
+[[guards]]
+guard_id = "spec_preflight_reject_reserved_specs_ns"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+mode = "spec-preflight"
+description = "forbiddenSpecDeclRootNamespaces reserves `Specs`"
+anchor = "    `PSigma, `Decidable, `Nonempty, `Ordering, `Rat, `Except, `EStateM, `StateM,\n    `Specs]"
+replacement = "    `PSigma, `Decidable, `Nonempty, `Ordering, `Rat, `Except, `EStateM, `StateM]"
+fixture_id = "spec_reserved_specs_ns"
+
+[[guards]]
+guard_id = "spec_preflight_reject_dynamic_ident"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+mode = "spec-preflight"
+description = "forbiddenSysUvPrefixes blocks `Init.Dynamic`, `Dynamic`, `TypeName`, `Std.Net`, and `Std.Time`"
+anchor = """
+def forbiddenSysUvPrefixes : List Name := [
+  `Init.System, `Init.Dynamic, `Dynamic, `TypeName, `TypeNameData,
+  `Std.Internal.UV, `Internal.UV, `Std.Async, `Std.Http, `Std.Sync,
+  `Std.Net, `Std.Time,"""
+replacement = """
+def forbiddenSysUvPrefixes : List Name := [
+  `Init.System,
+  `Std.Internal.UV, `Internal.UV, `Std.Async, `Std.Http, `Std.Sync,"""
+fixture_id = "spec_dynamic_ident"
 
 [[guards]]
 guard_id = "spec_preflight_reject_open_renaming_reserved_alias"

@@ -333,8 +333,9 @@ def forbiddenPureRootNamespaces : List Name := [
 library loading, or metaprogramming/syntax construction primitives beneath
 otherwise-admitted roots (`Init`, `Std`, `Lean`). -/
 def forbiddenSysUvPrefixes : List Name := [
-  `Init.System, `Std.Internal.UV, `Internal.UV, `Std.Async, `Std.Http,
-  `Std.Sync,
+  `Init.System, `Init.Dynamic, `Dynamic, `TypeName, `TypeNameData,
+  `Std.Internal.UV, `Internal.UV, `Std.Async, `Std.Http, `Std.Sync,
+  `Std.Net, `Std.Time,
   `Lean.LoadDynlib, `Lean.loadDynlib, `Lean.loadPlugin, `Lean.Dynlib,
   `Dynlib,
   `Lean.Syntax, `Lean.TSyntax, `Lean.TSyntaxArray, `Lean.SourceInfo,
@@ -443,8 +444,9 @@ def isForbiddenPureNamespace (n : Name) (banLeanRoot : Bool := false) : Bool :=
     forbiddenSysUvPrefixes.any fun pre => u == pre || pre.isPrefixOf u
 
 /-- Return `true` when imported module `m` belongs to `Lean.*`, `Lake.*`,
-`Init.System.*`, `Init.Meta.*`, `Std`, `Std.Internal`, `Std.Async.*`,
-`Std.Http.*`, `Std.Sync.*`, or `Std.Internal.UV.*`. -/
+`Init.System.*`, `Init.Meta.*`, `Init.Dynamic.*`, `Std`, `Std.Internal`,
+`Std.Async.*`, `Std.Http.*`, `Std.Sync.*`, `Std.Net.*`, `Std.Time.*`, or
+`Std.Internal.UV.*`. -/
 def isForbiddenPureImport (m : Name) : Bool :=
   let r := m.getRoot
   r == `Lean || r == `Lake ||
@@ -454,16 +456,21 @@ def isForbiddenPureImport (m : Name) : Bool :=
     m == `Std || m == `Std.Internal ||
     m == `Std.Async || (`Std.Async).isPrefixOf m ||
     m == `Std.Http || (`Std.Http).isPrefixOf m ||
-    m == `Std.Sync || (`Std.Sync).isPrefixOf m
+    m == `Std.Sync || (`Std.Sync).isPrefixOf m ||
+    m == `Init.Dynamic || (`Init.Dynamic).isPrefixOf m ||
+    m == `Std.Net || (`Std.Net).isPrefixOf m ||
+    m == `Std.Time || (`Std.Time).isPrefixOf m
 
 /-- Return `true` when a transitive sysroot library module `m` exposes `Lean.*`,
 `Lake.*`, `Std` umbrella, `Std.Internal` umbrella, `Std.Internal.UV.*`,
-`Std.Async.*`, `Std.Http.*`, or `Std.Sync.*`. (`Init.System.*` and `Init.Meta.*`
-are excluded from this transitive check because `Init.Data.*` and `Std.Data.*`
-reach them via pure helpers, whereas `isForbiddenPureImport` blocks direct
-imports.) -/
+`Std.Async.*`, `Std.Http.*`, `Std.Sync.*`, `Std.Net.*`, or `Std.Time.*`.
+(`Init.System.*`, `Init.Meta.*`, and `Init.Dynamic.*` are excluded from this
+transitive check because `Init` and `Init.Data.*` / `Std.Data.*` reach them
+via pure helpers, whereas `isForbiddenPureImport` blocks direct imports and
+`forbiddenSysUvPrefixes` blocks references.) -/
 def isForbiddenTransitiveLibrary (m : Name) : Bool :=
   !(m == `Init.System || (`Init.System).isPrefixOf m ||
+    m == `Init.Dynamic || (`Init.Dynamic).isPrefixOf m ||
     m == `Init.Meta || (`Init.Meta).isPrefixOf m) &&
     isForbiddenPureImport m
 
@@ -1539,7 +1546,8 @@ def forbiddenSpecDeclRootNamespaces : List Name :=
     `ByteArray, `Subarray, `Array, `List, `Option, `Sum, `Prod, `Fin, `Subtype,
     `Eq, `HEq, `Quot, `Classical, `LeanExport, `LeanIR, `Thunk, `Unit, `PUnit,
     `Empty, `PEmpty, `True, `False, `And, `Or, `Not, `Iff, `Exists, `Sigma,
-    `PSigma, `Decidable, `Nonempty, `Ordering, `Rat, `Except, `EStateM, `StateM]
+    `PSigma, `Decidable, `Nonempty, `Ordering, `Rat, `Except, `EStateM, `StateM,
+    `Specs]
 
 /-- Identifier components forbidden anywhere in specification references,
 dot-projections, `open`, and `export` declarations (`autoParam` evaluates a
@@ -2072,10 +2080,54 @@ def validateSpecOpenDecl (currNs : Name) (openDecls : List OpenDecl)
   else
     fail s!"unsupported open form {k} in specification"
 
+/-- Resolve `targetName` through foundation/imported `Lean.aliasExtension`
+entries and lexical `OpenDecl.explicit` aliases (both exact matches and
+prefix-renamed namespace aliases such as
+`open Std renaming Stream -> Bar.S`), returning every reachable target name
+starting with `targetName`. -/
+def resolveSpecExportTargets (parserEnv : Environment)
+    (openDecls : List OpenDecl) (targetName : Name) : List Name :=
+  let root := targetName.replacePrefix rootNamespace .anonymous
+  Id.run do
+    let mut resolvedTargets : List Name := []
+    let mut openSeen : NameSet := {}
+    let mut openQueue : List Name := [root]
+    while !openQueue.isEmpty do
+      let cur :: rest := openQueue | break
+      openQueue := rest
+      if openSeen.contains cur then
+        continue
+      openSeen := openSeen.insert cur
+      resolvedTargets := cur :: resolvedTargets
+      for aliasTarget in Lean.getAliases parserEnv cur false do
+        let nextName := aliasTarget.replacePrefix rootNamespace .anonymous
+        if !openSeen.contains nextName then
+          openQueue := nextName :: openQueue
+      let u := stripLeadingRootPrefix cur
+      for od in openDecls do
+        match od with
+        | OpenDecl.explicit aliasId resolved =>
+          let aliasUser := stripLeadingRootPrefix aliasId
+          let next? : Option Name :=
+            if aliasUser == u then
+              some (resolved.replacePrefix rootNamespace .anonymous)
+            else if aliasUser != u && aliasUser.isPrefixOf u then
+              let suffix := u.replacePrefix aliasUser .anonymous
+              some ((resolved ++ suffix).replacePrefix rootNamespace .anonymous)
+            else
+              none
+          if let some nextName := next? then
+            if !openSeen.contains nextName then
+              openQueue := nextName :: openQueue
+        | _ => pure ()
+    return resolvedTargets.reverse
+
 /-- Validate `export ns (id1 ...)` in a specification using the same namespace
-and `System.Platform` policy as `openOnly`. -/
-def validateSpecExport (currNs : Name) (openDecls : List OpenDecl)
-    (args : Array Syntax) : IO Unit := do
+and `System.Platform` policy as `openOnly`, plus metadata and transitive
+non-theorem dependency validation when the resolved declaration exists in
+`parserEnv`. -/
+def validateSpecExport (parserEnv : Environment) (currNs : Name)
+    (openDecls : List OpenDecl) (args : Array Syntax) : IO Unit := do
   unless args.size == 5 do
     fail "unsupported export shape in specification"
   let nsId := args[1]!.getId
@@ -2087,13 +2139,91 @@ def validateSpecExport (currNs : Name) (openDecls : List OpenDecl)
         !hasBangComponent itemId &&
         !hasForbiddenSpecIdentComponent itemId do
       fail s!"invalid export item {itemId} in specification"
-  for ns in candidateOpenNamespaces currNs openDecls nsId do
+  let badExportName (banOptParam : Bool) (cand : Name) : Bool :=
+    let u := stripRootAndPrivatePrefixes cand
+    let idHit := if banOptParam then forbiddenSpecIdentifiers.contains u
+      else forbiddenPureIdentifiers.contains u || u == `sorryAx
+    hasMalformedRootOrPrivate u ||
+      (!(allowedSystemPlatformDecls.contains u) &&
+        (isForbiddenPureNamespace u (banLeanRoot := true) || idHit ||
+          hasForbiddenSpecIdentComponent u || hasBangComponent u ||
+          hasUnsafeRecComponent u || isAutoParamConst u))
+  let isAllowedSysPlatTransitive (u : Name) : Bool :=
+    u.getRoot == `System &&
+      allowedSystemPlatformDecls.any fun ok => u == ok || ok.isPrefixOf u
+  let badTransitiveDepConst (cand : Name) : Bool :=
+    let u := stripRootAndPrivatePrefixes cand
+    hasMalformedRootOrPrivate u ||
+      (!isAllowedSysPlatTransitive u &&
+        (isForbiddenPureNamespace u (banLeanRoot := true) ||
+          forbiddenPureIdentifiers.contains u || u == `repeatM ||
+          isAutoParamConst u))
+  let exportNss := candidateOpenNamespaces currNs openDecls nsId
+  for ns in exportNss do
     if ns == `System.Platform && itemIds.isEmpty then
       fail "cannot export System.Platform without explicit allowed items"
     else if itemIds.isEmpty then
       rejectForbiddenSpecNamespace "export" ns
     for itemId in itemIds do
       checkSpecQualifiedItem "export" ns itemId
+  for ns in exportNss do
+    for itemId in itemIds do
+      let targetName := (ns ++ itemId).replacePrefix rootNamespace .anonymous
+      let resolvedTargets :=
+        resolveSpecExportTargets parserEnv openDecls targetName
+      for resolvedTarget in resolvedTargets do
+        -- Syntactic `ns ++ itemId` checks ran in `checkSpecQualifiedItem`;
+        -- validate alias-resolved targets here so that guard stays distinct.
+        if resolvedTarget != targetName && badExportName true resolvedTarget then
+          fail s!"disallowed export target {resolvedTarget} in specification"
+        if let some ci := parserEnv.find? resolvedTarget then
+          let checkConstMeta (depCi : ConstantInfo) (suffix : String) : IO Unit := do
+            let subj :=
+              if resolvedTarget == targetName then s!"{targetName}{suffix}"
+              else s!"{targetName} (resolving to {resolvedTarget}){suffix}"
+            if depCi.isUnsafe then
+              fail s!"disallowed unsafe export target {subj} in specification"
+            if depCi.isPartial then
+              fail s!"disallowed partial export target {subj} in specification"
+            let depUser := stripRootAndPrivatePrefixes depCi.name
+            if depCi matches .axiomInfo _ &&
+                !(depUser == ``propext ||
+                  depUser == ``Classical.choice ||
+                  depUser == ``Quot.sound) then
+              fail s!"disallowed axiom export target {subj} in specification"
+            if depCi matches .opaqueInfo _ &&
+                !allowedSystemPlatformDecls.contains depUser then
+              fail s!"disallowed opaque export target {subj} in specification"
+          checkConstMeta ci ""
+          if badExportName true ci.name then
+            fail s!"disallowed export target {resolvedTarget} in specification"
+          for used in ci.type.getUsedConstants do
+            if badExportName false used then
+              fail (s!"disallowed export target {resolvedTarget} referencing " ++
+                s!"{used} in specification")
+          unless allowedSystemPlatformDecls.contains resolvedTarget do
+            let mut seen : NameSet := {}
+            let mut queue : List Name := [resolvedTarget]
+            while !queue.isEmpty do
+              let cur :: rest := queue | break
+              queue := rest
+              if seen.contains cur then
+                continue
+              seen := seen.insert cur
+              if let some depCi := parserEnv.find? cur then
+                if cur != resolvedTarget then
+                  checkConstMeta depCi s!" referencing {cur}"
+                  if badTransitiveDepConst cur then
+                    fail (s!"disallowed export target {resolvedTarget} referencing " ++
+                      s!"{cur} in specification")
+                for used in depCi.type.getUsedConstants do
+                  if !seen.contains used then
+                    queue := used :: queue
+                if !(depCi matches .thmInfo _) then
+                  if let some val := depCi.value? (allowOpaque := false) then
+                    for used in val.getUsedConstants do
+                      if !seen.contains used then
+                        queue := used :: queue
   for itemId in itemIds do
     validateSpecAliasTarget "export" (currNs ++ itemId)
 
@@ -2108,22 +2238,52 @@ def isForbiddenSpecAliasUser (aliasUser : Name) : Bool :=
     hasBangComponent aliasUser ||
     hasUnsafeRecComponent aliasUser
 
+/-- Return `true` when `u` lies beneath a child module of `specModName`. -/
+def isShadowedByOtherTargetMod (otherTargetMods : Array Name)
+    (specModName u : Name) : Bool :=
+  otherTargetMods.any fun other =>
+    other != specModName && specModName.isPrefixOf other &&
+      (other == u || other.isPrefixOf u)
+
+/-- Return `true` iff `ns` sits on `specModName`'s `Specs.*` namespace path
+without overlapping a child target module in `otherTargetMods`. -/
+def isOwnSpecsNs (specModName ns : Name)
+    (otherTargetMods : Array Name := #[]) : Bool :=
+  let u := stripLeadingRootPrefix ns
+  specModName.getRoot == `Specs && specModName != `Specs &&
+    !isShadowedByOtherTargetMod otherTargetMods specModName u &&
+    (u.isPrefixOf specModName || specModName.isPrefixOf u)
+
+/-- Return `true` iff `decl` lies under `specModName` (`Specs.*`) and not under
+any child target module in `otherTargetMods`. -/
+def isOwnSpecsDecl (specModName decl : Name)
+    (otherTargetMods : Array Name := #[]) : Bool :=
+  let u := stripLeadingRootPrefix decl
+  specModName.getRoot == `Specs && specModName != `Specs &&
+    !isShadowedByOtherTargetMod otherTargetMods specModName u &&
+    specModName.isPrefixOf u
+
 /-- Push `namespace`/`section` scopes for `"spec-preflight"`, rejecting every
-namespace refused by `rejectForbiddenSpecDeclNamespace` and activating scoped
-parser extensions when entering an existing (non-reserved) namespace. -/
+namespace refused by `rejectForbiddenSpecDeclNamespace` (except `specModName`'s
+own `Specs.*` namespace path) and activating scoped parser extensions when
+entering an existing (non-reserved) namespace. -/
 def pushSpecScopes (isNewNamespace : Bool) (header : Name)
-    (parserEnv : Environment) (scopes : List ParseScope) :
+    (parserEnv : Environment) (scopes : List ParseScope)
+    (specModName : Name := .anonymous)
+    (otherTargetMods : Array Name := #[]) :
     IO (Environment × List ParseScope) := do
   match header with
   | .anonymous => return (parserEnv, scopes)
   | .str p seg =>
     let (parserEnv, scopes) ←
-      pushSpecScopes isNewNamespace p parserEnv scopes
+      pushSpecScopes isNewNamespace p parserEnv scopes specModName
+        otherTargetMods
     let top := scopes.head!
     let newNs := if isNewNamespace then Name.mkStr top.currNamespace seg
       else top.currNamespace
     if isNewNamespace then
-      rejectForbiddenSpecDeclNamespace "enter" newNs
+      unless isOwnSpecsNs specModName newNs otherTargetMods do
+        rejectForbiddenSpecDeclNamespace "enter" newNs
     let mut env := parserEnv.registerNamespace newNs
     env := Parser.parserExtension.pushScope env
     if isNewNamespace && parserEnv.isNamespace newNs then
@@ -2134,12 +2294,15 @@ def pushSpecScopes (isNewNamespace : Bool) (header : Name)
   | _ => fail s!"invalid scope name {header}"
 
 /-- Check that declaration identifier `id` and every namespace prefix of `id`
-pass `rejectForbiddenSpecDeclNamespace`, and register each prefix in
-`parserEnv`. -/
+pass `rejectForbiddenSpecDeclNamespace` (permitting `specModName`'s own
+`Specs.*` claim declarations), and register each prefix in `parserEnv`. -/
 def checkSpecDeclNamespace (currNs : Name) (id : Name)
-    (parserEnv : Environment) : IO Environment := do
+    (parserEnv : Environment) (specModName : Name := .anonymous)
+    (otherTargetMods : Array Name := #[]) :
+    IO Environment := do
   if (`_root_).isPrefixOf id then
     fail s!"invalid _root_ declaration identifier {id} in specification"
+  let fullDecl := (currNs ++ id).replacePrefix rootNamespace .anonymous
   let rec walkPrefix (ns : Name) (env : Environment) :
       IO (Name × Environment) := do
     match ns with
@@ -2147,15 +2310,20 @@ def checkSpecDeclNamespace (currNs : Name) (id : Name)
     | .str p seg =>
       let (base, env) ← walkPrefix p env
       let full := Name.mkStr base seg
-      rejectForbiddenSpecDeclNamespace "declare in" full
+      unless isOwnSpecsNs specModName full otherTargetMods do
+        rejectForbiddenSpecDeclNamespace "declare in" full
       return (full, env.registerNamespace full)
     | _ => fail s!"invalid declaration namespace {id} in specification"
   match id with
   | .str .anonymous seg =>
-    rejectForbiddenSpecDeclNamespace "declare" (Name.mkStr currNs seg)
+    let full := Name.mkStr currNs seg
+    unless isOwnSpecsDecl specModName full otherTargetMods do
+      rejectForbiddenSpecDeclNamespace "declare" full
     return parserEnv
   | .str pre _ =>
     let (_, env) ← walkPrefix pre parserEnv
+    unless isOwnSpecsDecl specModName fullDecl otherTargetMods do
+      rejectForbiddenSpecDeclNamespace "declare" fullDecl
     return env
   | _ => return parserEnv
 
@@ -2178,7 +2346,9 @@ partial def collectSpecExportDecls (currNs : Name) (openDecls : List OpenDecl)
     let mut exported : List OpenDecl := []
     for ns in candidateOpenNamespaces currNs openDecls nsId do
       for itemId in itemIds do
-        exported := OpenDecl.explicit itemId (ns ++ itemId) :: exported
+        for target in
+            resolveSpecExportTargets parserEnv openDecls (ns ++ itemId) do
+          exported := OpenDecl.explicit itemId target :: exported
     return exported
   else if k == ``Parser.Command.in then
     let (tmpEnv, tmpOpen) ←
@@ -2209,7 +2379,9 @@ partial def collectSpecExportDecls (currNs : Name) (openDecls : List OpenDecl)
 `(currNs, openDecls)` and dynamic `(commandLikeKinds, tacticLikeKinds)`. -/
 partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
     (parserEnv : Environment) (currNs : Name) (openDecls : List OpenDecl)
-    (s : Syntax) (isModule : Bool := false) : IO Unit := do
+    (s : Syntax) (isModule : Bool := false)
+    (specModName : Name := .anonymous)
+    (otherTargetMods : Array Name := #[]) : IO Unit := do
   match s with
   | .missing => fail "unexpected missing syntax node in specification"
   | .atom _ _ => pure ()
@@ -2259,12 +2431,12 @@ partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
                 fail (s!"unsupported declaration modifier {inner.getKind} " ++
                   "in specification")
               inspectSpecSyntax commandLikeKinds tacticLikeKinds parserEnv
-                currNs openDecls inner isModule
+                currNs openDecls inner isModule specModName otherTargetMods
           else
             unless isAllowedSpecDeclModifierKind isModule ck do
               fail s!"unsupported declaration modifier {ck} in specification"
             inspectSpecSyntax commandLikeKinds tacticLikeKinds parserEnv
-              currNs openDecls child isModule
+              currNs openDecls child isModule specModName otherTargetMods
     else if k == ``Parser.Command.declaration then
       unless args.size == 2 &&
           args[0]!.isOfKind ``Parser.Command.declModifiers do
@@ -2275,10 +2447,14 @@ partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
       if let some id := declarationIdent? s then
         if hasUnsafeRecComponent id then
           fail s!"disallowed _unsafe_rec declaration {id} in specification"
-        discard <| checkSpecDeclNamespace currNs id parserEnv
+        discard <| checkSpecDeclNamespace currNs id parserEnv specModName
+          otherTargetMods
+      else if !currNs.isAnonymous &&
+          !isOwnSpecsDecl specModName currNs otherTargetMods then
+        rejectForbiddenSpecDeclNamespace "declare in" currNs
       for child in args do
         inspectSpecSyntax commandLikeKinds tacticLikeKinds parserEnv
-          currNs openDecls child isModule
+          currNs openDecls child isModule specModName otherTargetMods
     else if k == ``Parser.Command.mutual then
       unless args.size == 3 &&
           args[1]!.getArgs.all (isAllowedSpecNestedCommand ·.getKind) do
@@ -2289,6 +2465,7 @@ partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
       let mut mutTacs := tacticLikeKinds
       for child in args[1]!.getArgs do
         inspectSpecSyntax mutCmds mutTacs mutEnv currNs mutOpen child isModule
+          specModName otherTargetMods
         if child.isOfKind ``Parser.Command.open then
           let (nextEnv, nextOpen) ←
             validateSpecOpenDecl currNs mutOpen mutEnv child[1]
@@ -2310,7 +2487,7 @@ partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
       unless isAllowedSpecNestedCommand args[2]!.getKind do
         fail s!"unsupported command inside `in`: {args[2]!.getKind}"
       inspectSpecSyntax commandLikeKinds tacticLikeKinds parserEnv
-        currNs openDecls args[0]! isModule
+        currNs openDecls args[0]! isModule specModName otherTargetMods
       let (tmpEnv, tmpOpen) ←
         if args[0]!.isOfKind ``Parser.Command.open then
           validateSpecOpenDecl currNs openDecls parserEnv args[0]![1]
@@ -2323,6 +2500,7 @@ partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
         else
           pure (commandLikeKinds, tacticLikeKinds)
       inspectSpecSyntax tmpCmds tmpTacs tmpEnv currNs tmpOpen args[2]! isModule
+        specModName otherTargetMods
     else if k == ``Parser.Command.open then
       unless args.size == 2 do
         fail "unsupported open command shape in specification"
@@ -2338,8 +2516,9 @@ partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
         else
           pure (commandLikeKinds, tacticLikeKinds)
       inspectSpecSyntax tmpCmds tmpTacs tmpEnv currNs tmpOpen args[3]! isModule
+        specModName otherTargetMods
     else if k == ``Parser.Command.export then
-      validateSpecExport currNs openDecls args
+      validateSpecExport parserEnv currNs openDecls args
     else if k == ``Parser.Term.attrInstance then
       validateSpecAttrInstance args isModule
     else if k == ``Parser.Command.eraseAttr then
@@ -2350,9 +2529,12 @@ partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
       unless args.size == 6 && args[1]!.isOfKind nullKind &&
           args[1]!.getArgs.isEmpty do
         fail "unsupported deriving command modifier in specification"
+      if !currNs.isAnonymous &&
+          !isOwnSpecsDecl specModName currNs otherTargetMods then
+        rejectForbiddenSpecDeclNamespace "declare in" currNs
       for child in args do
         inspectSpecSyntax commandLikeKinds tacticLikeKinds parserEnv
-          currNs openDecls child isModule
+          currNs openDecls child isModule specModName otherTargetMods
     else if k == ``Parser.Command.derivingClass then
       unless args.size == 2 && args[0]!.isOfKind nullKind &&
           args[0]!.getArgs.isEmpty do
@@ -2365,29 +2547,33 @@ partial def inspectSpecSyntax (commandLikeKinds tacticLikeKinds : NameSet)
     else if k == ``Parser.Term.set_option then
       validateSpecSetOption args
       inspectSpecSyntax commandLikeKinds tacticLikeKinds parserEnv
-        currNs openDecls args[5]! isModule
+        currNs openDecls args[5]! isModule specModName otherTargetMods
     else if k == `Lean.Parser.Tactic.decide then
       validateSpecDecideTactic args
     else
       for child in args do
         inspectSpecSyntax commandLikeKinds tacticLikeKinds parserEnv
-          currNs openDecls child isModule
+          currNs openDecls child isModule specModName otherTargetMods
 
 /-- Update lexical scope state `(parserEnv, scopes)` after validating a
 specification command `stx`. -/
 partial def applySpecScope (parserEnv : Environment)
-    (scopes : List ParseScope) (stx : Syntax) :
+    (scopes : List ParseScope) (stx : Syntax)
+    (specModName : Name := .anonymous)
+    (otherTargetMods : Array Name := #[]) :
     IO (Environment × List ParseScope) := do
   let k := stx.getKind
   if k == ``Parser.Command.namespace then
-    pushSpecScopes true stx[1].getId parserEnv scopes
+    pushSpecScopes true stx[1].getId parserEnv scopes specModName
+      otherTargetMods
   else if k == ``Parser.Command.section then
     if stx[2].isNone then
       let top := scopes.head!
       let parserEnv := Parser.parserExtension.pushScope parserEnv
       return (parserEnv, { top with header := "" } :: scopes)
     else
-      pushSpecScopes false stx[2][0].getId parserEnv scopes
+      pushSpecScopes false stx[2][0].getId parserEnv scopes specModName
+        otherTargetMods
   else if k == ``Parser.Command.end then
     let header? := if stx[1].isNone then none else some stx[1][0].getId
     let endSize := match header? with
@@ -2425,8 +2611,10 @@ partial def applySpecScope (parserEnv : Environment)
     let exported ←
       collectSpecExportDecls top.currNamespace top.openDecls parserEnv stx
     let tmpEnv := Parser.parserExtension.pushScope parserEnv
-    let (tmpEnv, tmpScopes) ← applySpecScope tmpEnv (top :: scopes) stx[0]
-    let (tmpEnv, _) ← applySpecScope tmpEnv tmpScopes stx[2]
+    let (tmpEnv, tmpScopes) ←
+      applySpecScope tmpEnv (top :: scopes) stx[0] specModName otherTargetMods
+    let (tmpEnv, _) ←
+      applySpecScope tmpEnv tmpScopes stx[2] specModName otherTargetMods
     return (Parser.parserExtension.popScope tmpEnv,
       persistExportsAcrossScopes top.currNamespace exported scopes)
   else if k == ``Parser.Command.mutual then
@@ -2436,13 +2624,15 @@ partial def applySpecScope (parserEnv : Environment)
     let mut tmpEnv := Parser.parserExtension.pushScope parserEnv
     let mut tmpScopes := top :: scopes
     for child in stx[1].getArgs do
-      (tmpEnv, tmpScopes) ← applySpecScope tmpEnv tmpScopes child
+      (tmpEnv, tmpScopes) ←
+        applySpecScope tmpEnv tmpScopes child specModName otherTargetMods
     return (Parser.parserExtension.popScope tmpEnv,
       persistExportsAcrossScopes top.currNamespace exported scopes)
   else if k == ``Parser.Command.declaration then
     match declarationIdent? stx with
     | some id =>
       let env ← checkSpecDeclNamespace scopes.head!.currNamespace id parserEnv
+        specModName otherTargetMods
       return (env, scopes)
     | none => return (parserEnv, scopes)
   else
@@ -2652,7 +2842,8 @@ partial def parseAndInspectSpecCommandsDecls (ctx : Parser.InputContext)
     (commandLikeKinds tacticLikeKinds : NameSet) (parserEnv : Environment)
     (scopes : List ParseScope) (moduleName : Name)
     (state : Parser.ModuleParserState) (messages : MessageLog)
-    (isModule : Bool := false) (userDecls : Array Json := #[]) :
+    (isModule : Bool := false) (userDecls : Array Json := #[])
+    (otherTargetMods : Array Name := #[]) :
     IO (Array Json) := do
   let previous := state.pos
   let top := scopes.head!
@@ -2673,10 +2864,11 @@ partial def parseAndInspectSpecCommandsDecls (ctx : Parser.InputContext)
   unless allowedSpecCommandKinds.contains stx.getKind do
     fail s!"unsupported command {stx.getKind} in specification {moduleName}"
   inspectSpecSyntax commandLikeKinds tacticLikeKinds parserEnv
-    top.currNamespace top.openDecls stx isModule
+    top.currNamespace top.openDecls stx isModule moduleName otherTargetMods
   let nextDecls :=
     collectCommandSpecDecls moduleName.toString top.currNamespace stx userDecls
-  let (nextEnv, nextScopes) ← applySpecScope parserEnv scopes stx
+  let (nextEnv, nextScopes) ←
+    applySpecScope parserEnv scopes stx moduleName otherTargetMods
   let (nextCmds, nextTacs) ←
     if stx.isOfKind ``Parser.Command.namespace ||
         stx.isOfKind ``Parser.Command.end ||
@@ -2686,7 +2878,7 @@ partial def parseAndInspectSpecCommandsDecls (ctx : Parser.InputContext)
     else
       pure (commandLikeKinds, tacticLikeKinds)
   parseAndInspectSpecCommandsDecls ctx nextCmds nextTacs nextEnv nextScopes
-    moduleName nextState nextMessages isModule nextDecls
+    moduleName nextState nextMessages isModule nextDecls otherTargetMods
 
 /-- Parse and validate all commands in a `TargetRole::Specification` module
 against the authenticated `Init`/`Std` parser environment without elaborating
@@ -2695,9 +2887,10 @@ def parseAndInspectSpecCommands (ctx : Parser.InputContext)
     (commandLikeKinds tacticLikeKinds : NameSet) (parserEnv : Environment)
     (scopes : List ParseScope) (moduleName : Name)
     (state : Parser.ModuleParserState) (messages : MessageLog)
-    (isModule : Bool := false) : IO Unit := do
+    (isModule : Bool := false)
+    (otherTargetMods : Array Name := #[]) : IO Unit := do
   let _ ← parseAndInspectSpecCommandsDecls ctx commandLikeKinds tacticLikeKinds
-    parserEnv scopes moduleName state messages isModule
+    parserEnv scopes moduleName state messages isModule #[] otherTargetMods
 
 /-- Execute batched fail-closed `"spec-preflight"` across all
 `TargetRole::Specification` modules against the authenticated `Init` + `Std`
@@ -2708,6 +2901,11 @@ def preflightSpecs (j : Json) (foundation : Array Name) : IO Json := do
     if isForbiddenTransitiveLibrary lib then
       fail s!"disallowed transitive sysroot import {lib} in specification"
   let sources ← field (α := Array (String × String)) j "sources"
+  let allTargetMods : Array Name ← match j.getObjVal? "allTargetModules" with
+    | .error _ => pure (sources.map (·.1.toName))
+    | .ok val =>
+      let strs ← IO.ofExcept (fromJson? (α := Array String) val)
+      pure (strs.map String.toName)
   let env ← importEnv j (foundation ++ libraries) true
   validateGraph j env
   let (commandLikeKinds, tacticLikeKinds) ← collectSpecParserSets env
@@ -2730,6 +2928,7 @@ def preflightSpecs (j : Json) (foundation : Array Name) : IO Json := do
     let modDecls ←
       parseAndInspectSpecCommandsDecls ctx commandLikeKinds tacticLikeKinds env
         [rootScope] moduleName initial log (isModule := isModule)
+        (otherTargetMods := allTargetMods)
     checked := checked.push (toJson moduleName)
     userDecls := userDecls ++ modDecls
   return Json.mkObj [

@@ -654,13 +654,36 @@ fn spec_preflight_module_index_enforces_alias_exports_and_admits_foundation_expo
     );
 
     // Negative matrix across `Specification` and `Capture` alias exports.
+    // Foundation-module `export` targets like `Array.modifyMUnsafe` are now
+    // rejected earlier in `"spec-preflight"` before compilation, so compile a
+    // clean baseline and swap in the forged `Spec.olean` when testing
+    // `"target-consts"` defense-in-depth for `"Spec"`.
+    let spec_unsafe_src = "prelude\nimport Init.Data.Array.Basic\nimport Model\n\
+        namespace MySpec\nexport Array (modifyMUnsafe)\nend MySpec\n\
+        def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n";
+    let mut spec_pf_f = Fixture::new(proof);
+    spec_pf_f.set("Spec", TargetRole::Specification, spec_unsafe_src);
+    let _ = with_spec_preflight(&spec_pf_f);
+    let mut spec_pf_checker = spec_pf_f.cargo_checker();
+    spec_pf_checker.set_allow_unpinned_lean(true);
+    let spec_pf_err = spec_pf_checker.run_target(&spec_pf_f.request).unwrap_err();
+    assert_eq!(
+        (spec_pf_err.code, spec_pf_err.phase.as_str()),
+        (1, "spec-preflight"),
+        "{spec_pf_err}"
+    );
+    assert!(
+        spec_pf_err
+            .message
+            .contains("disallowed unsafe export target Array.modifyMUnsafe in specification"),
+        "{spec_pf_err}"
+    );
+
     for (mod_name, role, src, expected_msg) in [
         (
             "Spec",
             TargetRole::Specification,
-            "prelude\nimport Init.Data.Array.Basic\nimport Model\n\
-             namespace MySpec\nexport Array (modifyMUnsafe)\nend MySpec\n\
-             def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+            spec_unsafe_src,
             "references unsafe declaration Array.modifyMUnsafe",
         ),
         (
@@ -679,11 +702,60 @@ fn spec_preflight_module_index_enforces_alias_exports_and_admits_foundation_expo
         ),
     ] {
         let mut f = Fixture::new(proof);
-        f.set(mod_name, role, src);
+        if role == TargetRole::Specification {
+            f.set(
+                "Spec",
+                TargetRole::Specification,
+                "prelude\nimport Init.Data.Array.Basic\nimport Model\n\
+                 def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+            );
+        } else {
+            f.set(mod_name, role, src);
+        }
         let (roles, is_module) = with_spec_preflight(&f);
         let mut checker = f.cargo_checker();
         checker.set_allow_unpinned_lean(true);
-        let _ = checker.run_target(&f.request);
+        if role == TargetRole::Specification {
+            checker.run_target(&f.request).unwrap();
+            f.set(mod_name, role, src);
+            for name in ["Spec", "Expected"] {
+                let m = f.request.modules.iter().find(|x| x.module == name).unwrap();
+                let staged_src = checker.stage().join("ro").join(format!("{name}.lean"));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&staged_src, fs::Permissions::from_mode(0o600));
+                }
+                fs::copy(&m.source, &staged_src).unwrap();
+                let hdr_json =
+                    checker.inspect_headers(&[(name.to_string(), staged_src.clone())]).unwrap();
+                let hdrs: cargo_anneal::PreflightResult =
+                    serde_json::from_value(hdr_json).unwrap();
+                let header = hdrs.headers.into_iter().next().unwrap();
+                let dest_olean = checker.stage().join("lib").join(format!("{name}.olean"));
+                if dest_olean.exists() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = fs::Permissions::from_mode(0o600);
+                        let _ = fs::set_permissions(&dest_olean, mode);
+                    }
+                }
+                checker
+                    .compile_lean_module(
+                        name,
+                        &staged_src,
+                        header.imports,
+                        header.is_module,
+                        "lib",
+                        false,
+                        true,
+                    )
+                    .unwrap();
+            }
+        } else {
+            let _ = checker.run_target(&f.request);
+        }
         let err = checker.inspect_target_consts(&roles, &is_module).unwrap_err();
         assert_eq!(err.code, 1, "{mod_name}: {err}");
         assert!(err.message.contains(expected_msg), "{mod_name}: {err}");

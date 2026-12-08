@@ -426,7 +426,7 @@ impl Checker {
         &mut self,
         sources: &[(String, PathBuf)],
     ) -> Result<Json, Failure> {
-        self.inspect_spec_preflight_with_closures(sources, None, None)
+        self.inspect_spec_preflight_with_closures(sources, None, None, None)
     }
 
     fn inspect_spec_preflight_with_closures(
@@ -434,6 +434,7 @@ impl Checker {
         sources: &[(String, PathBuf)],
         allowed_foundation: Option<&BTreeSet<String>>,
         allowed_libraries: Option<&BTreeSet<String>>,
+        all_target_modules: Option<&[String]>,
     ) -> Result<Json, Failure> {
         let req = {
             let adm = self.admitted()?;
@@ -462,6 +463,10 @@ impl Checker {
                 .filter(|(k, _)| in_fnd(k) || in_lib(k))
                 .map(|(k, v)| (k.as_str(), v.as_slice()))
                 .collect();
+            let all_mods: Vec<&str> = match all_target_modules {
+                Some(mods) => mods.iter().map(String::as_str).collect(),
+                None => sources.iter().map(|(m, _)| m.as_str()).collect(),
+            };
             json!({
                 "mode": "spec-preflight",
                 "sysroot": adm.prefix.to_string_lossy(),
@@ -470,6 +475,7 @@ impl Checker {
                 "libraries": libraries,
                 "graph": graph,
                 "sources": sources,
+                "allTargetModules": all_mods,
             })
         };
         self.invoke_inspector("spec-preflight", &req)
@@ -483,6 +489,7 @@ impl Checker {
         &mut self,
         spec_sources: &[(String, PathBuf)],
         imports: &BTreeMap<String, Vec<ImportEdge>>,
+        all_target_modules: Option<&[String]>,
     ) -> Result<(Vec<String>, Vec<Json>), Failure> {
         if spec_sources.is_empty() {
             let empty_fnd = BTreeSet::new();
@@ -491,6 +498,7 @@ impl Checker {
                 &[],
                 Some(&empty_fnd),
                 Some(&empty_libs),
+                all_target_modules,
             )?;
             if spec_pf.get("checked").and_then(Json::as_array).is_none() {
                 return Err(Failure::operational(
@@ -539,11 +547,20 @@ impl Checker {
         };
         let mut checked_specs: BTreeSet<String> = BTreeSet::new();
         let mut preflight_user_decls: Vec<Json> = Vec::new();
+        let owned_all_mods: Vec<String>;
+        let group_all_mods: &[String] = match all_target_modules {
+            Some(mods) => mods,
+            None => {
+                owned_all_mods = spec_sources.iter().map(|(m, _)| m.clone()).collect();
+                &owned_all_mods
+            }
+        };
         for ((group_fnd, group_libs), group_sources) in &spec_groups {
             let spec_pf = self.inspect_spec_preflight_with_closures(
                 group_sources,
                 Some(group_fnd),
                 Some(group_libs),
+                Some(group_all_mods),
             )?;
             let group_checked: BTreeSet<&str> = spec_pf
                 .get("checked")
@@ -1409,7 +1426,13 @@ impl Checker {
                         ));
                     }
                 }
-                match self.inspect_spec_preflight_grouped(&staged_specs, &spec_imports) {
+                let all_target_mods: Vec<String> =
+                    request.modules.iter().map(|m| m.module.clone()).collect();
+                match self.inspect_spec_preflight_grouped(
+                    &staged_specs,
+                    &spec_imports,
+                    Some(&all_target_mods),
+                ) {
                     Ok((mods, decls)) => (mods, decls),
                     // Direct `InspectorRequest::TargetAudit` defense-in-depth
                     // callers bypass `elaborate_target` to test `target-audit`
@@ -2713,7 +2736,9 @@ impl Checker {
             .collect();
         on_progress(TargetProgress::SpecPreflight { module_count: spec_sources.len() });
         let t_spec_pf = Instant::now();
-        let spec_pf_res = self.inspect_spec_preflight_grouped(&spec_sources, &imports);
+        let all_target_mods: Vec<String> = roles.keys().cloned().collect();
+        let spec_pf_res =
+            self.inspect_spec_preflight_grouped(&spec_sources, &imports, Some(&all_target_mods));
         self.telemetry.spec_preflight_ms = t_spec_pf.elapsed().as_millis() as u64;
         let (checked_specs_vec, preflight_user_decls) = spec_pf_res?;
         let spec_digests: BTreeMap<String, String> = filtered_request
@@ -3208,6 +3233,11 @@ impl Checker {
                 // Action 5c (Part 1): pure memory-safe Rust structural
                 // verification.
                 let t_cmp = Instant::now();
+                let known_target_modules: BTreeSet<String> = module_roles
+                    .keys()
+                    .cloned()
+                    .chain(forbidden_expected_modules.iter().cloned())
+                    .collect();
                 let compare_req = StructuralCompareRequest {
                     theorem_name: &request.theorem_name,
                     expected_module: &request.expected_module,
@@ -3221,6 +3251,7 @@ impl Checker {
                     sysroot_const_to_module: &sysroot_const_to_module,
                     target_const_origins: &target_const_origins,
                     target_compiler_overrides: &compiler_overrides,
+                    known_target_modules,
                 };
                 let summary_res = verify_ndjson_structure(
                     &mut arena,

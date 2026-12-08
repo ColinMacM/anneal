@@ -111,6 +111,7 @@ outcome-to-verdict contract below.
    `opaque` declarations, `@[implemented_by]`/`@[extern]`/`@[csimp]`/
    `@[export]`/`@[init]` codegen hooks, forbidden effectful `Lean.*`
    (`banLeanRoot`), `IO`/`Task`/`Internal.UV`/`Std.Async`/`Std.Http`/
+   `Std.Sync`/`Std.Net`/`Std.Time`/`Init.Dynamic`/`Dynamic`/`TypeName*`/
    `System.*` escapes, debug/pointer/dynlib identifiers (`dbgTrace`, `withPtr*`,
    `loadDynlib`), spec/theory panic checks, disallowed export aliases,
    transitive dependency escapes, reserved-namespace definitions

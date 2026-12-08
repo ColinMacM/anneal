@@ -207,7 +207,8 @@ const RESERVED_KERNEL_ROOTS: &[&str] = &[
     "Nat", "String", "Char", "Bool", "Int", "Int8", "Int16", "Int32", "Int64", "ISize", "UInt8",
     "UInt16", "UInt32", "UInt64", "USize", "BitVec", "Float", "Float32", "ByteArray", "Subarray",
     "Array", "List", "Option", "Sum", "Prod", "Fin", "Subtype", "Eq", "HEq", "Quot", "Classical",
-    "Lean", "Init", "Std", "Lake", "LeanExport", "LeanIR", "System", "IO", "Task", "Thunk",
+    "Lean", "Init", "Std", "Lake", "LeanExport", "LeanIR", "System", "IO", "Task",
+    "Thunk",
     "Unit", "PUnit", "Empty", "PEmpty", "True", "False", "And", "Or", "Not", "Iff", "Exists",
     "Sigma", "PSigma", "Decidable", "Nonempty", "Ordering", "Rat", "Except", "EStateM", "StateM",
     "Expected", "Captured", "Proof", "IncorrectnessCheck", "IncorrectnessExpected",
@@ -817,6 +818,28 @@ impl CanonicalArena {
         false
     }
 
+    /// Return `true` iff `module` is an individual `v2-module` specification
+    /// (`Specs.<subpath>`) and the user-visible constant name of `cid` sits
+    /// under that exact module prefix.
+    fn is_v2_specs_owner(&self, cid: CanonNameId, module: &str) -> bool {
+        let mut mod_segs = module.split('.');
+        if mod_segs.next() != Some("Specs") {
+            return false;
+        }
+        let tail: Vec<&str> = mod_segs.collect();
+        if tail.is_empty() || tail.iter().any(|s| s.is_empty()) {
+            return false;
+        }
+        let parts = self.name_parts(cid);
+        let user = Self::user_parts(&parts);
+        if user.first() != Some(&NamePart::Str("Specs")) || user.len() < 1 + tail.len() {
+            return false;
+        }
+        tail.iter()
+            .zip(&user[1..1 + tail.len()])
+            .all(|(m, p)| matches!(p, NamePart::Str(s) if s == m))
+    }
+
     /// Mirror `TrustedBoundary.isGeneratedEqHelper`: permit lazily-synthesized
     /// equation theorems and private matcher/splitter auxiliaries attached to
     /// an authenticated parent constant satisfying `is_origin`.
@@ -888,7 +911,18 @@ impl CanonicalArena {
         let parts = self.name_parts(cid);
         let u = Self::user_parts(&parts);
         if let Some(NamePart::Str(root)) = u.first()
-            && matches!(*root, "IO" | "BaseIO" | "EIO" | "EST" | "ST" | "Task" | "Dynlib")
+            && matches!(
+                *root,
+                "IO" | "BaseIO"
+                    | "EIO"
+                    | "EST"
+                    | "ST"
+                    | "Task"
+                    | "Dynlib"
+                    | "Dynamic"
+                    | "TypeName"
+                    | "TypeNameData"
+            )
         {
             return true;
         }
@@ -916,10 +950,13 @@ impl CanonicalArena {
             || has_prefix2("Lean", "getGithash")
             || has_prefix2("Lean", "version")
             || has_prefix2("Init", "System")
+            || has_prefix2("Init", "Dynamic")
             || has_prefix3("Std", "Internal", "UV")
             || has_prefix2("Std", "Async")
             || has_prefix2("Std", "Http")
             || has_prefix2("Std", "Sync")
+            || has_prefix2("Std", "Net")
+            || has_prefix2("Std", "Time")
             || matches!(u.first(), Some(NamePart::Str("repeatM")))
         {
             return true;
@@ -2738,6 +2775,10 @@ pub struct StructuralCompareRequest<'a> {
     /// Encoded names of target-module constants carrying compiler overrides
     /// (`@[implemented_by]`, `@[extern]`, `@[csimp]`); none may be reached.
     pub target_compiler_overrides: &'a BTreeSet<String>,
+    /// All target modules in the current verification unit (`Model`, `Capture`,
+    /// `Specification`, `Expected`, `Proof`), used for longest-prefix
+    /// ownership checks under `Specs.*`.
+    pub known_target_modules: BTreeSet<String>,
 }
 
 /// Injective canonical (`encodeCanonName`) parity sets internal to
@@ -3436,6 +3477,11 @@ pub fn verify_ndjson_structure(
                     .get(&CanonicalArena::encode_parts(parts))
                     .is_some_and(|o| o.role == TargetOriginRole::Expected)
             };
+            let is_spec_parts = |parts: &[NamePart<'_>]| {
+                req.target_const_origins
+                    .get(&CanonicalArena::encode_parts(parts))
+                    .is_some_and(|o| o.role == TargetOriginRole::Specification)
+            };
             if root == "Captured" {
                 if !origin.is_some_and(|o| o.role == TargetOriginRole::Capture)
                     && !arena.is_generated_eq_helper(cid, ci, &is_capture_parts)
@@ -3476,6 +3522,30 @@ pub fn verify_ndjson_structure(
                         phase,
                         format!(
                             "{label} declares constant `{}` under reserved root `Anneal` outside bundled theory modules",
+                            arena.name_str(cid)
+                        ),
+                    ));
+                }
+            } else if root == "Specs" {
+                let shadowed_by_child = |owner_mod: &str| {
+                    req.known_target_modules.iter().any(|other| {
+                        other != owner_mod
+                            && other
+                                .strip_prefix(owner_mod)
+                                .is_some_and(|rest| rest.starts_with('.'))
+                            && arena.is_v2_specs_owner(cid, other)
+                    })
+                };
+                let is_own_v2_spec = origin.is_some_and(|o| {
+                    o.role == TargetOriginRole::Specification
+                        && arena.is_v2_specs_owner(cid, &o.module)
+                        && !shadowed_by_child(&o.module)
+                });
+                if !is_own_v2_spec && !arena.is_generated_eq_helper(cid, ci, &is_spec_parts) {
+                    return Err(Failure::policy(
+                        phase,
+                        format!(
+                            "{label} declares constant `{}` under reserved root `Specs` outside owning `Specs.*` specification modules",
                             arena.name_str(cid)
                         ),
                     ));
@@ -4305,6 +4375,7 @@ mod tests {
             sysroot_const_to_module,
             target_const_origins,
             target_compiler_overrides: &NO_OVERRIDES,
+            known_target_modules: target_const_origins.values().map(|o| o.module.clone()).collect(),
         }
     }
 
@@ -4898,6 +4969,7 @@ mod tests {
             sysroot_const_to_module: &sysroot,
             target_const_origins: &origins,
             target_compiler_overrides: &NO_OVERRIDES,
+            known_target_modules: origins.values().map(|o| o.module.clone()).collect(),
         };
         let summary =
             verify_ndjson_structure(&mut arena, &init_env, &pins_env, &expected_env, &proof_env, &req)
@@ -5466,9 +5538,12 @@ mod tests {
         // 6b. Reserved `IncorrectnessCheck`, `IncorrectnessExpected`,
         // `SpecPreflight`, and `TrustedBoundary` roots in target exports fail
         // closed under `RESERVED_KERNEL_ROOTS`.
-        for reserved_root in
-            ["IncorrectnessCheck", "IncorrectnessExpected", "SpecPreflight", "TrustedBoundary"]
-        {
+        for reserved_root in [
+            "IncorrectnessCheck",
+            "IncorrectnessExpected",
+            "SpecPreflight",
+            "TrustedBoundary",
+        ] {
             let bad_exp = format!(
                 "{expected_s}{{\"in\":43,\"str\":{{\"pre\":0,\"str\":\"{reserved_root}\"}}}}\n\
                  {{\"in\":44,\"str\":{{\"pre\":43,\"str\":\"x\"}}}}\n\
@@ -5488,6 +5563,63 @@ mod tests {
                 "{reserved_root}: {err}"
             );
         }
+
+        // 6b-specs. `Specs.*` constants are permitted only when declared by
+        // their own `Specs.<subpath>` specification module; unrelated `Spec`
+        // modules, bare `Specs`, cross-claim `Specs.*`, and non-specification
+        // roles fail closed.
+        let v2_exp_decl = concat!(
+            "{\"in\":43,\"str\":{\"pre\":0,\"str\":\"Specs\"}}\n",
+            "{\"in\":44,\"str\":{\"pre\":43,\"str\":\"my_crate\"}}\n",
+            "{\"in\":45,\"str\":{\"pre\":44,\"str\":\"my_claim\"}}\n",
+            "{\"in\":46,\"str\":{\"pre\":45,\"str\":\"helper\"}}\n",
+            "{\"def\":{\"all\":[46],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":46,\"safety\":\"safe\",\"type\":10,\"value\":10}}\n",
+        );
+        let bad_specs_exp = format!("{expected_s}{v2_exp_decl}");
+        for (mod_name, role) in [
+            ("Spec", TargetOriginRole::Specification),
+            ("Specs", TargetOriginRole::Specification),
+            ("Specs.my_crate.other_claim", TargetOriginRole::Specification),
+            ("Captured", TargetOriginRole::Capture),
+            ("Expected", TargetOriginRole::Expected),
+        ] {
+            let mut bad_origins = default_origins();
+            bad_origins.insert(
+                "Specs.my_crate.my_claim.helper".to_owned(),
+                origin(mod_name, role),
+            );
+            let bad_req = default_req(false, &sysroot, &bad_origins);
+            let err = run_compare_with(&init_s, &bad_specs_exp, &proof_s, &bad_req).unwrap_err();
+            assert_eq!(err.code, 1, "{mod_name}: {err}");
+            assert!(
+                err.message.contains("outside owning `Specs.*` specification modules"),
+                "{mod_name}: {err}"
+            );
+        }
+        let mut ok_specs_origins = default_origins();
+        ok_specs_origins.insert(
+            "Specs.my_crate.my_claim.helper".to_owned(),
+            origin("Specs.my_crate.my_claim", TargetOriginRole::Specification),
+        );
+        let ok_specs_req = default_req(false, &sysroot, &ok_specs_origins);
+        run_compare_with(&init_s, &bad_specs_exp, &proof_s, &ok_specs_req).unwrap();
+
+        // A parent `Specs.my_crate` module cannot declare constants inside
+        // child module `Specs.my_crate.my_claim`.
+        let mut parent_shadow_origins = default_origins();
+        parent_shadow_origins.insert(
+            "Specs.my_crate.my_claim.helper".to_owned(),
+            origin("Specs.my_crate", TargetOriginRole::Specification),
+        );
+        let mut parent_shadow_req = default_req(false, &sysroot, &parent_shadow_origins);
+        parent_shadow_req.known_target_modules.insert("Specs.my_crate.my_claim".to_owned());
+        let parent_err =
+            run_compare_with(&init_s, &bad_specs_exp, &proof_s, &parent_shadow_req).unwrap_err();
+        assert_eq!(parent_err.code, 1, "parent shadow: {parent_err}");
+        assert!(
+            parent_err.message.contains("outside owning `Specs.*` specification modules"),
+            "parent shadow: {parent_err}"
+        );
 
         // 6c. `Proof.*` constants declared by any non-`Proof` target role (or
         // appearing in `expected_cone`) fail closed under the role-scoped
@@ -5762,10 +5894,17 @@ mod tests {
             "{err}"
         );
 
-        // 5. Transitive `Std.Async`, `Std.Http`, and `Std.Sync` constants in
-        // specification closures fail closed (parity with
-        // `TrustedBoundary.lean`).
-        for (ns, leaf) in [("Async", "getAddrInfo"), ("Http", "get"), ("Sync", "Mutex")] {
+        // 5. Transitive `Std.Async`, `Std.Http`, `Std.Sync`, `Std.Net`,
+        // `Std.Time`, `Init.Dynamic`, `Dynamic`, `TypeName`, and
+        // `TypeNameData` constants in specification closures fail closed
+        // (parity with `TrustedBoundary.lean`).
+        for (ns, leaf) in [
+            ("Async", "getAddrInfo"),
+            ("Http", "get"),
+            ("Sync", "Mutex"),
+            ("Net", "SocketAddress"),
+            ("Time", "Timestamp"),
+        ] {
             let fq = format!("Std.{ns}.{leaf}");
             let mut sysroot_net = sysroot.clone();
             sysroot_net.insert(fq.clone(), format!("Std.{ns}.Client"));
@@ -5791,6 +5930,58 @@ mod tests {
             assert_eq!(err.code, 1, "{fq}: {err}");
             assert!(
                 err.message.contains("forbidden constant") && err.message.contains(&fq),
+                "{fq}: {err}"
+            );
+        }
+        for (mod_name, fq, ndjson_names) in [
+            (
+                "Init.Dynamic",
+                "Init.Dynamic.x",
+                "{\"in\":60,\"str\":{\"pre\":0,\"str\":\"Init\"}}\n\
+{\"in\":61,\"str\":{\"pre\":60,\"str\":\"Dynamic\"}}\n\
+{\"in\":62,\"str\":{\"pre\":61,\"str\":\"x\"}}\n",
+            ),
+            (
+                "Init.Dynamic",
+                "Dynamic.typeName",
+                "{\"in\":61,\"str\":{\"pre\":0,\"str\":\"Dynamic\"}}\n\
+{\"in\":62,\"str\":{\"pre\":61,\"str\":\"typeName\"}}\n",
+            ),
+            (
+                "Init.Dynamic",
+                "TypeName.mk",
+                "{\"in\":61,\"str\":{\"pre\":0,\"str\":\"TypeName\"}}\n\
+{\"in\":62,\"str\":{\"pre\":61,\"str\":\"mk\"}}\n",
+            ),
+            (
+                "Init.Dynamic",
+                "TypeNameData.mk",
+                "{\"in\":61,\"str\":{\"pre\":0,\"str\":\"TypeNameData\"}}\n\
+{\"in\":62,\"str\":{\"pre\":61,\"str\":\"mk\"}}\n",
+            ),
+        ] {
+            let mut sysroot_dyn = sysroot.clone();
+            sysroot_dyn.insert(fq.to_owned(), mod_name.to_owned());
+            let dyn_expected = format!(
+                "{expected_s}\
+{ndjson_names}\
+{{\"ie\":62,\"const\":{{\"name\":62,\"us\":[]}}}}\n\
+{{\"def\":{{\"all\":[62],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":62,\"safety\":\"safe\",\"type\":10,\"value\":10}}}}\n\
+{{\"in\":63,\"str\":{{\"pre\":0,\"str\":\"Contract\"}}}}\n\
+{{\"in\":64,\"str\":{{\"pre\":63,\"str\":\"dynSpec\"}}}}\n\
+{{\"def\":{{\"all\":[64],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":64,\"safety\":\"safe\",\"type\":10,\"value\":62}}}}\n"
+            );
+            let mut dyn_origins = default_origins();
+            dyn_origins.insert(
+                "Contract.dynSpec".to_owned(),
+                origin("Spec", TargetOriginRole::Specification),
+            );
+            let req = default_req(false, &sysroot_dyn, &dyn_origins);
+            let err = run_compare_pinned(&init_s, &dyn_expected, &dyn_expected, &proof_s, &req)
+                .unwrap_err();
+            assert_eq!(err.code, 1, "{fq}: {err}");
+            assert!(
+                err.message.contains("forbidden constant") && err.message.contains(fq),
                 "{fq}: {err}"
             );
         }

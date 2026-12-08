@@ -507,3 +507,327 @@ fn rejects_init_util_ptr_primitives_in_spec_while_preserving_deriving_repr() {
     assert_eq!(report["replay"], true);
     assert_eq!(report["exactType"], true);
 }
+
+#[test]
+fn admits_v2_module_specs_and_benign_exports_while_rejecting_specs_spoofing() {
+    // 1. Positive end-to-end check across `"spec-preflight"`, `"target-audit"`,
+    //    `SpecPreflight` `"target-consts"`, and `ndjson_comparator`: a `module`
+    //    specification under `Specs.<crate>.<claim>` paired with a zero-TCB
+    //    `Proof.Hints.<crate>.<claim>` hints module (`TargetRole::Proof`), plus
+    //    a benign foundation theorem export (`export Nat (add_comm)`) passes
+    //    end-to-end.
+    let mut f_v2 = Fixture::new(
+        "module\nprelude\npublic import Expected\nimport Proof.Hints.my_crate.my_claim\n\
+         public theorem Proof.verify : Expected.claim :=\n  \
+           And.intro rfl (Proof.Hints.my_crate.my_claim.specs_self Captured.program)\n",
+    );
+    f_v2.set(
+        "Model",
+        TargetRole::Model,
+        "module\nprelude\npublic import Init.Data.BitVec.Basic\n\
+         @[expose] public section\nnamespace Trusted.MirSemantics\n\
+         structure Crate where\n  program : BitVec 8\n  specs : BitVec 8 → Prop\n\
+         def UnitTheorem (c : Crate) : Prop := c.program.toNat = 7 ∧ c.specs c.program\n\
+         end Trusted.MirSemantics\nend\n",
+    );
+    f_v2.set(
+        "Captured",
+        TargetRole::Capture,
+        "module\nprelude\npublic import Model\n@[expose] public section\n\
+         def Captured.program : BitVec 8 := BitVec.ofNat 8 7\nend\n",
+    );
+    f_v2.request.modules.retain(|m| m.module != "Spec");
+    f_v2.set(
+        "Specs.my_crate.my_claim",
+        TargetRole::Specification,
+        "module\nprelude\npublic import Model\n@[expose] public section\n\
+         namespace Specs.my_crate.my_claim\n\
+         def specs (p : BitVec 8) : Prop := BitVec.and p p = p\n\
+         end Specs.my_crate.my_claim\nend\n",
+    );
+    f_v2.set(
+        "Proof.Hints.my_crate.my_claim",
+        TargetRole::Proof,
+        "module\nprelude\npublic import Specs.my_crate.my_claim\nimport Init.Data.BitVec.Lemmas\n\
+         @[expose] public section\n\
+         namespace Proof.Hints.my_crate.my_claim\n\
+         theorem specs_self (p : BitVec 8) : Specs.my_crate.my_claim.specs p := by\n  \
+           exact BitVec.and_self\n\
+         end Proof.Hints.my_crate.my_claim\nend\n",
+    );
+    f_v2.request.specification_declaration = "Specs.my_crate.my_claim.specs".into();
+    f_v2.set(
+        "Expected",
+        TargetRole::Expected,
+        "module\nprelude\npublic import Model\npublic import Captured\n\
+         public import Specs.my_crate.my_claim\n\
+         @[expose] public section\n\
+         def Expected.claim : Prop :=\n  \
+           Trusted.MirSemantics.UnitTheorem\n    \
+             (Trusted.MirSemantics.Crate.mk Captured.program Specs.my_crate.my_claim.specs)\n\
+         end\n",
+    );
+    let report = f_v2.cargo_checker().run_target(&f_v2.request).unwrap();
+    assert_eq!(report["replay"], true);
+    assert_eq!(report["exactType"], true);
+
+    // Proof modules may not re-use `Specs.<crate>.<claim>.Hints` under `Specs`.
+    f_v2.set("Specs.my_crate.my_claim.Hints", TargetRole::Proof,
+        "module\nprelude\npublic import Init.Prelude\n@[expose] public section\n\
+         def Specs.my_crate.my_claim.Hints.helper : Nat := 0\nend\n");
+    f_v2.reject_audit("in reserved kernel namespace Specs");
+
+    let mut f_export = Fixture::new(PROOF);
+    f_export.set("Spec", TargetRole::Specification,
+        "prelude\nimport Model\nimport Init.Data.Nat.Basic\n\
+         namespace MySpec\nexport Nat (add_comm)\nend MySpec\n\
+         def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n");
+    let exp_report = f_export.cargo_checker().run_target(&f_export.request).unwrap();
+    assert_eq!(exp_report["replay"], true);
+    assert_eq!(exp_report["exactType"], true);
+
+    // 2. Negative controls: non-`Specification` roles, `Spec`, and parent
+    //    `Specs.<c>` modules stay out of reserved or child `Specs.*`.
+    for (mod_name, role, decl_block, expected_phase, expected_msg) in [
+        ("Spec", TargetRole::Specification, "namespace Specs\ndef hijack : Nat := 0\nend Specs\n",
+            "spec-preflight", "cannot enter reserved namespace Specs"),
+        ("Captured", TargetRole::Capture, "def Specs.hijack : Nat := 0\n",
+            "target-audit", "in reserved kernel namespace Specs"),
+        ("Captured", TargetRole::Capture, "namespace Specs\nexport Nat (add)\nend Specs\n",
+            "target-audit", "in reserved kernel namespace Specs"),
+        ("Expected", TargetRole::Expected, "def Specs.hijack : Nat := 0\n",
+            "target-audit", "in reserved kernel namespace Specs"),
+        ("Proof", TargetRole::Proof, "def Specs.hijack : Nat := 0\n",
+            "target-audit", "in reserved kernel namespace Specs"),
+    ] {
+        let mut f_bad = Fixture::new(PROOF);
+        let src = match role {
+            TargetRole::Capture => format!(
+                "prelude\nimport Model\n{decl_block}def Captured.program : BitVec 8 := BitVec.ofNat 8 7\n"
+            ),
+            TargetRole::Specification => format!(
+                "prelude\nimport Model\n{decl_block}def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n"
+            ),
+            TargetRole::Expected => format!(
+                "prelude\nimport Captured\nimport Spec\n{decl_block}\
+                 def Expected.claim : Prop := Trusted.MirSemantics.UnitTheorem (Trusted.MirSemantics.Crate.mk Captured.program Spec.specs)\n"
+            ),
+            TargetRole::Proof => format!(
+                "prelude\nimport Expected\nimport Init.Data.BitVec.Lemmas\n{decl_block}\
+                 theorem Proof.verify : Expected.claim := And.intro rfl BitVec.and_self\n"
+            ),
+            TargetRole::Model => unreachable!(),
+        };
+        f_bad.set(mod_name, role, &src);
+        let err = f_bad.run().unwrap_err();
+        assert_eq!((err.code, err.phase.as_str()), (1, expected_phase), "{mod_name}: {err}");
+        assert!(err.message.contains(expected_msg), "{mod_name}: {err}");
+    }
+
+    let mut f_parent = Fixture::new("prelude\nimport Expected\nimport Init.Data.BitVec.Lemmas\n\
+        theorem Proof.verify : Expected.claim := And.intro rfl BitVec.and_self\n");
+    f_parent.request.modules.retain(|m| m.module != "Spec");
+    f_parent.set("Specs.my_crate", TargetRole::Specification,
+        "prelude\nimport Model\nnamespace Specs.my_crate.my_claim\ndef spoof : Nat := 0\nend Specs.my_crate.my_claim\n\
+         def Specs.my_crate.ok : Nat := 0\n");
+    f_parent.set("Specs.my_crate.my_claim", TargetRole::Specification,
+        "prelude\nimport Model\ndef Specs.my_crate.my_claim.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n");
+    f_parent.request.specification_declaration = "Specs.my_crate.my_claim.specs".into();
+    f_parent.set("Expected", TargetRole::Expected,
+        "prelude\nimport Captured\nimport Specs.my_crate.my_claim\n\
+         def Expected.claim : Prop := Trusted.MirSemantics.UnitTheorem (Trusted.MirSemantics.Crate.mk Captured.program Specs.my_crate.my_claim.specs)\n");
+    let p_err = f_parent.cargo_checker().run_target(&f_parent.request).unwrap_err();
+    assert_eq!((p_err.code, p_err.phase.as_str()), (1, "spec-preflight"), "{p_err}");
+    assert!(p_err.message.contains("cannot enter reserved namespace Specs.my_crate.my_claim"), "{p_err}");
+
+    // 3. Prefix-aliased `open ... renaming ...` + `export` and chained scoped
+    //    `export` aliases must also be caught in `"spec-preflight"`.
+    for (label, extra_imports, snippet, expected_msg) in [
+        (
+            "prefix open renaming opaque",
+            "import Init.Data.Stream\n",
+            "namespace Bar\nend Bar\nopen Std renaming Stream -> Bar.S\nexport Bar (S.forIn)\n",
+            "disallowed opaque export target",
+        ),
+        (
+            "scoped prefix open renaming opaque",
+            "import Init.Data.Stream\n",
+            "namespace Bar\nend Bar\nnamespace A\nopen Std renaming Stream -> Bar.S\nexport Bar (S.forIn)\nend A\n",
+            "disallowed opaque export target",
+        ),
+        (
+            "prefix open renaming transitive opaque",
+            "import Init.Data.Format.Basic\n",
+            "namespace Bar\nend Bar\nopen Std renaming Format -> Bar.F\nexport Bar (F.pretty)\n",
+            "disallowed opaque export target Bar.F.pretty (resolving to Std.Format.pretty)",
+        ),
+        (
+            "prefix open renaming forbidden sys/uv",
+            "",
+            "namespace Bar\nend Bar\nopen Std.Internal renaming UV -> Bar.U\nexport Bar (U.Loop.alive)\n",
+            "disallowed",
+        ),
+    ] {
+        let mut f_prefix = Fixture::new(PROOF);
+        f_prefix.set(
+            "Spec",
+            TargetRole::Specification,
+            &format!(
+                "prelude\nimport Model\n{extra_imports}{snippet}\
+                 def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n"
+            ),
+        );
+        let err = f_prefix.run().unwrap_err();
+        assert_eq!((err.code, err.phase.as_str()), (1, "spec-preflight"), "{label}: {err}");
+        assert!(err.message.contains(expected_msg), "{label}: {err}");
+    }
+}
+
+#[test]
+fn post_compile_target_audit_and_comparator_reject_transitive_aliases_and_child_specs_shadowing() {
+    // 1. Direct `"target-audit"` coverage for `hasMoreSpecificSpecsTarget`
+    //    bypassing `"spec-preflight"`: a compiled `Specs.my_crate` module
+    //    declaring `Specs.my_crate.my_claim.spoof` is rejected once
+    //    `Specs.my_crate.my_claim` is present in `TargetAuditRequest.modules`.
+    let mut f_parent = Fixture::new(
+        "prelude\nimport Expected\nimport Init.Data.BitVec.Lemmas\n\
+         theorem Proof.verify : Expected.claim := And.intro rfl BitVec.and_self\n",
+    );
+    f_parent.request.modules.retain(|m| m.module != "Spec");
+    f_parent.set(
+        "Specs.my_crate",
+        TargetRole::Specification,
+        "prelude\nimport Model\n\
+         def Specs.my_crate.my_claim.spoof : Nat := 0\n\
+         def Specs.my_crate.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+    );
+    f_parent.request.specification_declaration = "Specs.my_crate.specs".into();
+    f_parent.set(
+        "Expected",
+        TargetRole::Expected,
+        "prelude\nimport Captured\nimport Specs.my_crate\n\
+         def Expected.claim : Prop := Trusted.MirSemantics.UnitTheorem \
+         (Trusted.MirSemantics.Crate.mk Captured.program Specs.my_crate.specs)\n",
+    );
+    let mut checker_p = f_parent.accepted_checker();
+
+    let mut f_child = Fixture::new(
+        "prelude\nimport Expected\nimport Init.Data.BitVec.Lemmas\n\
+         theorem Proof.verify : Expected.claim := And.intro rfl BitVec.and_self\n",
+    );
+    f_child.request.modules.retain(|m| m.module != "Spec");
+    f_child.set(
+        "Specs.my_crate.my_claim",
+        TargetRole::Specification,
+        "prelude\nimport Model\n\
+         def Specs.my_crate.my_claim.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+    );
+    f_child.request.specification_declaration = "Specs.my_crate.my_claim.specs".into();
+    f_child.set(
+        "Expected",
+        TargetRole::Expected,
+        "prelude\nimport Captured\nimport Specs.my_crate.my_claim\n\
+         def Expected.claim : Prop := Trusted.MirSemantics.UnitTheorem \
+         (Trusted.MirSemantics.Crate.mk Captured.program Specs.my_crate.my_claim.specs)\n",
+    );
+    let checker_c = f_child.accepted_checker();
+    {
+        let src_olean = checker_c.stage().join("lib/Specs/my_crate/my_claim.olean");
+        let dest_olean = checker_p.stage().join("lib/Specs/my_crate/my_claim.olean");
+        fs::create_dir_all(dest_olean.parent().unwrap()).unwrap();
+        fs::copy(&src_olean, &dest_olean).unwrap();
+        let mut avail = BTreeMap::new();
+        avail.insert("olean", dest_olean.to_string_lossy().into_owned());
+        let child_art = anneal_audit::ModuleArtifacts::from_available(
+            &avail,
+            "fixture",
+            || "missing".into(),
+        )
+        .unwrap();
+        let child_edges = checker_c.admitted().unwrap().graph["Specs.my_crate.my_claim"].clone();
+        let parent_adm = checker_p.admitted_mut().unwrap();
+        parent_adm.artifacts.insert("Specs.my_crate.my_claim".into(), child_art);
+        parent_adm.graph.insert("Specs.my_crate.my_claim".into(), child_edges);
+    }
+    let mut merged_req = f_parent.request.clone();
+    let child_mod = f_child
+        .request
+        .modules
+        .iter()
+        .find(|m| m.module == "Specs.my_crate.my_claim")
+        .unwrap()
+        .clone();
+    merged_req.modules.push(child_mod);
+    reject_inspected(&mut checker_p, merged_req, "in reserved kernel namespace Specs");
+
+    // 2. Direct `"target-audit"` and `SpecPreflight` `"target-consts"` coverage
+    //    for transitive non-theorem export dependencies when preflight is
+    //    bypassed (`open Std renaming Stream -> Bar.S`, then `export Bar`).
+    let mut f_bypass = Fixture::new(PROOF);
+    f_bypass.set(
+        "Spec",
+        TargetRole::Specification,
+        "prelude\nimport Model\nimport Init.Data.Stream\n\
+         def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+    );
+    let (roles, is_module) = with_spec_preflight(&f_bypass);
+    let mut checker = f_bypass.cargo_checker();
+    checker.run_target(&f_bypass.request).unwrap();
+
+    f_bypass.set(
+        "Spec",
+        TargetRole::Specification,
+        "prelude\nimport Model\nimport Init.Data.Stream\n\
+         namespace Bar\nend Bar\n\
+         open Std renaming Stream -> Bar.S\nexport Bar (S.forIn)\n\
+         def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+    );
+    for name in ["Spec", "Expected", "Proof"] {
+        let m = f_bypass.request.modules.iter().find(|x| x.module == name).unwrap();
+        let staged_src = checker.stage().join("ro").join(format!("{name}.lean"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&staged_src, fs::Permissions::from_mode(0o600));
+        }
+        fs::copy(&m.source, &staged_src).unwrap();
+        let hdr_json = checker
+            .inspect_headers(&[(name.to_string(), staged_src.clone())])
+            .unwrap();
+        let hdrs: cargo_anneal::PreflightResult = serde_json::from_value(hdr_json).unwrap();
+        let header = hdrs.headers.into_iter().next().unwrap();
+        let dest_olean = checker.stage().join("lib").join(format!("{name}.olean"));
+        if dest_olean.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dest_olean, fs::Permissions::from_mode(0o600));
+            }
+        }
+        checker
+            .compile_lean_module(
+                name,
+                &staged_src,
+                header.imports,
+                header.is_module,
+                "lib",
+                false,
+                true,
+            )
+            .unwrap();
+    }
+    let ta_err = checker.inspect_target(&f_bypass.request).unwrap_err();
+    assert_eq!((ta_err.code, ta_err.phase.as_str()), (1, "target-audit"), "{ta_err}");
+    assert!(
+        ta_err.message.contains("references opaque declaration")
+            && ta_err.message.contains("Std.Stream.forIn.visit"),
+        "{ta_err}"
+    );
+    let sp_err = checker.inspect_target_consts(&roles, &is_module).unwrap_err();
+    assert_eq!(sp_err.code, 1, "{sp_err}");
+    assert!(
+        sp_err.message.contains("references opaque declaration")
+            && sp_err.message.contains("Std.Stream.forIn.visit"),
+        "{sp_err}"
+    );
+}

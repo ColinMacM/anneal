@@ -1116,6 +1116,41 @@ fn rejects_spec_preflight_and_target_audit_admission_and_namespace_violations() 
             "prelude\nimport Model\nexport Model (optParam)\n\
              def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
         ),
+        (
+            "import_init_dynamic",
+            "headers",
+            "disallowed sysroot import Init.Dynamic",
+            "prelude\nimport Model\nimport Init.Dynamic\n\
+             def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+        ),
+        (
+            "import_std_net",
+            "headers",
+            "disallowed sysroot import Std.Net",
+            "prelude\nimport Model\nimport Std.Net\n\
+             def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+        ),
+        (
+            "import_std_time",
+            "headers",
+            "disallowed sysroot import Std.Time",
+            "prelude\nimport Model\nimport Std.Time\n\
+             def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+        ),
+        (
+            "ns_specs",
+            "spec-preflight",
+            "cannot enter reserved namespace Specs",
+            "prelude\nimport Model\nnamespace Specs\ndef hijack : Nat := 0\nend Specs\n\
+             def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+        ),
+        (
+            "export_string_hash",
+            "spec-preflight",
+            "disallowed opaque export target String.hash",
+            "prelude\nimport Model\nexport String (hash)\n\
+             def Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+        ),
     ];
     // Exercise the full `run_target` pipeline end-to-end on representative
     // `"headers"` and `"spec-preflight"` rejections, then run the full

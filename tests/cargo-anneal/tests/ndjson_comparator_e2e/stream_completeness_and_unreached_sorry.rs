@@ -95,6 +95,12 @@ fn run_structural_compare(
     let sysroot = default_sysroot_map_with_sorry();
     let origins = default_target_origins();
     let overrides = BTreeSet::new();
+    let forbidden_expected_modules = BTreeSet::from(["Proof".to_owned()]);
+    let known_target_modules = origins
+        .values()
+        .map(|o| o.module.clone())
+        .chain(forbidden_expected_modules.iter().cloned())
+        .collect();
     let req = StructuralCompareRequest {
         theorem_name: "Proof.verify",
         expected_module: "Expected",
@@ -104,10 +110,11 @@ fn run_structural_compare(
         specification_declaration: "Spec.specs",
         allow_sorry_in_proof,
         forbidden_expected_roots: BTreeSet::from(["Anneal".to_owned(), "Proof".to_owned()]),
-        forbidden_expected_modules: BTreeSet::from(["Proof".to_owned()]),
+        forbidden_expected_modules,
         sysroot_const_to_module: &sysroot,
         target_const_origins: &origins,
         target_compiler_overrides: &overrides,
+        known_target_modules,
     };
     let mut arena = CanonicalArena::new();
     let init_env = parse_ndjson_reader(BufReader::new(init_s.as_bytes()), &mut arena, "init")?;

@@ -141,3 +141,71 @@ replacement = "    false ||"
 negative_source = """
 import Init.Meta.Defs
 """
+
+[[guards]]
+guard_id = "audit_header_reject_init_dynamic_import"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+description = "isForbiddenPureImport rejects `import Init.Dynamic` in target headers"
+anchor = """
+    m == `Std.Sync || (`Std.Sync).isPrefixOf m ||
+    m == `Init.Dynamic || (`Init.Dynamic).isPrefixOf m ||"""
+replacement = """
+    m == `Std.Sync || (`Std.Sync).isPrefixOf m ||
+    false ||"""
+negative_source = """
+import Init.Dynamic
+"""
+
+[[guards]]
+guard_id = "audit_header_reject_std_net_import"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+description = "isForbiddenPureImport rejects `import Std.Net` in target headers"
+anchor = "    m == `Std.Net || (`Std.Net).isPrefixOf m ||"
+replacement = "    false ||"
+negative_source = """
+import Std.Net
+"""
+
+[[guards]]
+guard_id = "audit_header_reject_std_time_import"
+target_file = "trusted/audit/TrustedBoundary/Preflight.lean"
+description = "isForbiddenPureImport rejects `import Std.Time` in target headers"
+anchor = "    m == `Std.Time || (`Std.Time).isPrefixOf m"
+replacement = "    false"
+negative_source = """
+import Std.Time
+"""
+
+[[guards]]
+guard_id = "spec_preflight_reject_init_dynamic_import"
+target_file = "trusted/audit/SpecPreflight.lean"
+description = "SpecPreflight isForbiddenPureImport rejects `import Init.Dynamic` in target headers"
+anchor = """
+    m == `Std.Sync || (`Std.Sync).isPrefixOf m ||
+    m == `Init.Dynamic || (`Init.Dynamic).isPrefixOf m ||"""
+replacement = """
+    m == `Std.Sync || (`Std.Sync).isPrefixOf m ||
+    false ||"""
+negative_source = """
+import Init.Dynamic
+"""
+
+[[guards]]
+guard_id = "spec_preflight_reject_std_net_import"
+target_file = "trusted/audit/SpecPreflight.lean"
+description = "SpecPreflight isForbiddenPureImport rejects `import Std.Net` in target headers"
+anchor = "    m == `Std.Net || (`Std.Net).isPrefixOf m ||"
+replacement = "    false ||"
+negative_source = """
+import Std.Net
+"""
+
+[[guards]]
+guard_id = "spec_preflight_reject_std_time_import"
+target_file = "trusted/audit/SpecPreflight.lean"
+description = "SpecPreflight isForbiddenPureImport rejects `import Std.Time` in target headers"
+anchor = "    m == `Std.Time || (`Std.Time).isPrefixOf m"
+replacement = "    false"
+negative_source = """
+import Std.Time
+"""

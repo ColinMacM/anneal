@@ -437,6 +437,9 @@ const MAX: &str = "Max.max";
 pub const SPEC_NAMESPACE: &str = "Spec";
 /// The root of the `Specs.<crate>.<claim>` namespaces of `--format v2-module`.
 pub const SPECS_ROOT: &str = "Specs";
+/// The root of `Proof.Hints.<crate>.<claim>` hint modules
+/// (`--format v2-module`, `TargetRole::Proof`).
+pub const PROOF_ROOT: &str = "Proof";
 /// The namespace `hints` defines everything in for `Hints.lean`.
 pub const HINTS_NAMESPACE: &str = "Hints";
 
@@ -458,6 +461,7 @@ const GLOBALS: &[&str] = &[
     MAX,
     SPEC_NAMESPACE,
     SPECS_ROOT,
+    PROOF_ROOT,
     HINTS_NAMESPACE,
 ];
 

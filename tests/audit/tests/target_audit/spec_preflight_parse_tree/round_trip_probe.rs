@@ -142,12 +142,160 @@ pub(super) fn run(spec_base: &str, vectors: &[(&str, &str, &str)]) {
     "public noncomputable section S\ndef Spec.ncHelper : Nat := 0\nend S\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
     "@[expose] public def Spec.helper (n : Nat) : Nat := n\npublic theorem Spec.thm : True := trivial\nprivate theorem Spec.privThm : True := trivial\npublic section\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\nend\n",
     "open System.Platform renaming numBits -> nb, getNumBits -> gnb\ndef Spec.okBits : Nat := nb\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
-    "open Std renaming HashMap -> HM, HashSet -> HS\ndef Spec.okLocal (Async : Nat) : Nat := Async\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n"
+    "open Std renaming HashMap -> HM, HashSet -> HS\ndef Spec.okLocal (Async : Nat) : Nat := Async\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+    "export Nat (add_comm)\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+    "export List (rotateLeft)\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n",
+    "export System.Platform (numBits)\ndef Spec.specs (p : BitVec 8) : Prop := BitVec.and p p = p\n"
   ]
   for body in modOk do
     let ctx := Lean.Parser.mkInputContext body "mod-ok"
     TrustedBoundary.parseAndInspectSpecCommands ctx cmdKinds tacKinds env
       [rootScope] `Spec {{}} {{}} true
+  -- Non-module specs may likewise export pure foundation theorems (such as
+  -- `Nat.add_comm`), defs with `optParam` defaults (`List.rotateLeft`), and
+  -- `System.Platform.numBits`.
+  for (label, body) in #[
+      ("export-nat-add-comm", "export Nat (add_comm)\ndef Spec.specs (p : Nat) : Prop := p = p\n"),
+      ("export-list-rotateLeft", "export List (rotateLeft)\ndef Spec.specs (p : Nat) : Prop := p = p\n"),
+      ("export-sysplat-numBits", "export System.Platform (numBits)\ndef Spec.specs (p : Nat) : Prop := p = p\n")
+    ] do
+    TrustedBoundary.parseAndInspectSpecCommands
+      (Lean.Parser.mkInputContext body label)
+      cmdKinds tacKinds env [rootScope] `Spec {{}} {{}} false
+  -- Individual `v2-module` specifications (`Specs.<subpath>`) may open and
+  -- declare solely beneath their own `Specs.<subpath>` namespace prefix,
+  -- while bare `Specs` and cross-claim `Specs.*` hijack/alias forms fail.
+  let v2ModOk :=
+    "@[expose] public section\nnamespace Specs.my_crate.my_claim\n" ++
+    "def specs (p : Nat) : Prop := p = p\n" ++
+    "namespace Helper\ndef sub : Nat := 0\nend Helper\n" ++
+    "end Specs.my_crate.my_claim\n" ++
+    "def Specs.my_crate.my_claim.extra : Nat := 1\nend\n"
+  TrustedBoundary.parseAndInspectSpecCommands
+    (Lean.Parser.mkInputContext v2ModOk "v2-mod-ok")
+    cmdKinds tacKinds env [rootScope] `Specs.my_crate.my_claim {{}} {{}} true
+  let checkSpecReject (pEnv : Lean.Environment) (modName : Lean.Name)
+      (isMod : Bool) (otherMods : Array Lean.Name)
+      (cases : Array (String × String × String)) : IO Unit := do
+    for (label, body, want) in cases do
+      let rejected ← try
+        TrustedBoundary.parseAndInspectSpecCommands
+          (Lean.Parser.mkInputContext body label)
+          cmdKinds tacKinds pEnv [rootScope] modName {{}} {{}} isMod otherMods
+        pure false
+      catch e =>
+        let msg := e.toString
+        unless msg.startsWith "policy:" && (msg.splitOn want).length > 1 do
+          throw <| IO.userError s!"{{label}}: expected {{want}} in {{msg}}"
+        pure true
+      unless rejected do
+        throw <| IO.userError s!"{{label}}: unexpectedly accepted"
+  for (modName, label, body, want) in #[
+      (`Specs.my_crate.my_claim, "v2-partial-ns-hijack",
+        "namespace Specs\ndef hijack : Nat := 0\nend Specs\n",
+        "cannot declare reserved namespace"),
+      (`Specs.my_crate.my_claim, "v2-other-ns-hijack",
+        "namespace Specs.other_crate\nend Specs.other_crate\n",
+        "cannot enter reserved namespace"),
+      (`Specs.my_crate.my_claim, "v2-dotted-hijack",
+        "def Specs.hijack : Nat := 0\n",
+        "cannot declare reserved namespace"),
+      (`Specs.my_crate.my_claim, "v2-sibling-claim-hijack",
+        "namespace Specs.my_crate\ndef other_claim : Nat := 0\nend Specs.my_crate\n",
+        "cannot declare reserved namespace"),
+      (`Specs.my_crate.my_claim, "v2-specs-export-alias",
+        "namespace Specs.my_crate.my_claim\nexport Nat (add_comm)\nend Specs.my_crate.my_claim\n",
+        "cannot export alias reserved namespace Specs"),
+      (`Specs, "bare-specs-mod",
+        "namespace Specs\ndef hijack : Nat := 0\nend Specs\n",
+        "cannot enter reserved namespace Specs"),
+      (`Specs.my_crate.my_claim, "v2-anon-inst-hijack",
+        "namespace Specs.my_crate\ninstance : Inhabited Nat := ⟨0⟩\nend Specs.my_crate\n",
+        "cannot declare in reserved namespace Specs.my_crate"),
+      (`Specs.my_crate.my_claim, "v2-anc-deriving-hijack",
+        "structure OK where x : Nat\nnamespace Specs.my_crate\nderiving instance BEq for OK\nend Specs.my_crate\n",
+        "cannot declare in reserved namespace Specs.my_crate"),
+      (`Spec, "export-open-renaming-opaque",
+        "namespace Bar\ndef ok : Nat := 0\nend Bar\nopen String renaming hash → Bar.strHash\nexport Bar (strHash)\n",
+        "disallowed opaque export target Bar.strHash (resolving to String.hash)"),
+      (`Spec, "export-list-lex-autoparam", "export List (lex)\n",
+        "referencing autoParam in specification"),
+      (`Spec, "export-direct-optparam", "export Init.Prelude (optParam)\n",
+        "disallowed export alias optParam in specification"),
+      (`Spec, "export-unsafe-array-map", "export Array (mapMUnsafe)\n",
+        "disallowed unsafe export target Array.mapMUnsafe"),
+      (`Spec, "export-transitive-iter-partial", "export Nat (toSuperDigits)\n",
+        "disallowed opaque export target Nat.toSuperDigits referencing Nat.toSuperDigitsAux"),
+      (`Spec, "export-float-cbrt-opaque", "export Float (cbrt)\n",
+        "disallowed opaque export target Float.cbrt")
+    ] do
+    checkSpecReject env modName true #[] #[(label, body, want)]
+  let childMods : Array Lean.Name := #[`Specs.my_crate, `Specs.my_crate.my_claim]
+  checkSpecReject env `Specs.my_crate true childMods #[
+    ("v2-parent-enter-child", "namespace Specs.my_crate.my_claim\nend Specs.my_crate.my_claim\n",
+      "cannot enter reserved namespace Specs.my_crate.my_claim"),
+    ("v2-parent-decl-child", "namespace Specs.my_crate\ndef my_claim : Nat := 0\nend Specs.my_crate\n",
+      "cannot declare reserved namespace Specs.my_crate.my_claim"),
+    ("v2-parent-decl-in-child", "namespace Specs.my_crate\ndef my_claim.helper : Nat := 0\nend Specs.my_crate\n",
+      "cannot declare in reserved namespace Specs.my_crate.my_claim")]
+  let addSyn (e : Lean.Environment) (d : Lean.Declaration) : IO Lean.Environment :=
+    match e.addDeclCore 0 0 d none false with
+    | .ok next => pure next
+    | .error _ => throw <| IO.userError "synthetic addDeclCore failed"
+  let synEnv ← [
+    Lean.Declaration.axiomDecl {{
+      name := `SynEx.ax
+      levelParams := []
+      type := Lean.mkConst `Nat
+      isUnsafe := false
+    }},
+    Lean.Declaration.opaqueDecl {{
+      name := `SynEx.opq
+      levelParams := []
+      type := Lean.mkConst `Nat
+      value := Lean.mkNatLit 0
+      isUnsafe := false
+    }},
+    Lean.Declaration.defnDecl {{
+      name := `SynEx.uns
+      levelParams := []
+      type := Lean.mkConst `Nat
+      value := Lean.mkNatLit 0
+      hints := .abbrev
+      safety := .«unsafe»
+    }},
+    Lean.Declaration.defnDecl {{
+      name := `SynEx.wrapAx
+      levelParams := []
+      type := Lean.mkConst `Nat
+      value := Lean.mkConst `SynEx.ax
+      hints := .abbrev
+      safety := .safe
+    }},
+    Lean.Declaration.defnDecl {{
+      name := `SynEx.wrapOpq
+      levelParams := []
+      type := Lean.mkConst `Nat
+      value := Lean.mkConst `SynEx.opq
+      hints := .abbrev
+      safety := .safe
+    }},
+    Lean.Declaration.defnDecl {{
+      name := `SynEx.wrapDbg
+      levelParams := []
+      type := Lean.mkConst `Nat
+      value := Lean.mkApp3 (Lean.mkConst `dbgTraceIfShared [Lean.Level.zero])
+        (Lean.mkConst `Nat) (Lean.mkStrLit "x") (Lean.mkNatLit 0)
+      hints := .abbrev
+      safety := .safe
+    }}
+  ].foldlM addSyn env
+  checkSpecReject synEnv `Spec false #[] #[
+    ("syn-direct-axiom", "export SynEx (ax)\n", "disallowed axiom export target SynEx.ax"),
+    ("syn-direct-unsafe", "export SynEx (uns)\n", "disallowed unsafe export target SynEx.uns"),
+    ("syn-trans-axiom", "export SynEx (wrapAx)\n", "disallowed axiom export target SynEx.wrapAx referencing SynEx.ax"),
+    ("syn-trans-opaque", "export SynEx (wrapOpq)\n", "disallowed opaque export target SynEx.wrapOpq referencing SynEx.opq"),
+    ("syn-trans-dbg", "export SynEx (wrapDbg)\n", "disallowed export target SynEx.wrapDbg referencing dbgTraceIfShared")]
   -- Verify `collectCommandSpecDecls` collects `let rec` helpers inside
   -- `structure` and `class` default field initializers as optional `def`s
   -- matching Lean's `<StructName>.<letId>` prefix, and confirm against the

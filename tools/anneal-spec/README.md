@@ -111,7 +111,7 @@ crates (such as `zerocopy`) can define a crate-local 3-macro shim
 (`crate::anneal_hints`) and pass `--hint-marker-path <CANONICAL_PATH>` (and
 optional `--hint-marker-verb <PATH>=<VERB>`) so `Spec.lean` remains the
 human-reviewed Specification-role statement and `Hints.lean` stays zero-TCB
-(`Hints.lean` — or `Specs/<crate>/<claim>/Hints.lean` under
+(`Hints.lean` — or `Proof/Hints/<crate>/<claim>.lean` under
 `--format v2-module` — is emitted only when `--hint-span-map` and matching
 `--capture-json` are provided; `Spec.lean` stays 100% hint-free and rejects
 `lean: "..."` with `E_ANNEAL_RAW_LEAN_IN_SPEC`). Downstreams enabling
@@ -165,7 +165,7 @@ When `--capture-json` is given, every specified item must match a captured
 | `claim = "C"` | Puts the item in verification claim `C`, which `--claim C` selects. `C` is 1 to 64 ASCII letters, digits, and `_`, starting with a letter, and not an Anneal module root, a reserved Lean name, or a name such as `panic` that specifications may not use. Without it, an item is alone in the claim derived from its path: `::` becomes `__`, `<T as Tr>` becomes `impl_Tr_for_T` (`impl_Tr_for_unit` for `()`), any other character becomes `_`, and a `c_` prefix is added if the result does not start with a letter. A derived claim may not coincide with another item's claim (`<usize as PointerMetadata>::from_elem_count` is in `impl_PointerMetadata_for_usize__from_elem_count`). |
 | `instantiate = [["u8"], ...]` | Generic instantiations to verify. Parsed and validated, but rejected by profile v1, which has no generics. |
 | `vacuous_ok = "..."` | Waives the check that the precondition (or `#[anneal::model(...)]` view) admits some input. |
-| `#[anneal::pure]` | A non-recursive, side-effect-free helper usable in clauses. Its name must be an ASCII identifier other than `math`, `old`, or `no_overflow_*`, and its parameters may not be named `Int`, `Nat`, `True`, `False`, `Trusted`, `Min`, `Max`, `Spec`, `Specs`, `Hints`, or `_root_`. |
+| `#[anneal::pure]` | A non-recursive, side-effect-free helper usable in clauses. Its name must be an ASCII identifier other than `math`, `old`, or `no_overflow_*`, and its parameters may not be named `Int`, `Nat`, `True`, `False`, `Trusted`, `Min`, `Max`, `Spec`, `Specs`, `Proof`, `Hints`, or `_root_`. |
 | `#[anneal::assume_stub(reason = "...")]` | Unadvertised legacy syntax- and conflict-checked marker for a function, associated function, or `extern "Rust"` declaration stubbed during MIR capture (`isExternal := true`). For stable crates, pass `--assume-stub <DEF_PATH>` to `cargo anneal verify` / `anneal-rustc-capture` (or set `scope.assumed_stubs` in `request.json`). Direct in-source HIR stubbing without `--assume-stub` requires a bare tool attribute under `#![feature(register_tool)] #![register_tool(anneal)]` with `--allow-unstable-feature=register_tool` (without importing the `anneal` proc-macro crate). |
 
 Expressions: `true`/`false`, integer literals (with optional suffix), byte

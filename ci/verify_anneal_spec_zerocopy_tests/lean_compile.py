@@ -221,12 +221,12 @@ class LeanCompileCases:
             )
             self.assertIn(str(work / "lean-compile/hints_v1/Hints.lean"), lean_files)
             self.assertIn(
-                str(work / "lean-compile/hints_v2/Specs/lean_compile/count_up/Hints.lean"),
+                str(work / "lean-compile/hints_v2/Proof/Hints/lean_compile/count_up.lean"),
                 lean_files,
             )
 
             def warns_on_hints(cmd, **_kwargs):
-                if cmd[-1].endswith("Hints.lean"):
+                if cmd[-1].endswith("Hints.lean") or "Proof/Hints/" in cmd[-1]:
                     return subprocess.CompletedProcess(cmd, 0, "Hints.lean:1:0: warning: x\n", "")
                 return clean(cmd)
 

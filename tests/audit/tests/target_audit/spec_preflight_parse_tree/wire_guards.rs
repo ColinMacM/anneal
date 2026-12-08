@@ -138,4 +138,63 @@ pub(super) fn run(spec_base: &str, vectors: &[(&str, &str, &str)]) {
             "SpecPreflight {label}: expected {expected:?} in {err}"
         );
     }
+
+    // 4. Both `SpecPreflight` and `TrustedBoundary` admit `v2-module` specs
+    //    under their own `Specs.<subpath>` module and benign foundation exports
+    //    like `export Nat (add_comm)`, while rejecting cross-claim `Specs.*`
+    //    and non-`Specs.*` declarations.
+    let v2_ok_path = base_fixture.root.join("ok_v2_module_spec.lean");
+    fs::write(
+        &v2_ok_path,
+        "module\nprelude\npublic import Init.Data.BitVec.Basic\n\
+         @[expose] public section\nnamespace Specs.my_crate.my_claim\n\
+         def specs (p : BitVec 8) : Prop := BitVec.and p p = p\n\
+         end Specs.my_crate.my_claim\nend\n",
+    )
+    .unwrap();
+    let export_ok_path = base_fixture.root.join("ok_export_nat_spec.lean");
+    fs::write(
+        &export_ok_path,
+        format!("import Model\nimport Init.Data.Nat.Basic\nexport Nat (add_comm)\n{spec_base}"),
+    )
+    .unwrap();
+    let v2_hijack_path = base_fixture.root.join("bad_v2_hijack_spec.lean");
+    fs::write(
+        &v2_hijack_path,
+        "module\nprelude\npublic import Init.Data.BitVec.Basic\n\
+         def Specs.hijack : Nat := 0\n\
+         namespace Specs.my_crate.my_claim\n\
+         def specs (p : BitVec 8) : Prop := BitVec.and p p = p\n\
+         end Specs.my_crate.my_claim\n",
+    )
+    .unwrap();
+    for checker_ref in [&mut unpinned, &mut via_sp] {
+        checker_ref
+            .inspect_spec_preflight(&[
+                ("Specs.my_crate.my_claim".to_owned(), v2_ok_path.clone()),
+                ("Spec".to_owned(), export_ok_path.clone()),
+            ])
+            .unwrap();
+        let err = checker_ref
+            .inspect_spec_preflight(&[("Specs.my_crate.my_claim".to_owned(), v2_hijack_path.clone())])
+            .unwrap_err();
+        assert_eq!(err.code, 1, "{err}");
+        assert_eq!(err.phase, "spec-preflight", "{err}");
+        assert!(err.message.contains("reserved namespace Specs"), "{err}");
+
+        // A parent `Specs.my_crate` module cannot declare inside sibling
+        // child `Specs.my_crate.my_claim`.
+        let err_parent = checker_ref
+            .inspect_spec_preflight(&[
+                ("Specs.my_crate".to_owned(), v2_ok_path.clone()),
+                ("Specs.my_crate.my_claim".to_owned(), v2_ok_path.clone()),
+            ])
+            .unwrap_err();
+        assert_eq!(err_parent.code, 1, "{err_parent}");
+        assert_eq!(err_parent.phase, "spec-preflight", "{err_parent}");
+        assert!(
+            err_parent.message.contains("cannot enter reserved namespace Specs.my_crate.my_claim"),
+            "{err_parent}"
+        );
+    }
 }

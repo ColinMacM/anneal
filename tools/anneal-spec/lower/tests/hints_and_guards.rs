@@ -857,15 +857,15 @@ pub fn unselected_fn() {}
     assert!(h_lean.contains("module\nprelude\n"));
     assert!(h_lean.contains("public import Specs.my_crate.target_fn\n"));
     assert!(h_lean.contains("@[expose] public section\n"));
-    assert!(h_lean.contains("namespace Specs.«my_crate».«target_fn».Hints\n"));
-    assert!(h_lean.ends_with("\nend Specs.«my_crate».«target_fn».Hints\n\nend\n"));
+    assert!(h_lean.contains("namespace Proof.Hints.«my_crate».«target_fn»\n"));
+    assert!(h_lean.ends_with("\nend Proof.Hints.«my_crate».«target_fn»\n\nend\n"));
     assert!(h_lean
         .lines()
         .filter(|l| l.starts_with("import ") || l.starts_with("public import "))
         .all(|l| !l.contains('«')));
     assert!(!out_rich.spec_lean.contains("ok_pair"), "{}", out_rich.spec_lean);
     assert!(h_lean.contains("noncomputable def pure_ok_pair"), "{h_lean}");
-    assert!(h_lean.contains("Specs.«my_crate».«target_fn».Hints.pure_ok_pair"), "{h_lean}");
+    assert!(h_lean.contains("Proof.Hints.«my_crate».«target_fn».pure_ok_pair"), "{h_lean}");
     let out_no_hints = lower_with(
         &sources_rich,
         &Options {
@@ -1848,7 +1848,7 @@ pub fn other(x: u64) -> u64 {
     let h_sel = out_sel.hints_lean.unwrap();
     assert!(h_sel.contains("rust-path-v1::helper_callee"), "{h_sel}");
     assert!(h_sel.contains("noncomputable def pure_callee_pure"), "{h_sel}");
-    assert!(h_sel.contains("Hints.pure_callee_pure"), "{h_sel}");
+    assert!(h_sel.contains("Proof.Hints.«mycrate».«entry».pure_callee_pure"), "{h_sel}");
     assert!(!h_sel.contains("rust-path-v1::other"), "{h_sel}");
     assert!(!h_sel.contains("other_pure"), "{h_sel}");
 
@@ -2484,15 +2484,15 @@ pub fn f(x: u64) -> u64 {
         },
     )
     .unwrap_or_else(|es| panic!("v2-module hints failed: {}", es[0].render(&mod_sources)));
-    assert_eq!(v2_out.hints_path.as_deref(), Some("Specs/my_crate/f/Hints.lean"));
-    assert!(v2_out.outputs().iter().any(|(k, _)| *k == "Specs/my_crate/f/Hints.lean"));
+    assert_eq!(v2_out.hints_path.as_deref(), Some("Proof/Hints/my_crate/f.lean"));
+    assert!(v2_out.outputs().iter().any(|(k, _)| *k == "Proof/Hints/my_crate/f.lean"));
     let h_v2 = v2_out.hints_lean.unwrap();
     assert!(h_v2.contains("module\nprelude\npublic import Trusted.MirSemantics\n"));
     assert!(h_v2.contains("public import Anneal.LoopInvV2\n"));
     assert!(h_v2.contains("public import Specs.my_crate.f\n"));
     assert!(h_v2.contains("@[expose] public section\n"));
-    assert!(h_v2.contains("namespace Specs.«my_crate».«f».Hints\n"));
-    assert!(h_v2.ends_with("\nend Specs.«my_crate».«f».Hints\n\nend\n"));
+    assert!(h_v2.contains("namespace Proof.Hints.«my_crate».«f»\n"));
+    assert!(h_v2.ends_with("\nend Proof.Hints.«my_crate».«f»\n\nend\n"));
 
     // 2. CLI rejects `--expanded-specs` without `--hint-span-map` (exit 2).
     let bin = env!("CARGO_BIN_EXE_anneal-spec-lower");

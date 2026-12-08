@@ -727,10 +727,12 @@ pub fn lower_with(sources: &[Source], opts: &Options) -> Result<Lowered, Vec<Low
     let hint_cfg = opts.hint_check_config();
     let (fns, mut helpers, structs) =
         collect_with_hints(sources, opts.hint_span_map.as_ref(), &hint_cfg)?;
-    let hints_ns = if opts.format == Format::V2Module {
-        format!("{namespace}.{}", check::HINTS_NAMESPACE)
-    } else {
-        check::HINTS_NAMESPACE.to_string()
+    let (hints_ns, default_hints_path) = match (&opts.format, &opts.crate_slug, &opts.claim) {
+        (Format::V2Module, Some(slug), Some(claim)) => (
+            format!("{}.{}.«{slug}».«{claim}»", check::PROOF_ROOT, check::HINTS_NAMESPACE),
+            format!("{}/{}/{slug}/{claim}.lean", check::PROOF_ROOT, check::HINTS_NAMESPACE),
+        ),
+        _ => (check::HINTS_NAMESPACE.to_string(), "Hints.lean".to_string()),
     };
     let module_path = match (&opts.format, &opts.crate_slug, &opts.claim) {
         (Format::V2Module, Some(slug), Some(claim)) => {
@@ -788,10 +790,7 @@ pub fn lower_with(sources: &[Source], opts: &Options) -> Result<Lowered, Vec<Low
         );
         lowered.warnings = safety_doc_warnings;
         if hints_lean.is_some() {
-            lowered.hints_path = Some(match &lowered.module_path {
-                Some(path) => format!("{}/Hints.lean", path.strip_suffix(".lean").unwrap_or(path)),
-                None => "Hints.lean".to_string(),
-            });
+            lowered.hints_path = Some(default_hints_path);
         }
         lowered.hints_lean = hints_lean;
         return Ok(lowered);
@@ -847,8 +846,9 @@ pub fn lower_with(sources: &[Source], opts: &Options) -> Result<Lowered, Vec<Low
     );
 
     // Any `#[anneal::pure]` helpers reachable only from in-body proof hints
-    // are emitted locally inside `Hints.lean` (`namespace Hints`), keeping
-    // `Spec.lean` and `spec-surface.golden.json` 100% hint-free.
+    // are emitted locally inside `Hints.lean` (`namespace Hints` or
+    // `namespace Proof.Hints.«crate».«claim»`), keeping `Spec.lean` and
+    // `spec-surface.golden.json` 100% hint-free.
     let mut hint_reached = vec![false; helpers.len()];
     if let Some(table) = &opts.hint_span_map {
         let mut hint_pending = Vec::new();
@@ -1005,10 +1005,7 @@ pub fn lower_with(sources: &[Source], opts: &Options) -> Result<Lowered, Vec<Low
     );
     lowered.warnings = safety_doc_warnings;
     if hints_lean.is_some() {
-        lowered.hints_path = Some(match &lowered.module_path {
-            Some(path) => format!("{}/Hints.lean", path.strip_suffix(".lean").unwrap_or(path)),
-            None => "Hints.lean".to_string(),
-        });
+        lowered.hints_path = Some(default_hints_path);
     }
     lowered.hints_lean = hints_lean;
     Ok(lowered)

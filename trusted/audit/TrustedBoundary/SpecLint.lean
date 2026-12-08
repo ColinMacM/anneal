@@ -65,8 +65,9 @@ def isForbiddenSpecTransitiveConst (n : Name) : Bool :=
         `Lean.Loop, `repeatM,
         `Lean.LoadDynlib, `Lean.loadDynlib, `Lean.loadPlugin, `Lean.Dynlib,
         `Lean.getGithash, `Lean.version,
-        `Init.System, `Std.Internal.UV, `Std.Async, `Std.Http, `Std.Sync,
-        `Dynlib].any
+        `Init.System, `Init.Dynamic, `Dynamic, `TypeName, `TypeNameData,
+        `Std.Internal.UV, `Std.Async, `Std.Http, `Std.Sync,
+        `Std.Net, `Std.Time, `Dynlib].any
           (fun pre => u == pre || pre.isPrefixOf u) then
       true
     else if r == `System then

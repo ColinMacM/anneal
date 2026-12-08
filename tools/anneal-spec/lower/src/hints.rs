@@ -1740,7 +1740,8 @@ fn slice_with_line_col_padding(txt: &str, lo: usize, hi: usize) -> String {
 
 /// Collects helper names referenced by hints inside `selected_bodies` so
 /// hint-only `#[anneal::pure]` helpers are lowered locally into `Hints.lean`
-/// (`namespace ...Hints`) and never enter `Spec.lean`.
+/// (`namespace Hints` or `namespace Proof.Hints.«crate».«claim»`) and never
+/// enter `Spec.lean`.
 pub(crate) fn collect_hint_helper_calls(
     sources: &[Source],
     table: &HintSiteTable,

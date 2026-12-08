@@ -298,5 +298,60 @@ pub(super) fn vectors() -> &'static [(&'static str, &'static str, &'static str)]
             "open Std renaming HashMap -> HM, Async -> BadAsync\n",
             "disallowed open item Std.Async",
         ),
+        (
+            "ns-specs",
+            "namespace Specs\ndef bad : Nat := 0\nend Specs\n",
+            "cannot enter reserved namespace Specs",
+        ),
+        (
+            "export-specs-alias",
+            "namespace Safe.Specs\ndef hijack : Prop := True\nend Safe.Specs\nexport Safe (Specs.hijack)\n",
+            "cannot export alias reserved namespace Specs",
+        ),
+        (
+            "export-string-hash",
+            "export String (hash)\n",
+            "disallowed opaque export target String.hash",
+        ),
+        (
+            "export-std-stream-forin",
+            "export Std.Stream (forIn)\n",
+            "disallowed opaque export target Std.Stream.forIn",
+        ),
+        (
+            "export-dynamic-mk",
+            "export Dynamic (mk)\n",
+            "cannot export forbidden namespace Dynamic",
+        ),
+        (
+            "ref-dynamic-typename",
+            "def Spec.badDyn := Dynamic.typeName\n",
+            "disallowed reference Dynamic.typeName",
+        ),
+        (
+            "ref-init-dynamic",
+            "def Spec.badInitDyn := Init.Dynamic.x\n",
+            "disallowed reference Init.Dynamic.x",
+        ),
+        (
+            "ref-type-name",
+            "def Spec.badTypeName := TypeName\n",
+            "disallowed reference TypeName",
+        ),
+        (
+            "ref-type-name-data",
+            "def Spec.badTypeNameData := TypeNameData\n",
+            "disallowed reference TypeNameData",
+        ),
+        (
+            "ref-std-net",
+            "def Spec.badNet := Std.Net.SocketAddress\n",
+            "disallowed reference Std.Net.SocketAddress",
+        ),
+        (
+            "ref-std-time",
+            "def Spec.badTime := Std.Time.Timestamp\n",
+            "disallowed reference Std.Time.Timestamp",
+        ),
     ]
 }

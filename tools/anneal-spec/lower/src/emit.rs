@@ -68,7 +68,7 @@ pub struct Lowered {
     /// provided; `None` otherwise (`Spec.lean` stays 100% hint-free).
     pub hints_lean: Option<String>,
     /// Output path for `hints_lean` relative to the output directory
-    /// (`Specs/<crate>/<claim>/Hints.lean` for `Format::V2Module`, or
+    /// (`Proof/Hints/<crate>/<claim>.lean` for `Format::V2Module`, or
     /// `Hints.lean` for `Format::V1`/`Format::V2Specs`); `None` when
     /// `hints_lean` is `None`.
     pub hints_path: Option<String>,

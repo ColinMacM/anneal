@@ -1090,7 +1090,7 @@ def run_lean_compile_check(arguments, work_dir):
         v2_path = f"{hints_v2_lib}:{hints_base_path}"
         for rel, what in (
             (Path("Specs/lean_compile/count_up.lean"), "generated hints v2 Spec"),
-            (Path("Specs/lean_compile/count_up/Hints.lean"), "generated hints v2 Hints.lean"),
+            (Path("Proof/Hints/lean_compile/count_up.lean"), "generated hints v2 Hints.lean"),
         ):
             olean = hints_v2_lib / rel.with_suffix(".olean")
             olean.parent.mkdir(parents=True, exist_ok=True)

@@ -549,11 +549,12 @@ command elaboration, zero tactic allowlist on `proof/`):
   `export` aliases on admitted `Init`/`Std` namespaces, validating full
   resolved qualified names `ns ++ itemId` and created alias names (`toId` in
   `open ... renaming` and `currNs ++ itemId` in `export`), reserving
-  `{Expected, Captured, SpecPreflight, TrustedBoundary}` alongside kernel and
-  TCB roots, blocking `Init.Meta*`, `Std`, `Std.Internal`, `Std.Internal.UV*`,
-  `Std.Async*`, and `Std.Http*` imports, and rejecting any resolved path
-  rooted in `{Lean, Lake, IO, BaseIO, EIO, EST, ST, Task, System}` or
-  forbidden sub-namespaces (allowing
+  `{Expected, Captured, Specs, SpecPreflight, TrustedBoundary}` alongside kernel
+  and trusted roots (`Specs.<subpath>` modules stay within their own prefix),
+  blocking `Init.Meta*`, `Init.Dynamic*`, `Std`, `Std.Internal*`, `Std.Async*`,
+  `Std.Http*`, `Std.Sync*`, `Std.Net*`, and `Std.Time*` imports, and rejecting
+  paths under `{Lean, Lake, IO, BaseIO, EIO, EST, ST, Task, System}` or
+  `{Dynamic, TypeName, TypeNameData}` (allowing
   `System.Platform.{numBits, getNumBits, numBits_eq}` via qualified access or
   selective `open System.Platform (...)`).
 - **Closed attributes, deriving, and options:**
@@ -648,7 +649,8 @@ applies symmetric transitive library bans in `"sysroot-consts"` and
      `sorryAx`);
    - `.foundation` skipped, `.library` kernel-replayed (with transitive
      `Lean.*`, `Lake.*`, `Std`, `Std.Internal`, `Std.Internal.UV.*`,
-     `Std.Async.*`, and `Std.Http.*` library modules rejected), and
+     `Std.Async.*`, `Std.Http.*`, `Std.Sync.*`, `Std.Net.*`, and `Std.Time.*`
+     library modules rejected), and
      `.source .specification` strictly non-`opaque`, free of direct
      `Lean.Syntax`, `autoParam`, and `isPanicSpecConst` edges (`panic`,
      `panicCore`, `panicWithPos`, `panicWithPosWithDecl`, `outOfBounds`,
@@ -658,7 +660,9 @@ applies symmetric transitive library bans in `"sysroot-consts"` and
      `Lean.{Macro,Elab,Core,Meta,Environment,Compiler,Internal,Loop}`,
      `Lean.{LoadDynlib,loadDynlib,loadPlugin,Dynlib}`,
      `Lean.{getGithash,version}`, `Dynlib`, `repeatM`, `Init.System.*`,
-     `Std.Internal.UV.*`, `Std.Async.*`, `Std.Http.*`, `System.FilePath`,
+     `Init.Dynamic.*`, `Dynamic`, `TypeName`, `TypeNameData`,
+     `Std.Internal.UV.*`, `Std.Async.*`, `Std.Http.*`, `Std.Sync.*`,
+     `Std.Net.*`, `Std.Time.*`, `System.FilePath`,
      `System.SearchPath`, `System.Uri`, `System.Platform.*` (except
      `System.Platform.{numBits, getNumBits, numBits_eq}`), and
      `forbiddenPureIdentifiers` (`includeStr`, `loadDynlib`, `loadPlugin`,

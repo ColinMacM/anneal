@@ -218,14 +218,14 @@ verifier backed by independent stock Lean `v4.35.0+` kernels.
      (applied to `CrateV2.mk`), or `Trusted.Framework.CrateMirEnvelopeTheorem` /
      `Trusted.Framework.UnitMirEnvelopeTheorem` (applied to
      `Trusted.Framework.MirEnvelope.mk`, accepted on pinned dual-engine runs
-     only). Non-sysroot constants may not use
-     `KERNEL_ACCELERATED_NAMES`, `RESERVED_KERNEL_ROOTS` (scoping `Captured`
-     to `Capture`, `Expected` to `Expected`, and `Proof` to `Proof`, and
-     reserving `IncorrectnessCheck`, `IncorrectnessExpected`, `SpecPreflight`,
-     and `TrustedBoundary` unconditionally across all target roles pending any
-     dedicated refutation role), or the `Trusted` root
-     outside `Model` (except generated equation/splitter helpers of a pinned
-     parent).
+     only). Non-sysroot constants may not use `KERNEL_ACCELERATED_NAMES`,
+     `RESERVED_KERNEL_ROOTS` and target-root isolation (scoping `Captured` to
+     `Capture`, `Expected` to `Expected`, `Specs` to owning `Specs.*`
+     `Specification` modules, and `Proof` to `Proof`, and reserving
+     `IncorrectnessCheck`, `IncorrectnessExpected`, `SpecPreflight`, and
+     `TrustedBoundary` unconditionally across all target roles pending any
+     dedicated refutation role), or the `Trusted` root outside `Model`
+     (except generated equation/splitter helpers of a pinned parent).
      Strips elaboration-only `optParam` wrappers for statement-origin checks,
      rejects `autoParam` on `Specification` declarations, and applies the
      direct and transitive specification bans to every constant the

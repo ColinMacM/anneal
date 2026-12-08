@@ -711,6 +711,12 @@ VALID_SPEC_BOUNDARY_FIXTURE_IDS: frozenset[str] = frozenset(
         "spec_uv_export",
         "spec_reserved_expected_ns",
         "spec_reserved_tb_ns",
+        "spec_reserved_specs_ns",
+        "spec_export_string_hash",
+        "spec_export_open_renaming_opaque",
+        "spec_export_open_renaming_prefix_opaque",
+        "spec_export_transitive_partial",
+        "spec_dynamic_ident",
         "spec_transitive_std_async",
         "spec_export_reserved_alias",
         "spec_open_renaming_reserved_alias",
@@ -738,6 +744,7 @@ VALID_TARGET_BOUNDARY_FIXTURE_IDS: frozenset[str] = frozenset(
         "target_spec_alias_impl_by",
         "target_spec_alias_unsafe",
         "target_spec_alias_partial",
+        "target_spec_alias_transitive_partial",
         "target_spec_alias_axiom",
         "target_spec_autoparam_ref",
         "target_spec_alias_forbidden",
@@ -1315,6 +1322,40 @@ def _build_boundary_fixtures(
         "spec_reserved_tb_ns": (
             "prelude\nimport Model\n"
             "namespace TrustedBoundary\ndef bad : Nat := 0\nend TrustedBoundary\n"
+            "def Spec.specs (p : Nat) : Prop := p = p\n"
+        ),
+        "spec_reserved_specs_ns": (
+            "prelude\nimport Model\n"
+            "namespace Specs\ndef hijack : Nat := 0\nend Specs\n"
+            "def Spec.specs (p : Nat) : Prop := p = p\n"
+        ),
+        "spec_export_string_hash": (
+            "prelude\nimport Model\n"
+            "export String (hash)\n"
+            "def Spec.specs (p : Nat) : Prop := p = p\n"
+        ),
+        "spec_export_open_renaming_opaque": (
+            "prelude\nimport Model\n"
+            "namespace Bar\ndef ok : Nat := 0\nend Bar\n"
+            "open String renaming hash -> Bar.strHash\n"
+            "export Bar (strHash)\n"
+            "def Spec.specs (p : Nat) : Prop := p = p\n"
+        ),
+        "spec_export_open_renaming_prefix_opaque": (
+            "prelude\nimport Model\n"
+            "namespace Bar\ndef ok : Nat := 0\nend Bar\n"
+            "open Std renaming Format -> Bar.F\n"
+            "export Bar (F.pretty)\n"
+            "def Spec.specs (p : Nat) : Prop := p = p\n"
+        ),
+        "spec_export_transitive_partial": (
+            "prelude\nimport Model\n"
+            "export Nat (toSuperDigits)\n"
+            "def Spec.specs (p : Nat) : Prop := p = p\n"
+        ),
+        "spec_dynamic_ident": (
+            "prelude\nimport Model\n"
+            "def Spec.badDyn := Dynamic.typeName\n"
             "def Spec.specs (p : Nat) : Prop := p = p\n"
         ),
         "spec_export_reserved_alias": (
@@ -2147,6 +2188,7 @@ def _build_boundary_fixtures(
         "@[implemented_by implTarget] def implFn : Nat := 0\n"
         "unsafe def unsafeFn : Nat := 0\n"
         "partial def partialFn (n : Nat) : Nat := partialFn n\n"
+        "def partialWrapper : Nat := partialFn 0\n"
         "axiom unapprovedAx : Prop\n"
         "def autoHelper (_h : 0 = 0 := by rfl) : Nat := 0\n"
         "def bangHelper! : Nat := 0\n"
@@ -2170,6 +2212,10 @@ def _build_boundary_fixtures(
         ("target_spec_alias_extern", "export Std.TestOverrideLib (extFn)\n"),
         ("target_spec_alias_impl_by", "export Std.TestOverrideLib (implFn)\n"),
         ("target_spec_alias_unsafe", "export Std.TestOverrideLib (unsafeFn)\n"),
+        (
+            "target_spec_alias_transitive_partial",
+            "export Std.TestOverrideLib (partialWrapper)\n",
+        ),
         (
             "target_spec_alias_axiom",
             "export Std.TestOverrideLib (unapprovedAx)\n",
