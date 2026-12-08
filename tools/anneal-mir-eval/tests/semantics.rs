@@ -2616,8 +2616,9 @@ fn profile_v2_deref_cast_and_discriminant_dst_ty_validation() {
             cleanup: false,
         }],
     };
-    // 4. `(_0.0) = ...` (`ProjectionElem::Field` destination) is rejected
-    //    fail-closed by `place_static_ty_v2` (`Unsupported`).
+    // 4. `(_0.0) = ...` (`ProjectionElem::Field` destination) on uninitialized
+    //    immediate `_0` is rejected fail-closed in `write_projected_dest_v2`
+    //    (`Unsupported`).
     let field_dest_body = Body {
         arg_count: 0,
         is_unsafe: false,
@@ -2708,7 +2709,7 @@ fn profile_v2_deref_cast_and_discriminant_dst_ty_validation() {
     expect_fault_reason(
         &eval_body_with_config(&prog, 4, &[], 32, &cfg),
         FaultKind::Unsupported,
-        "assignment destination place has no Profile v2 static type",
+        "write to uninitialized or partial projected local",
     );
 }
 

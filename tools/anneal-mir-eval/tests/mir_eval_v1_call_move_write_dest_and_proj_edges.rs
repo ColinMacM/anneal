@@ -22,8 +22,8 @@ use anneal_mir_eval::{
     AllocByte, Allocation, BinOp, Block, Body, CallerMemory, CastKind, ConstLit, EvalConfig,
     FaultDetail, FaultKind, IntTy, IntWidth, LocalSlot, MachineState, Mutability, Operand, Outcome,
     PanicStrategy, Place, Program, ProjectionElem, PtrVal, Rvalue, ScalarVal, Scope, Statement,
-    StepOutcome, StepTrace, SysrootNumKind, SysrootNumOp, TargetEndian, TerminalOut, Terminator,
-    Ty, UbClass, UnwindAction, Val, eval_body, eval_body_with_config,
+    StepOutcome, StepTrace, StructLayout, StructTy, SysrootNumKind, SysrootNumOp, TargetEndian,
+    TerminalOut, Terminator, Ty, UbClass, UnwindAction, Val, eval_body, eval_body_with_config,
 };
 
 type Flt = (FaultKind, Option<UbClass>);
@@ -226,26 +226,51 @@ fn step_count_and_v1_admission_edges() {
 #[test]
 fn move_deinit_span_and_clear_local_edges() {
     let em = CallerMemory::default();
-    let seed = [Ty::Bool, T_OP32, ptr_t(T_U8), T_OP32, T_U32];
-    let exec = [Ty::Bool, T_OP32, ref_t(T_OP32), T_OP32, T_U32];
+    let pair_s = Ty::Struct(StructTy {
+        layout: StructLayout { id: 1, size: 8, align_log2: 2, field_offsets: vec![0, 4] },
+        fields: vec![T_U32, Ty::Bool],
+    });
+    let seed = [Ty::Bool, pair_s.clone(), ptr_t(T_U8), pair_s.clone(), T_U32];
+    let exec = [Ty::Bool, pair_s.clone(), ref_t(pair_s.clone()), pair_s, T_U32];
+    let init_pair = || Val::Tuple(vec![Val::u32(3), Val::Bool(false)]);
     let mk_p = |tail: Vec<Statement>| {
         let mut s = vec![
-            asg(1, add_ovf(U32_I, 1, 2)),
+            Statement::Nop,
             asg(2, rf(1)),
             asg(3, uo(Operand::Move { local: 1, projection: vec![] })),
             asgp(2, vec![DRF, fld(0, T_U32)], uo(cu(T_U32, 10))),
         ];
         s.extend(tail);
-        p2(0, &exec, s)
+        p2(1, &exec, s)
     };
     let p_ok = mk_p(vec![
         asgp(2, vec![DRF, fld(1, Ty::Bool)], uo(cu(Ty::Bool, 1))),
         asg(0, uo(cp(2, vec![DRF, fld(1, Ty::Bool)]))),
     ]);
-    // Entry-memory validation rejects `&OverflowPair` until `&Struct` field
-    // writes land in a later slice.
-    let mut st = init_v2(&[], &seed, &em);
-    run_v2("ref_ovf_unsup", &mut st, &p_ok, Err((UNSUP, "outside Profile v2 fragment")));
+    run_v2("reinit_f1_ok", &mut init_v2(&[init_pair()], &seed, &em), &p_ok, Ok(Val::Bool(true)));
+
+    let p_mv = mk_p(vec![asg(0, uo(cp(2, vec![DRF, fld(1, Ty::Bool)])))]);
+    run_v2(
+        "clear_span_f1",
+        &mut init_v2(&[init_pair()], &seed, &em),
+        &p_mv,
+        Err((ub(UbClass::MoveDeinitLocalRead), "uninit")),
+    );
+
+    let chk_uninit = |lbl: &str, p: &Program, n: usize, c: UbClass| {
+        let mut st = init_v2(&[init_pair()], &seed, &em);
+        step_n(&mut st, p, n);
+        let LocalSlot::Indirect { place } = st.frames[0].locals[1] else { panic!("indirect") };
+        st.mem.write_uninit(place, 4, 2).expect("write_uninit");
+        run_v2(lbl, &mut st, p, Err((ub(c), "uninit")));
+    };
+    let p_has = mk_p(vec![asg(4, uo(cp(2, vec![DRF, fld(0, T_U32)])))]);
+    chk_uninit("has_deinit", &p_has, 4, UbClass::UninitMemoryRead);
+    let p_ind = mk_p(vec![
+        asgp(2, vec![DRF, fld(1, Ty::Bool)], uo(cu(Ty::Bool, 1))),
+        asg(3, uo(cp(1, vec![]))),
+    ]);
+    chk_uninit("uninit_ind", &p_ind, 5, UbClass::MoveDeinitLocalRead);
 
     let mv1 = Operand::Move { local: 1, projection: vec![] };
     let s_clr = vec![
@@ -291,23 +316,28 @@ fn v2_index_local_and_step_projected_ty_edges() {
     let mut st = init_v2(&[pv(Some(1), 0)], &[T_U8, ptr_t(T_U8)], &cm);
     run_v2("cidx_ok", &mut st, &cidx_p, Ok(Val::u8(77)));
 
+    let pair16_s = Ty::Struct(StructTy {
+        layout: StructLayout { id: 2, size: 4, align_log2: 1, field_offsets: vec![0, 2] },
+        fields: vec![T_U16, Ty::Bool],
+    });
     let mk_f = |ft: Ty| {
         let s = vec![
-            asg(1, add_ovf(U16_I, 1, 2)),
             asg(2, rf(1)),
             asgp(2, vec![DRF, fld(0, ft)], uo(cu(T_U16, 42))),
             asg(0, uo(cp(2, vec![DRF, fld(0, T_U16)]))),
         ];
-        p2(0, &[T_U16, T_OP16, ref_t(T_OP16)], s)
+        p2(1, &[T_U16, pair16_s.clone(), ref_t(pair16_s.clone())], s)
     };
-    let sd_f = [T_U16, T_OP16, ptr_t(T_U8)];
-    let mut st = init_v2(&[], &sd_f, &CallerMemory::default());
+    let sd_f = [T_U16, pair16_s.clone(), ptr_t(T_U8)];
+    let init_p16 = || Val::Tuple(vec![Val::u16(3), Val::Bool(false)]);
     run_v2(
-        "step_proj_ovf_unsup",
-        &mut st,
+        "step_proj_f_ok",
+        &mut init_v2(&[init_p16()], &sd_f, &CallerMemory::default()),
         &mk_f(T_U16),
-        Err((UNSUP, "outside Profile v2 fragment")),
+        Ok(Val::u16(42)),
     );
+    let mut st = init_v2(&[init_p16()], &sd_f, &CallerMemory::default());
+    run_v2("step_proj_f_bad", &mut st, &mk_f(T_U8), Err((UNSUP, "no Profile v2 static type")));
 }
 
 #[test]

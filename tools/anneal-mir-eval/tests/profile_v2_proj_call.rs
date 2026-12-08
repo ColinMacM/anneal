@@ -7,15 +7,16 @@
 // those terms.
 
 //! Integration tests for Profile v2 `ProjectionElem::{Index, ConstantIndex}`
-//! reads, bounds checks, projected discriminants, and projected drops.
+//! reads, writes, borrows, copy-overlap hazards, projected discriminants, and
+//! projected drops.
 
 #![forbid(unsafe_code)]
 
 use anneal_mir_eval::{
-    AllocByte, Allocation, Block, Body, CallerMemory, EvalConfig, FaultKind, IntTy, IntWidth,
-    Mutability, Operand, Outcome, PanicStrategy, Place, Program, ProjectionElem, PtrVal, Rvalue,
-    Scope, Statement, StructLayout, StructTy, TargetEndian, TerminalOut, Terminator, Ty, UbClass,
-    UnwindAction, Val, encode_val, eval_body_with_caller_mem,
+    AllocByte, Allocation, Block, Body, CallerMemory, ConstLit, EvalConfig, FaultKind, IntTy,
+    IntWidth, Mutability, Operand, Outcome, PanicStrategy, Place, Program, ProjectionElem, PtrVal,
+    Rvalue, Scope, Statement, StructLayout, StructTy, TargetEndian, TerminalOut, Terminator, Ty,
+    UbClass, UnwindAction, Val, encode_val, eval_body_with_caller_mem,
 };
 
 const U32: Ty = Ty::Int(IntTy { width: IntWidth::I32, signed: false });
@@ -28,6 +29,9 @@ const D: ProjectionElem = ProjectionElem::Deref;
 
 fn ref_t(m: Mutability, pt: Ty) -> Ty {
     Ty::Ref { mutability: m, pointee: Box::new(pt) }
+}
+fn raw_t(m: Mutability, pt: Ty) -> Ty {
+    Ty::RawPtr { mutability: m, pointee: Box::new(pt) }
 }
 fn sl_t(el: Ty) -> Ty {
     Ty::Slice { elem: Box::new(el) }
@@ -55,6 +59,12 @@ fn assign_p(local: u32, projection: Vec<ProjectionElem>, value: Rvalue) -> State
 }
 fn use_cp(local: u32, projection: Vec<ProjectionElem>) -> Rvalue {
     Rvalue::Use { operand: Operand::Copy { local, projection }, with_retag: false }
+}
+fn use_u32(v: u128) -> Rvalue {
+    Rvalue::Use {
+        operand: Operand::Constant { ty: U32, lit: ConstLit::Scalar { bits: v } },
+        with_retag: false,
+    }
 }
 fn ptr(aid: u64, off: u64) -> PtrVal {
     PtrVal { alloc_id: Some(aid), offset_bytes: off, width: IntWidth::Isize }
@@ -226,12 +236,59 @@ fn slice_index_and_constant_index_read_discriminant_and_bounds_ub() {
             2,
             vec![U32, ref_t(SH, sl_t(U32)), U32],
             vec![ret_blk(vec![assign_p(0, vec![], use_cp(1, vec![D, idx_e(2)]))])],
-            &[sl, Val::u32(0)],
+            &[sl.clone(), Val::u32(0)],
             cm(SH),
         ),
         FaultKind::Unsupported,
         None,
     );
+
+    // Mutable slice write via Index and ConstantIndex(from_end), plus
+    // shared-ref write UB.
+    let (rv, ret_cm) = expect_ret(run_v2(
+        2,
+        vec![U32, ref_t(MT, sl_t(U32)), USIZE],
+        vec![ret_blk(vec![
+            assign_p(1, vec![D, idx_e(2)], use_u32(77)),
+            assign_p(1, vec![D, cidx(1, 3, true)], use_u32(88)),
+            assign_p(0, vec![], use_cp(1, vec![D, cidx(1, 3, true)])),
+        ])],
+        &[sl.clone(), Val::usize_val(1)],
+        cm(MT),
+    ));
+    assert_eq!(rv, Val::u32(88));
+    assert_eq!(ret_cm.allocations[0].bytes, u32_bytes(&[10, 77, 88]));
+
+    expect_fault(
+        run_v2(
+            2,
+            vec![Ty::Unit, ref_t(SH, sl_t(U32)), USIZE],
+            vec![ret_blk(vec![assign_p(1, vec![D, idx_e(2)], use_u32(5))])],
+            &[sl.clone(), Val::usize_val(0)],
+            cm(MT),
+        ),
+        FaultKind::Undefined,
+        None,
+    );
+
+    // Borrow `&(*s)[i]` and `&raw const (*p)[i]` and read through the pointer.
+    let borrow = |is_raw, idx_v| {
+        let p = Place { local: 1, projection: vec![D, idx_e(2)] };
+        let (sl_ty, el_ty, rv) = if is_raw {
+            (raw_t(SH, sl_t(U32)), raw_t(SH, U32), Rvalue::AddressOf { mutability: SH, place: p })
+        } else {
+            (ref_t(SH, sl_t(U32)), ref_t(SH, U32), Rvalue::Ref { mutability: SH, place: p })
+        };
+        run_v2(
+            2,
+            vec![U32, sl_ty, USIZE, el_ty],
+            vec![ret_blk(vec![assign_p(3, vec![], rv), assign_p(0, vec![], use_cp(3, vec![D]))])],
+            &[sl.clone(), Val::usize_val(idx_v)],
+            cm(SH),
+        )
+    };
+    assert_eq!(expect_ret(borrow(false, 2)).0, Val::u32(30));
+    assert_eq!(expect_ret(borrow(true, 1)).0, Val::u32(20));
 
     // Projected Discriminant on &[Option<u32>] via [Deref, Index].
     let opt_u32 = Ty::Option { elem: Box::new(U32) };
@@ -254,7 +311,117 @@ fn slice_index_and_constant_index_read_discriminant_and_bounds_ub() {
 }
 
 #[test]
-fn struct_array_projected_drops_and_oob_ub() {
+fn struct_array_immediate_memory_drop_and_index_clobber_hazards() {
+    let run_0 = |tys, stmts, args: &[Val]| {
+        run_v2(args.len(), tys, vec![ret_blk(stmts)], args, CallerMemory::default())
+    };
+    let a3 = arr_t(U32, 3);
+    let s3 = wrap_s(10, 12, 2, a3.clone());
+    let s_val = Val::Tuple(vec![Val::Array(vec![Val::u32(4), Val::u32(5), Val::u32(6)])]);
+
+    // Immediate & promoted indirect `s.0[i]` writes and `min_length` UB.
+    let imm_ok = run_0(
+        vec![U32, s3.clone(), USIZE],
+        vec![
+            assign_p(1, vec![fld(0, a3.clone()), idx_e(2)], use_u32(99)),
+            assign_p(0, vec![], use_cp(1, vec![fld(0, a3.clone()), cidx(2, 3, true)])),
+        ],
+        &[s_val.clone(), Val::usize_val(1)],
+    );
+    assert_eq!(expect_ret(imm_ok).0, Val::u32(99));
+    let mut_ok = run_0(
+        vec![U32, s3.clone(), USIZE, ref_t(MT, s3.clone())],
+        vec![
+            assign_p(3, vec![], Rvalue::Ref { mutability: MT, place: Place::local(1) }),
+            assign_p(3, vec![D, fld(0, a3.clone()), idx_e(2)], use_u32(42)),
+            assign_p(0, vec![], use_cp(1, vec![fld(0, a3.clone()), cidx(1, 3, true)])),
+        ],
+        &[s_val.clone(), Val::usize_val(2)],
+    );
+    assert_eq!(expect_ret(mut_ok).0, Val::u32(42));
+    expect_fault(
+        run_0(
+            vec![Ty::Unit, s3],
+            vec![assign_p(1, vec![fld(0, a3), cidx(0, 4, false)], use_u32(1))],
+            std::slice::from_ref(&s_val),
+        ),
+        FaultKind::Undefined,
+        None,
+    );
+
+    // Unsupported Downcast destination fails closed at place_static_ty_v2.
+    expect_fault(
+        run_0(
+            vec![Ty::Unit, Ty::Option { elem: Box::new(U32) }],
+            vec![assign_p(
+                1,
+                vec![ProjectionElem::Downcast { variant_idx: 1 }, fld(0, U32)],
+                use_u32(1),
+            )],
+            &[Val::OptionVal(Some(Box::new(Val::u32(0))))],
+        ),
+        FaultKind::Unsupported,
+        None,
+    );
+
+    // Overlapping vs disjoint indexed memory-copy hazard (`ImmProjStepV2`).
+    let pair_s = Ty::Struct(StructTy {
+        layout: StructLayout { id: 12, size: 8, align_log2: 2, field_offsets: vec![0, 4] },
+        fields: vec![U32, Ty::Int(IntTy { width: IntWidth::I8, signed: false })],
+    });
+    let pa2 = arr_t(pair_s.clone(), 2);
+    let wrap_pa = wrap_s(13, 16, 2, pa2.clone());
+    let (pv0, pv1) =
+        (Val::Tuple(vec![Val::u32(1), Val::u8(2)]), Val::Tuple(vec![Val::u32(3), Val::u8(4)]));
+    let wp_val = Val::Tuple(vec![Val::Array(vec![pv0, pv1.clone()])]);
+    expect_fault(
+        run_0(
+            vec![Ty::Unit, wrap_pa.clone(), USIZE],
+            vec![assign_p(
+                1,
+                vec![fld(0, pa2.clone()), idx_e(2)],
+                use_cp(1, vec![fld(0, pa2.clone()), cidx(0, 2, false)]),
+            )],
+            &[wp_val.clone(), Val::usize_val(0)],
+        ),
+        FaultKind::Undefined,
+        None,
+    );
+    let copy_ok = run_0(
+        vec![pair_s, wrap_pa, USIZE],
+        vec![
+            assign_p(
+                1,
+                vec![fld(0, pa2.clone()), idx_e(2)],
+                use_cp(1, vec![fld(0, pa2.clone()), cidx(1, 2, false)]),
+            ),
+            assign_p(0, vec![], use_cp(1, vec![fld(0, pa2), cidx(0, 2, false)])),
+        ],
+        &[wp_val, Val::usize_val(0)],
+    );
+    assert_eq!(expect_ret(copy_ok).0, pv1);
+
+    // Disjoint live Index local inside AggregateTuple succeeds cleanly.
+    let pair_ub = Ty::OverflowPair(IntTy { width: IntWidth::Isize, signed: false });
+    let ab2 = arr_t(Ty::Bool, 2);
+    let sb = wrap_s(14, 2, 0, ab2.clone());
+    let sb_val = Val::Tuple(vec![Val::Array(vec![Val::Bool(false), Val::Bool(true)])]);
+    let agg_ok = run_0(
+        vec![pair_ub, sb, USIZE],
+        vec![assign_p(
+            0,
+            vec![],
+            Rvalue::AggregateTuple {
+                fields: vec![
+                    Operand::Constant { ty: USIZE, lit: ConstLit::Scalar { bits: 7 } },
+                    Operand::Copy { local: 1, projection: vec![fld(0, ab2), idx_e(2)] },
+                ],
+            },
+        )],
+        &[sb_val, Val::usize_val(1)],
+    );
+    assert_eq!(expect_ret(agg_ok).0, Val::Tuple(vec![Val::usize_val(7), Val::Bool(true)]));
+
     // Projected Drop on `s.0[i]` and `(*r).0[i]` for `Struct([Box<u32>; 2])`,
     // plus OOB UB.
     let ba2 = arr_t(Ty::Box { pointee: Box::new(U32) }, 2);
@@ -303,7 +470,7 @@ fn struct_array_projected_drops_and_oob_ub() {
     );
 
     // Uninitialized indirect projected read lets `.use` check type mismatch
-    // before faulting `Undefined` (`Step.lean:2132-2134, 3018-3019`).
+    // before faulting `Undefined` (`Step/RvaluesV2.lean evalRvalueV2`).
     let u8_ty = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
     let s_u32 = wrap_s(12, 4, 2, U32);
     let raw_s = Ty::RawPtr { mutability: MT, pointee: Box::new(s_u32.clone()) };
@@ -311,7 +478,7 @@ fn struct_array_projected_drops_and_oob_ub() {
         assign_p(3, vec![], Rvalue::AddressOf { mutability: MT, place: Place::local(1) }),
         assign_p(2, vec![], use_cp(1, vec![fld(0, U32)])),
     ];
-    for (dst_ty, want) in [(u8_ty, FaultKind::Unsupported), (U32, FaultKind::Undefined)] {
+    for (dst_ty, want) in [(u8_ty.clone(), FaultKind::Unsupported), (U32, FaultKind::Undefined)] {
         let out = run_v2(
             0,
             vec![Ty::Unit, s_u32.clone(), dst_ty, raw_s.clone()],
@@ -320,6 +487,40 @@ fn struct_array_projected_drops_and_oob_ub() {
             CallerMemory::default(),
         );
         expect_fault(out, want, None);
+    }
+
+    // Aggregate hazard loop fails closed on unresolved operands regardless of
+    // operand position (`Step/AssignV2.lean:973-975`).
+    let no_prov = PtrVal { alloc_id: None, offset_bytes: 1, width: IntWidth::Isize };
+    let zst_s = wrap_s(13, 0, 0, Ty::Unit);
+    let cm0 = CallerMemory::default();
+    let cm_u = CallerMemory { allocations: vec![alloc(1, 0, SH, vec![])] };
+    let tup_uu = Ty::Tuple { fields: vec![u8_ty.clone(), Ty::Unit] };
+    let tup_z = Ty::Tuple { fields: vec![zst_s.clone(), u8_ty.clone()] };
+    let cp_u8 = Operand::Copy { local: 1, projection: vec![] };
+    let cp_deref = Operand::Copy { local: 2, projection: vec![D] };
+    for (u8_first, pt, tup, pv, cm, ok) in [
+        (true, Ty::Unit, tup_uu.clone(), no_prov, cm0.clone(), false),
+        (false, zst_s, tup_z, no_prov, cm0, false),
+        (true, Ty::Unit, tup_uu, ptr(1, 0), cm_u, true),
+    ] {
+        let fields = if u8_first {
+            vec![cp_u8.clone(), cp_deref.clone()]
+        } else {
+            vec![cp_deref.clone(), cp_u8.clone()]
+        };
+        let out = run_v2(
+            2,
+            vec![Ty::Unit, u8_ty.clone(), raw_t(SH, pt), tup],
+            vec![ret_blk(vec![assign_p(3, vec![], Rvalue::AggregateTuple { fields })])],
+            &[Val::u8(5), Val::Ptr(pv)],
+            cm,
+        );
+        if ok {
+            assert_eq!(expect_ret(out).0, Val::Unit);
+        } else {
+            expect_fault(out, FaultKind::Unsupported, None);
+        }
     }
 }
 
@@ -401,4 +602,102 @@ fn deref_struct_field_borrows_and_copy_spans() {
         cm_pair(),
     );
     expect_fault(overlap, FaultKind::Undefined, None);
+
+    // Struct-field deref write `(*p).0 = 77` updates moved-byte tracking.
+    let pair_val = Val::Tuple(vec![Val::u32(10), Val::u32(20)]);
+    let mv_wr = |ri| {
+        let mv = Rvalue::Use {
+            operand: Operand::Move { local: 1, projection: vec![] },
+            with_retag: false,
+        };
+        run_v2(
+            1,
+            vec![U32, pair_s.clone(), ref_t(MT, pair_s.clone()), pair_s.clone()],
+            vec![ret_blk(vec![
+                assign_p(2, vec![], Rvalue::Ref { mutability: MT, place: Place::local(1) }),
+                assign_p(3, vec![], mv),
+                assign_p(2, vec![D, fld(0, U32)], use_u32(77)),
+                assign_p(0, vec![], use_cp(2, vec![D, fld(ri, U32)])),
+            ])],
+            std::slice::from_ref(&pair_val),
+            CallerMemory::default(),
+        )
+    };
+    assert_eq!(expect_ret(mv_wr(0)).0, Val::u32(77));
+    expect_fault(mv_wr(1), FaultKind::Undefined, Some(UbClass::MoveDeinitLocalRead));
+
+    // `&mut` borrow of a niche enum's untagged field admits `bool` and fails on
+    // `u8`.
+    let u8_it = IntTy { width: IntWidth::I8, signed: false };
+    let u8_ty = Ty::Int(u8_it);
+    let try_niche = |ft: Ty| {
+        use anneal_mir_eval::{AdtEnumLayout, AdtEnumTy, AdtTagEncoding};
+        let l = AdtEnumLayout {
+            id: 90,
+            size: 1,
+            align_log2: 0,
+            tag_offset: 0,
+            tag: u8_it,
+            discr: u8_it,
+            encoding: AdtTagEncoding::Niche { untagged: 0, first: 1, last: 1, start: 255 },
+            tag_valid_start: 0,
+            tag_valid_end: 254,
+            discriminants: vec![0, 1],
+        };
+        let v1 = Ty::Struct(StructTy {
+            layout: StructLayout { id: 92, size: 1, align_log2: 0, field_offsets: vec![] },
+            fields: vec![],
+        });
+        let en = Ty::AdtEnum(Box::new(AdtEnumTy {
+            layout: l,
+            local: true,
+            variants: vec![wrap_s(91, 1, 0, ft.clone()), v1],
+        }));
+        let pl = Place {
+            local: 1,
+            projection: vec![D, ProjectionElem::Downcast { variant_idx: 0 }, fld(0, ft.clone())],
+        };
+        run_v2(
+            1,
+            vec![ft.clone(), ref_t(MT, en), ref_t(MT, ft)],
+            vec![ret_blk(vec![
+                assign_p(2, vec![], Rvalue::Ref { mutability: MT, place: pl }),
+                assign_p(0, vec![], use_cp(2, vec![D])),
+            ])],
+            &[Val::Ptr(ptr(1, 0))],
+            CallerMemory {
+                allocations: vec![alloc(1, 0, MT, vec![AllocByte::Init { byte: 1, prov: None }])],
+            },
+        )
+    };
+    assert_eq!(expect_ret(try_niche(Ty::Bool)).0, Val::Bool(true));
+    expect_fault(try_niche(u8_ty.clone()), FaultKind::Unsupported, None);
+
+    // `AddressOf` refuses promoting pointer-bearing locals (`&raw const _1.1`).
+    let raw_u8 = raw_t(SH, u8_ty.clone());
+    let pt = Ty::Tuple { fields: vec![raw_u8.clone(), u8_ty.clone()] };
+    let val = Val::Tuple(vec![Val::Ptr(ptr(2, 0)), Val::u8(1)]);
+    let cm2 = CallerMemory {
+        allocations: vec![alloc(2, 0, SH, vec![AllocByte::Init { byte: 9, prov: None }])],
+    };
+    let Outcome::Fault(f) = run_v2(
+        1,
+        vec![Ty::Unit, pt, raw_u8],
+        vec![ret_blk(vec![assign_p(
+            2,
+            vec![],
+            Rvalue::AddressOf {
+                mutability: SH,
+                place: Place { local: 1, projection: vec![fld(1, u8_ty)] },
+            },
+        )])],
+        &[val],
+        cm2,
+    ) else {
+        panic!("expected AddressOf Unsupported fault")
+    };
+    assert!(
+        f.kind == FaultKind::Unsupported
+            && f.reason == "unsupported AddressOf place projection in Profile v2"
+    );
 }

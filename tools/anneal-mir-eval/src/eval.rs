@@ -33,7 +33,8 @@ use self::{
     core_ops_pure::{INVALID_CORE_CALL_SIG, try_exec_pure_core_call},
     drop::eval_drop_terminator_v2,
     proj_v2::{
-        PlaceCtx, eval_projected_borrow_v2, eval_projected_discriminant_v2, place_static_ty_v2,
+        ImmProjStepV2, PlaceCtx, eval_projected_borrow_v2, eval_projected_discriminant_v2,
+        normalize_imm_proj_path_v2, place_static_ty_v2, project_mem_leaf_v2,
         project_memory_layout_v2, slice_elem_addr_v2, write_projected_dest_v2,
     },
 };
@@ -3126,9 +3127,11 @@ fn write_place_v1(
 #[derive(Clone, Debug)]
 enum PlaceDestV2 {
     Local(u32),
+    LocalProj { local: u32, base_ty: Ty, projs: Vec<ProjectionElem> },
+    IndirectProj { leaf_ty: Ty, mplace: MemPlace, sub_off: u64 },
     Deref { pointee: Ty, lay: LayoutData, pv: PtrVal },
     DerefProjected { pt_lay: LayoutData, leaf_ty: Ty, sub_off: u64, pv: PtrVal },
-    DerefSlice { leaf_ty: Ty, alloc_id: u64, offset: u64 },
+    DerefSlice { leaf_ty: Ty, aid: u64, off: u64 },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3142,8 +3145,12 @@ fn resolve_place_dest_v2(
     dst_ty: &Ty,
     endian: TargetEndian,
 ) -> Result<PlaceDestV2, FaultDetail> {
+    if projection.is_empty() {
+        return Ok(PlaceDestV2::Local(local));
+    }
     let pctx = PlaceCtx { tys: body_locals, locals, moved: Some(moved), mem, endian };
-    match projection {
+    let projs = pctx.resolve_index_projs(projection)?;
+    match projs.as_slice() {
         [] => Ok(PlaceDestV2::Local(local)),
         [ProjectionElem::Deref] => {
             let (Some(ptr_ty), Some(slot)) =
@@ -3186,10 +3193,7 @@ fn resolve_place_dest_v2(
                 _ => Err(FaultDetail::unsupported("deref destination slot does not hold thin ptr")),
             }
         }
-        [ProjectionElem::Deref, ..] => pctx.resolve_projected_dest(local, projection, dst_ty),
-        _ => {
-            Err(FaultDetail::unsupported("unsupported destination place projection in Profile v2"))
-        }
+        _ => pctx.resolve_projected_dest(local, projs, dst_ty),
     }
 }
 
@@ -3298,9 +3302,7 @@ fn write_place_dest_v2(
                 )
             }
         },
-        PlaceDestV2::DerefProjected { .. } | PlaceDestV2::DerefSlice { .. } => {
-            write_projected_dest_v2(moved, mem, dest, val, endian)
-        }
+        other => write_projected_dest_v2(locals, moved, mem, other, dst_ty, val, endian),
     }
 }
 
@@ -3649,10 +3651,10 @@ fn overlapping_copy_ub_class_v2(ty: &Ty, src_span: &CopyPlaceSpanV2) -> UbClass 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CopyPlaceSpanV2 {
     MemRange { alloc_id: u64, offset: u64, size: u64 },
-    ImmPath { local_id: u32, steps: Vec<u32> },
+    ImmPath { local_id: u32, steps: Vec<ImmProjStepV2> },
 }
 
-fn imm_proj_prefix_sym_v2(a: &[u32], b: &[u32]) -> bool {
+fn imm_proj_prefix_sym_v2(a: &[ImmProjStepV2], b: &[ImmProjStepV2]) -> bool {
     a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
@@ -3676,92 +3678,6 @@ fn copy_spans_overlap_v2(a: &CopyPlaceSpanV2, b: &CopyPlaceSpanV2) -> bool {
     }
 }
 
-fn normalize_imm_proj_path_v2(base_ty: &Ty, projs: &[ProjectionElem]) -> Option<Vec<u32>> {
-    let mut cur_ty = base_ty.clone();
-    let mut steps = Vec::with_capacity(projs.len());
-    let mut iter = projs.iter();
-    while let Some(elem) = iter.next() {
-        // The `Some` payload is the only sub-place of an immediate `Option`,
-        // so it is normalized as field `0` (`normalizeImmProjPathV2`).
-        if let ProjectionElem::Downcast { variant_idx } = elem {
-            let Ty::Option { elem: inner } = &cur_ty else {
-                return None;
-            };
-            let Some(ProjectionElem::Field { field_idx: 0, ty: f_ty }) = iter.next() else {
-                return None;
-            };
-            if *variant_idx != 1 || !inner.structural_eq(f_ty) {
-                return None;
-            }
-            steps.push(0);
-            cur_ty = (**inner).clone();
-            continue;
-        }
-        let ProjectionElem::Field { field_idx, ty: f_ty } = elem else {
-            return None;
-        };
-        let idx = *field_idx as usize;
-        if let Some(ts) = tuple_field_tys(&cur_ty) {
-            let elem_ty = ts.get(idx)?;
-            if !elem_ty.structural_eq(f_ty) {
-                return None;
-            }
-            steps.push(*field_idx);
-            cur_ty = elem_ty.clone();
-        } else if matches!(
-            &cur_ty,
-            Ty::RangeTo { elem } | Ty::RangeFrom { elem } if elem.is_usize()
-        ) && *field_idx == 0
-            && f_ty.is_usize()
-        {
-            steps.push(0);
-            cur_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
-        } else {
-            return None;
-        }
-    }
-    Some(steps)
-}
-
-fn project_memory_field_layout_v2(base_ty: &Ty, projs: &[ProjectionElem]) -> Option<(Ty, u64)> {
-    let mut cur_ty = base_ty.clone();
-    let mut off = 0u64;
-    for elem in projs {
-        let ProjectionElem::Field { field_idx, ty: f_ty } = elem else {
-            return None;
-        };
-        if let Some(ity) = cur_ty.as_overflow_pair() {
-            match *field_idx {
-                0 => {
-                    let expected = Ty::Int(ity);
-                    if !expected.structural_eq(f_ty) {
-                        return None;
-                    }
-                    cur_ty = expected;
-                }
-                1 => {
-                    if *f_ty != Ty::Bool {
-                        return None;
-                    }
-                    off = off.checked_add(int_layout(ity.width).size)?;
-                    cur_ty = Ty::Bool;
-                }
-                _ => return None,
-            }
-        } else if matches!(
-            &cur_ty,
-            Ty::RangeTo { elem } | Ty::RangeFrom { elem } if elem.is_usize()
-        ) && *field_idx == 0
-            && f_ty.is_usize()
-        {
-            cur_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
-        } else {
-            return None;
-        }
-    }
-    Some((cur_ty, off))
-}
-
 fn dest_copy_span_v2(
     locals: &[LocalSlot],
     dest: &PlaceDestV2,
@@ -3782,6 +3698,30 @@ fn dest_copy_span_v2(
             }
             LocalSlot::Dead => None,
         },
+        PlaceDestV2::LocalProj { local, base_ty, projs } => match locals.get(*local as usize)? {
+            LocalSlot::Indirect { place } => {
+                let (_, sub_off) = project_memory_layout_v2(base_ty, projs).ok()?;
+                let lay = layout_of_ty(dst_ty, true)?;
+                Some(CopyPlaceSpanV2::MemRange {
+                    alloc_id: place.alloc_id,
+                    offset: place.offset.checked_add(sub_off)?,
+                    size: lay.size,
+                })
+            }
+            LocalSlot::Immediate { .. } | LocalSlot::PartialTuple { .. } => {
+                let steps = normalize_imm_proj_path_v2(base_ty, projs)?;
+                Some(CopyPlaceSpanV2::ImmPath { local_id: *local, steps })
+            }
+            LocalSlot::Dead => None,
+        },
+        PlaceDestV2::IndirectProj { leaf_ty, mplace, sub_off } => {
+            let lay = layout_of_ty(leaf_ty, true)?;
+            Some(CopyPlaceSpanV2::MemRange {
+                alloc_id: mplace.alloc_id,
+                offset: mplace.offset.checked_add(*sub_off)?,
+                size: lay.size,
+            })
+        }
         PlaceDestV2::Deref { lay, pv, .. } => pv.alloc_id.map(|alloc_id| {
             CopyPlaceSpanV2::MemRange { alloc_id, offset: pv.offset_bytes, size: lay.size }
         }),
@@ -3794,9 +3734,9 @@ fn dest_copy_span_v2(
                 size: lay.size,
             })
         }
-        PlaceDestV2::DerefSlice { leaf_ty, alloc_id, offset } => {
+        PlaceDestV2::DerefSlice { leaf_ty, aid, off } => {
             let lay = layout_of_ty(leaf_ty, true)?;
-            Some(CopyPlaceSpanV2::MemRange { alloc_id: *alloc_id, offset: *offset, size: lay.size })
+            Some(CopyPlaceSpanV2::MemRange { alloc_id: *aid, offset: *off, size: lay.size })
         }
     }
 }
@@ -3810,7 +3750,7 @@ fn dest_aggregate_sub_span_v2(
     match base {
         CopyPlaceSpanV2::ImmPath { local_id, steps } => {
             let mut next = steps.clone();
-            next.push(idx_u32);
+            next.push(ImmProjStepV2::Field(idx_u32));
             Some(CopyPlaceSpanV2::ImmPath { local_id: *local_id, steps: next })
         }
         CopyPlaceSpanV2::MemRange { alloc_id, offset, .. } => {
@@ -3842,6 +3782,7 @@ fn src_place_copy_span_v2(
 ) -> Option<CopyPlaceSpanV2> {
     let base_ty = body_locals.get(local as usize)?;
     let slot = locals.get(local as usize)?;
+    let pctx = PlaceCtx { tys: body_locals, locals, moved: None, mem, endian };
     match projection {
         [] => match slot {
             LocalSlot::Indirect { place } => {
@@ -3869,60 +3810,80 @@ fn src_place_copy_span_v2(
                 }
                 LocalSlot::Dead | LocalSlot::PartialTuple { .. } => return None,
             };
-            if rest.is_empty() {
-                let Val::Ptr(pv) = ptr_val else { return None };
-                let alloc_id = pv.alloc_id?;
-                let lay = layout_of_ty(pointee, true)?;
-                Some(CopyPlaceSpanV2::MemRange {
-                    alloc_id,
-                    offset: pv.offset_bytes,
-                    size: lay.size,
-                })
-            } else {
-                let empty_locals = BTreeSet::new();
-                let empty_bytes = BTreeSet::new();
-                let empty_moved = MoveView { locals: &empty_locals, bytes: &empty_bytes };
-                let ctx =
-                    PlaceCtx { tys: body_locals, locals, moved: Some(empty_moved), mem, endian };
-                let resolved_rest = ctx.resolve_index_projs(rest).ok()?;
-                if pointee.is_unsized() {
-                    let Ty::Slice { elem } = pointee else { return None };
-                    let Val::SlicePtr { ptr, len } = ptr_val else { return None };
-                    let (leaf_ty, alloc_id, offset) =
-                        slice_elem_addr_v2(mem, elem, ptr, len, &resolved_rest).ok()?;
+            match ptr_val {
+                Val::Ptr(pv) => {
+                    let alloc_id = pv.alloc_id?;
+                    let (leaf_ty, offset) = if rest.is_empty() {
+                        (pointee.clone(), pv.offset_bytes)
+                    } else {
+                        let r = pctx.resolve_index_projs(rest).ok()?;
+                        project_mem_leaf_v2(mem, endian, alloc_id, pv.offset_bytes, pointee, &r)
+                            .ok()?
+                    };
                     let lay = layout_of_ty(&leaf_ty, true)?;
                     Some(CopyPlaceSpanV2::MemRange { alloc_id, offset, size: lay.size })
-                } else {
-                    let Val::Ptr(pv) = ptr_val else { return None };
-                    let alloc_id = pv.alloc_id?;
-                    let (leaf_ty, sub_off) =
-                        project_memory_layout_v2(pointee, &resolved_rest).ok()?;
+                }
+                Val::SlicePtr { ptr, len } => {
+                    let Ty::Slice { elem } = pointee else { return None };
+                    let r = pctx.resolve_index_projs(rest).ok()?;
+                    let (leaf_ty, alloc_id, offset) =
+                        slice_elem_addr_v2(mem, elem, ptr, len, &r).ok()?;
+                    let lay = layout_of_ty(&leaf_ty, true)?;
+                    Some(CopyPlaceSpanV2::MemRange { alloc_id, offset, size: lay.size })
+                }
+                _ => None,
+            }
+        }
+        projs => {
+            let projs_r = pctx.resolve_index_projs(projs).ok()?;
+            match slot {
+                LocalSlot::Indirect { place } => {
+                    let (leaf_ty, offset) = project_mem_leaf_v2(
+                        mem,
+                        endian,
+                        place.alloc_id,
+                        place.offset,
+                        base_ty,
+                        &projs_r,
+                    )
+                    .ok()?;
                     let lay = layout_of_ty(&leaf_ty, true)?;
                     Some(CopyPlaceSpanV2::MemRange {
-                        alloc_id,
-                        offset: pv.offset_bytes.checked_add(sub_off)?,
+                        alloc_id: place.alloc_id,
+                        offset,
                         size: lay.size,
                     })
                 }
+                LocalSlot::Immediate { .. } | LocalSlot::PartialTuple { .. } => {
+                    let steps = normalize_imm_proj_path_v2(base_ty, &projs_r)?;
+                    Some(CopyPlaceSpanV2::ImmPath { local_id: local, steps })
+                }
+                LocalSlot::Dead => None,
             }
         }
-        projs => match slot {
-            LocalSlot::Indirect { place } => {
-                let (leaf_ty, sub_off) = project_memory_field_layout_v2(base_ty, projs)?;
-                let lay = layout_of_ty(&leaf_ty, true)?;
-                Some(CopyPlaceSpanV2::MemRange {
-                    alloc_id: place.alloc_id,
-                    offset: place.offset.checked_add(sub_off)?,
-                    size: lay.size,
-                })
-            }
-            LocalSlot::Immediate { .. } | LocalSlot::PartialTuple { .. } => {
-                let steps = normalize_imm_proj_path_v2(base_ty, projs)?;
-                Some(CopyPlaceSpanV2::ImmPath { local_id: local, steps })
-            }
-            LocalSlot::Dead => None,
-        },
     }
+}
+
+fn operand_index_clobbered_by_v2(
+    body_locals: &[Ty],
+    locals: &[LocalSlot],
+    mem: &MemoryState,
+    written_spans: &[CopyPlaceSpanV2],
+    opnd: &Operand,
+    endian: TargetEndian,
+) -> bool {
+    let Some((_, proj, _)) = opnd.as_place() else { return false };
+    proj.iter().any(|elem| match elem {
+        ProjectionElem::Index { local: idx_lid } => {
+            match src_place_copy_span_v2(body_locals, locals, mem, *idx_lid, &[], endian) {
+                None => !written_spans.is_empty(),
+                Some(ref idx_span) => {
+                    written_spans.iter().any(|w| copy_spans_overlap_v2(w, idx_span))
+                }
+            }
+        }
+        _ => false,
+    })
 }
 
 fn operand_copy_span_v2(
@@ -4001,11 +3962,18 @@ fn check_assign_copy_hazard_v2(
             let mut written_spans: Vec<CopyPlaceSpanV2> = Vec::with_capacity(fields.len());
             for (idx, (field_ty, opnd)) in field_tys.iter().zip(fields.iter()).enumerate() {
                 let op_span = operand_copy_span_v2(body_locals, locals, mem, opnd, endian);
+                let unresolved = !matches!(opnd, Operand::Constant { .. }) && op_span.is_none();
                 if let Some(ref os) = op_span
                     && written_spans.iter().any(|w| copy_spans_overlap_v2(w, os))
                 {
                     return Err(FaultDetail::unsupported(
                         "in-place Aggregate field write aliases a subsequent operand",
+                    ));
+                }
+                if unresolved && (!written_spans.is_empty() || is_memory_copy_repr_ty_v2(field_ty))
+                {
+                    return Err(FaultDetail::unsupported(
+                        "unresolved operand span in Profile v2 Aggregate hazard check",
                     ));
                 }
                 let ptr_clobbered =
@@ -4019,6 +3987,18 @@ fn check_assign_copy_hazard_v2(
                 if ptr_clobbered {
                     return Err(FaultDetail::unsupported(
                         "in-place Aggregate field write aliases a subsequent deref pointer local",
+                    ));
+                }
+                if operand_index_clobbered_by_v2(
+                    body_locals,
+                    locals,
+                    mem,
+                    &written_spans,
+                    opnd,
+                    endian,
+                ) {
+                    return Err(FaultDetail::unsupported(
+                        "in-place Aggregate field write aliases a subsequent index local",
                     ));
                 }
                 match dest_aggregate_sub_span_v2(&base_span, dst_ty, idx) {
@@ -4169,7 +4149,7 @@ fn promote_local_to_memory(
             }
         }
         LocalSlot::Immediate { val } => {
-            // Intentional fail-closed lag vs. `Step.lean:1127`
+            // Intentional fail-closed lag vs. `Step/PlacesV2.lean:137-164`
             // (`promoteLocalToMemory`): Lean promotes any local with a
             // `layoutOfTyV2` layout, while Profile v2 here still rejects
             // address-taken non-handle `Option` locals until `&Option<T>`
@@ -4815,10 +4795,10 @@ fn eval_ref_rvalue_v2(
             ref_valid_in_mem(mem, endian, req_mut, pointee, &v)?;
             Ok(v)
         }
-        [ProjectionElem::Deref, ..] => eval_projected_borrow_v2(
+        _ => eval_projected_borrow_v2(
             body_locals,
             locals,
-            moved.as_view(),
+            moved,
             mem,
             true,
             dst_ty,
@@ -4826,7 +4806,6 @@ fn eval_ref_rvalue_v2(
             place,
             endian,
         ),
-        _ => Err(FaultDetail::unsupported("unsupported Ref place projection in Profile v2")),
     }
 }
 
@@ -4845,7 +4824,9 @@ fn eval_address_of_rvalue_v2(
         [] => {
             let idx = place.local as usize;
             if let Some(base_ty) = body_locals.get(idx)
-                && (base_ty.has_raw_ptr_v2() || base_ty.has_ref_v2())
+                && (base_ty.has_raw_ptr_v2()
+                    || base_ty.has_ref_v2()
+                    || crate::memory::ty_has_heap_handle_v2(base_ty))
             {
                 return Err(FaultDetail::unsupported(
                     "AddressOf on pointer-, reference-, or heap-handle-bearing local is \
@@ -4913,10 +4894,10 @@ fn eval_address_of_rvalue_v2(
                 }
             }
         }
-        [ProjectionElem::Deref, ..] => eval_projected_borrow_v2(
+        _ => eval_projected_borrow_v2(
             body_locals,
             locals,
-            moved.as_view(),
+            moved,
             mem,
             false,
             dst_ty,
@@ -4924,7 +4905,6 @@ fn eval_address_of_rvalue_v2(
             place,
             endian,
         ),
-        _ => Err(FaultDetail::unsupported("unsupported AddressOf place projection in Profile v2")),
     }
 }
 
@@ -6734,6 +6714,50 @@ mod overlapping_copy_class_tests {
             )
             .is_ok()
         );
+
+        // Index-local clobber: field 0 overwrites alloc 2 (holding indirect
+        // `usize` local `_2`) before field 1 reads `(*_3)[_2]`.
+        let idx_tys = vec![
+            Ty::Unit,
+            Ty::Int(IntTy { width: IntWidth::I32, signed: false }),
+            Ty::Int(IntTy { width: IntWidth::Isize, signed: false }),
+            Ty::Ref {
+                mutability: Mutability::Shared,
+                pointee: Box::new(Ty::Slice { elem: Box::new(Ty::Bool) }),
+            },
+        ];
+        let idx_locals = vec![
+            LocalSlot::Immediate { val: None },
+            LocalSlot::Immediate { val: Some(Val::u32(7)) },
+            LocalSlot::Indirect { place: MemPlace { alloc_id: 2, offset: 0 } },
+            LocalSlot::Immediate {
+                val: Some(Val::SlicePtr {
+                    ptr: PtrVal { alloc_id: Some(1), offset_bytes: 0, width: IntWidth::Isize },
+                    len: 2,
+                }),
+            },
+        ];
+        let idx_clobber_rv = Rvalue::AggregateTuple {
+            fields: vec![
+                Operand::Copy { local: 1, projection: Vec::new() },
+                Operand::Copy {
+                    local: 3,
+                    projection: vec![ProjectionElem::Deref, ProjectionElem::Index { local: 2 }],
+                },
+            ],
+        };
+        let idx_err = check_assign_copy_hazard_v2(
+            &idx_tys,
+            &idx_locals,
+            &mem,
+            &dest,
+            &ovf_u32,
+            &idx_clobber_rv,
+            TargetEndian::Little,
+        )
+        .unwrap_err();
+        assert_eq!(idx_err.kind, FaultKind::Unsupported);
+        assert!(idx_err.reason.contains("index local"), "unexpected reason: {idx_err:?}");
     }
 
     #[test]

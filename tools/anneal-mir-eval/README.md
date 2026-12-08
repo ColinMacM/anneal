@@ -80,12 +80,13 @@ CI ergonomics:
      `NumOverflowing{Add,Sub,Mul}`, `Cmp{Min,Max}`, `MemSizeOf`,
      `DefaultVal` for integers and booleans, and `Int{To,From}LeBytes`)
      evaluate under Profile v2 matching `Trusted.MirSemantics.CoreContracts`.
-   - Profile v2 evaluates `ProjectionElem::{Index, ConstantIndex}` reads and
-     projected discriminants across slices, fixed-size arrays, structs,
-     recursive ADTs, and payload enums, and projected drops on fixed-size
-     arrays, structs, recursive ADTs, and payload enums; slice-element drops
-     and non-`Deref` `Index`/`ConstantIndex` writes and borrows remain
-     deferred.
+   - Profile v2 evaluates `ProjectionElem::{Index, ConstantIndex}` reads,
+     borrows, copy-hazard checks, and projected discriminants across slices,
+     fixed-size arrays, structs, recursive ADTs, and payload enums; projected
+     writes across slices, fixed-size arrays, structs, and recursive ADTs
+     (rejecting `Downcast` destinations); and projected drops on fixed-size
+     arrays, structs, recursive ADTs, and payload enums (slice-element drops
+     remain deferred).
    - Captured constructs that full-body evaluation does not model yet
      (array aggregates and repeats, `Range` locals and `AggregateRange`,
      `Unsize` casts, and read-only data constants other than `&str`) still
