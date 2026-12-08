@@ -66,16 +66,20 @@ CI ergonomics:
      memory layout, so taking a reference to one, and
      `OptionIsSome`/`OptionIsNone`/`OptionTake` through a reference, fail
      closed with `Unsupported`.
+   - Pure `core` scalar and byte helpers (`NumIsMultipleOf`,
+     `NumNextMultipleOf`, `NumDivCeil`, `NumChecked{Add,Mul,Sub,Shl}`,
+     `NumSaturatingAdd`, `NumWrapping{Shl,Shr}`, `NumLeadingZeros`,
+     `NumCountOnes`, `NumTrailingZeros`, `NumNextPowerOfTwo`,
+     `NumOverflowing{Add,Sub,Mul}`, `Cmp{Min,Max}`, `MemSizeOf`,
+     `DefaultVal` for integers and booleans, and `Int{To,From}LeBytes`)
+     evaluate under Profile v2 matching `Trusted.MirSemantics.CoreContracts`.
    - Captured constructs that the evaluator does not model yet (array
      aggregates and repeats, `Range` values and `AggregateRange`, non-`Deref`
      `Index`/`ConstantIndex` projections, `Unsize` casts, read-only data
-     constants other than `&str`, and the `IntToLeBytes`, `ArrayEq`,
-     `SliceIndexRange`, `SliceIndexRangeFrom`, `SliceIsEmpty`, `SliceSplitAt`,
-     `NumIsMultipleOf`, `NumSaturatingAdd`, `NumWrappingShl`,
-     `NumWrappingShr`, `NumLeadingZeros`, `NumOverflowing{Add,Sub}`,
-     `Cmp{Min,Max}`, `MemReplace`, `OptionIsSome`, `OptionIsNone`, and
-     `OptionTake` core calls) still parse, and evaluating them fails closed
-     with `Unsupported`.
+     constants other than `&str`, and the `ArrayEq`, `SliceIndexRange`,
+     `SliceIndexRangeFrom`, `SliceIsEmpty`, `SliceSplitAt`, `MemReplace`,
+     `OptionIsSome`, `OptionIsNone`, and `OptionTake` core calls) still parse,
+     and evaluating them fails closed with `Unsupported`.
    - Every `Undefined` counterexample is explicitly classified as either
      `replayable_miri_ub` (concrete Rust/Miri UB) or `model_only_unreplayed`
      (documented conservative `Trusted.MirSemantics` over-approximation or

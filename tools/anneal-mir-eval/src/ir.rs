@@ -1156,7 +1156,6 @@ pub enum CoreCallOp {
         mutability: Mutability,
         elem: Ty,
     },
-    /// `{integer}::is_multiple_of`; captured, but not yet evaluated.
     NumIsMultipleOf(IntTy),
     NumNextMultipleOf(IntTy),
     NumDivCeil(IntTy),
@@ -1164,13 +1163,9 @@ pub enum CoreCallOp {
     NumCheckedMul(IntTy),
     NumCheckedSub(IntTy),
     NumCheckedShl(IntTy),
-    /// `{integer}::saturating_add`; captured, but not yet evaluated.
     NumSaturatingAdd(IntTy),
-    /// `{integer}::wrapping_shl`; captured, but not yet evaluated.
     NumWrappingShl(IntTy),
-    /// `{integer}::wrapping_shr`; captured, but not yet evaluated.
     NumWrappingShr(IntTy),
-    /// `{integer}::leading_zeros`; captured, but not yet evaluated.
     NumLeadingZeros(IntTy),
     NumCountOnes(IntTy),
     NumTrailingZeros(IntTy),
@@ -1183,14 +1178,10 @@ pub enum CoreCallOp {
     NonZeroNew(IntTy),
     /// `core::num::NonZero::new_unchecked`; captured, but not yet evaluated.
     NonZeroNewUnchecked(IntTy),
-    /// `{integer}::overflowing_add`; captured, but not yet evaluated.
     NumOverflowingAdd(IntTy),
-    /// `{integer}::overflowing_sub`; captured, but not yet evaluated.
     NumOverflowingSub(IntTy),
     NumOverflowingMul(IntTy),
-    /// `core::cmp::min`; captured, but not yet evaluated.
     CmpMin(IntTy),
-    /// `core::cmp::max`; captured, but not yet evaluated.
     CmpMax(IntTy),
     /// `core::mem::replace`; captured, but not yet evaluated.
     MemReplace {
@@ -1305,7 +1296,6 @@ pub enum CoreCallOp {
         pointee: Ty,
     },
     UsizeUncheckedSub,
-    /// `{integer}::to_le_bytes`; captured, but not yet evaluated.
     IntToLeBytes {
         int_ty: IntTy,
     },

@@ -18,6 +18,9 @@ use alloc::{
 
 use serde::{Deserialize, Serialize};
 
+mod core_ops_pure;
+
+use self::core_ops_pure::{INVALID_CORE_CALL_SIG, try_exec_pure_core_call};
 use crate::{
     ir::{
         AggregateKind, AssertKind, BinOp, Block, Body, CastKind, ConstLit, CoreCallOp, EnumTagRepr,
@@ -1668,7 +1671,7 @@ impl MachineState {
                     }
                     Some(_) => {}
                 }
-                let res_val = match exec_core_call_op(
+                let res_val = match exec_core_call_op_with_mem(
                     &mut next_mem,
                     &mut moved,
                     op,
@@ -6502,7 +6505,48 @@ enum CoreCallValue {
     Panicked(&'static str),
 }
 
-fn exec_core_call_op(
+/// Execute a non-mutating, non-panicking Profile v2 `CoreCallOp`, matching
+/// `Trusted.MirSemantics.execCoreCallOp` and pure `CoreContracts` arms.
+/// Returns `FaultKind::Unsupported` for memory-mutating or panicking ops.
+pub fn exec_core_call_op(
+    mem: &MemoryState,
+    op: &CoreCallOp,
+    args: &[(Ty, Val)],
+    dst_ty: &Ty,
+    endian: TargetEndian,
+) -> Result<Val, FaultDetail> {
+    if let Some(res) = try_exec_pure_core_call(op, args, dst_ty) {
+        return res;
+    }
+    if !matches!(
+        op,
+        CoreCallOp::SliceLen
+            | CoreCallOp::SliceGetUncheckedRangeTo
+            | CoreCallOp::SliceGetUncheckedRangeFrom
+            | CoreCallOp::PtrAdd { .. }
+            | CoreCallOp::PtrIsNull { .. }
+            | CoreCallOp::PtrIsAligned { .. }
+            | CoreCallOp::PtrReadUnaligned { .. }
+            | CoreCallOp::UsizeUncheckedSub
+            | CoreCallOp::NumCheckedAdd(_)
+            | CoreCallOp::NumCheckedSub(_)
+            | CoreCallOp::NumCheckedMul(_)
+    ) {
+        return Err(FaultDetail::unsupported(
+            "exec_core_call_op only supports pure or read-only CoreCallOp variants",
+        ));
+    }
+    let mut mem_copy = mem.clone();
+    let mut locals = BTreeSet::new();
+    let mut bytes = BTreeSet::new();
+    let mut moved = MoveTracker { locals: &mut locals, bytes: &mut bytes };
+    match exec_core_call_op_with_mem(&mut mem_copy, &mut moved, op, args, dst_ty, endian)? {
+        CoreCallValue::Returned(v) => Ok(v),
+        CoreCallValue::Panicked(reason) => Err(FaultDetail::unsupported(reason)),
+    }
+}
+
+fn exec_core_call_op_with_mem(
     mem: &mut MemoryState,
     moved: &mut MoveTracker<'_>,
     op: &CoreCallOp,
@@ -6510,6 +6554,9 @@ fn exec_core_call_op(
     dst_ty: &Ty,
     endian: TargetEndian,
 ) -> Result<CoreCallValue, FaultDetail> {
+    if let Some(res) = try_exec_pure_core_call(op, args, dst_ty) {
+        return res.map(CoreCallValue::Returned);
+    }
     match (op, args) {
         (
             CoreCallOp::SliceLen,
@@ -6979,7 +7026,7 @@ fn exec_core_call_op(
                 None => Ok(CoreCallValue::Panicked("Option::unwrap on None")),
             }
         }
-        _ => Err(FaultDetail::unsupported("invalid CoreCallOp arguments or signature")),
+        _ => Err(FaultDetail::unsupported(INVALID_CORE_CALL_SIG)),
     }
 }
 
@@ -7853,7 +7900,7 @@ mod ptr_and_slice_core_call_tests {
         let mut locals = BTreeSet::new();
         let mut bytes = BTreeSet::new();
         let mut moved = MoveTracker { locals: &mut locals, bytes: &mut bytes };
-        exec_core_call_op(mem, &mut moved, op, args, dst_ty, endian)
+        exec_core_call_op_with_mem(mem, &mut moved, op, args, dst_ty, endian)
     }
 
     #[test]

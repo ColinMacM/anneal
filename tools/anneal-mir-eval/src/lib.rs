@@ -42,8 +42,8 @@ pub use eval::{
     CallReturnTarget, EvalConfig, EvalProfile, FrameState, LocalSlot, MachineState, Outcome, Query,
     StepEvent, StepOutcome, StepTrace, TerminalOut, body_mixes_refs_and_raw_ptrs_v2, eval_body,
     eval_body_auto, eval_body_by_identity, eval_body_with_caller_mem, eval_body_with_config,
-    eval_body_with_query, is_undefined_fault, sysroot_num_bin_op, sysroot_num_body,
-    validate_body_entry, validate_body_in_program, validate_program_config,
+    eval_body_with_query, exec_core_call_op, is_undefined_fault, sysroot_num_bin_op,
+    sysroot_num_body, validate_body_entry, validate_body_in_program, validate_program_config,
 };
 pub use ir::{
     AdtEnumLayout, AdtEnumTy, AdtTagEncoding, AggregateKind, AssertKind, BinOp, Block, Body,
