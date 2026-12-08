@@ -27,8 +27,9 @@ pub use self::{
         VEC_PTR_OFFSET_V2,
     },
     entry_mem::{
-        is_ref_enum_ty_v2, owned_heap_buf_valid_in_mem, owned_valid_in_mem, rec_ty_wf_v2,
-        ty_has_heap_handle_v2,
+        is_ref_enum_ty_v2, owned_heap_buf_valid_in_mem, owned_tree_ok_v2, owned_valid_in_mem,
+        rec_ty_wf_v2, ty_has_heap_handle_v2, ty_has_nested_heap_handle_v2, value_access_spans,
+        value_access_spans_list,
     },
 };
 use crate::{
@@ -1369,7 +1370,7 @@ pub fn ref_valid_in_mem(
     entry_mem::ref_valid_in_mem_v2(mem, endian, req_mut, pointee, val, &mut budget)
 }
 
-fn preserves_unsupported(err: &FaultDetail) -> bool {
+pub(super) fn preserves_unsupported(err: &FaultDetail) -> bool {
     err.kind == FaultKind::Unsupported
         && matches!(
             err.reason.as_str(),
@@ -1491,8 +1492,8 @@ fn refs_valid_in_mem_list_with_budget(
     Ok(())
 }
 
-/// Provenance-backed byte access span of a reference (`(isMut, allocId,
-/// offset, byteSize)` in `Trusted.MirSemantics.refAccessSpans`).
+/// Provenance-backed byte access span of a reference or owned heap handle
+/// (`(isMut, allocId, offset, byteSize)` in `refAccessSpans`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RefAccessSpan {
     pub is_mut: bool,
@@ -1501,14 +1502,16 @@ pub struct RefAccessSpan {
     pub size: u128,
 }
 
-/// Extract provenance-backed access spans for every reference in `(ty, val)`.
+/// Extract provenance-backed access spans across references and owned heap
+/// handles directly contained in `(ty, val)` (`refAccessSpans`).
 pub fn ref_access_spans(ty: &Ty, val: &Val) -> Vec<RefAccessSpan> {
     let mut out = Vec::new();
     collect_ref_access_spans(ty, val, &mut out);
     out
 }
 
-/// Extract provenance-backed access spans across `(tys, vals)`.
+/// Extract provenance-backed access spans across `(tys, vals)`
+/// (`Trusted.MirSemantics.refAccessSpansList`).
 pub fn ref_access_spans_list(tys: &[Ty], vals: &[Val]) -> Vec<RefAccessSpan> {
     let mut out = Vec::new();
     for (ty, val) in tys.iter().zip(vals.iter()) {

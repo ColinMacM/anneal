@@ -17,8 +17,9 @@ use anneal_mir_eval::{
     Mutability, PtrVal, STRUCT_SIZE_BOUND, ScalarVal, SimdElemTy, StructLayout, StructTy,
     TargetEndian, Ty, VEC_CAP_OFFSET_V2, VEC_LEN_OFFSET_V2, VEC_NONE_NICHE_V2, VEC_PTR_OFFSET_V2,
     Val, check_val, decode_val, encode_val, is_ref_enum_ty_v2, layout_of_ty,
-    owned_heap_buf_valid_in_mem, owned_valid_in_mem, rec_ty_wf_v2, ref_valid_in_mem,
-    refs_valid_in_mem, refs_valid_in_mem_list,
+    owned_heap_buf_valid_in_mem, owned_tree_ok_v2, owned_valid_in_mem, rec_ty_wf_v2,
+    ref_valid_in_mem, refs_valid_in_mem, refs_valid_in_mem_list, spans_pairwise_disjoint,
+    ty_has_nested_heap_handle_v2, value_access_spans_list,
 };
 
 const LE: TargetEndian = TargetEndian::Little;
@@ -533,5 +534,251 @@ fn entry_mem_duplicate_buffer_zst_and_decode_order() {
     assert_eq!(
         refs_valid_in_mem(&zst_m, LE, &bad_enum, &bad_v).unwrap_err().kind,
         FaultKind::Unsupported
+    );
+}
+
+#[test]
+fn entry_mem_handle_buffer_disjointness_and_cross_arg_aliasing() {
+    let (sh, mt) = (Mutability::Shared, Mutability::Mut);
+    let vec_u8 = Ty::Vec { elem: Box::new(Ty::Int(U8)) };
+    let sl_u8 = Ty::Slice { elem: Box::new(Ty::Int(U8)) };
+    // Separate buffer `alloc(4)` has align_log2 = 3, whereas `u8` requires
+    // exact align_log2 = 0, so `owned_heap_buf_valid_in_mem` rejects these
+    // handles with `Undefined`.
+    let bad_align_v = Val::Vec { ptr: ptr(Some(4), 0), cap: 24, len: 1 };
+    let ba_bs = encode_val(LE, &vec_u8, &bad_align_v, true).unwrap();
+    let ba_m = mem_of(vec![alloc(4, 3, mt, init_b(&[0; 24], None)), alloc(5, 3, mt, ba_bs)]);
+    let p5 = Val::Ptr(ptr(Some(5), 0));
+    for m in [mt, sh] {
+        assert_eq!(
+            refs_valid_in_mem(&ba_m, LE, &rty(m, vec_u8.clone()), &p5).unwrap_err().kind,
+            FaultKind::Undefined
+        );
+    }
+    let sl_vec = Ty::Slice { elem: Box::new(vec_u8.clone()) };
+    assert_eq!(
+        refs_valid_in_mem(
+            &ba_m,
+            LE,
+            &rty(sh, sl_vec),
+            &Val::SlicePtr { ptr: ptr(Some(5), 0), len: 1 }
+        )
+        .unwrap_err()
+        .kind,
+        FaultKind::Undefined
+    );
+
+    // Layout-matching self-alias for `&mut Vec<u64>`, `&Vec<u64>`, and
+    // `&[Vec<u64>]` (3 * 8 = 24 bytes, align_log2 = 3) must fail Undefined
+    // because Lean seeds `vis` with `[aid]` / `[a.allocId]`
+    // (`Bytes.lean:1847, 1954, 2006`).
+    let u64_ty = Ty::Int(IntTy { width: IntWidth::I64, signed: false });
+    let vec_u64 = Ty::Vec { elem: Box::new(u64_ty.clone()) };
+    let self_v64 = Val::Vec { ptr: ptr(Some(15), 0), cap: 3, len: 1 };
+    let sv64_bs = encode_val(LE, &vec_u64, &self_v64, true).unwrap();
+    let self_m64 = mem_of(vec![alloc(15, 3, mt, sv64_bs)]);
+    let p15 = Val::Ptr(ptr(Some(15), 0));
+    for m in [mt, sh] {
+        assert_eq!(
+            refs_valid_in_mem(&self_m64, LE, &rty(m, vec_u64.clone()), &p15).unwrap_err().kind,
+            FaultKind::Undefined
+        );
+    }
+    let sl_vec64 = Ty::Slice { elem: Box::new(vec_u64) };
+    assert_eq!(
+        refs_valid_in_mem(
+            &self_m64,
+            LE,
+            &rty(sh, sl_vec64),
+            &Val::SlicePtr { ptr: ptr(Some(15), 0), len: 1 }
+        )
+        .unwrap_err()
+        .kind,
+        FaultKind::Undefined
+    );
+
+    // `&mut Box<u64>` whose handle allocation matches `u64` layout (8 B,
+    // align_log2 = 3): Lean seeds `vis` with `[aid]` in `ptrValidInMemFromV2`
+    // (`Bytes.lean:1847`) and rejects self-aliasing.
+    let box_u64 = bx(u64_ty);
+    let sb_bs =
+        encode_val(LE, &box_u64, &Val::BoxPtr { ptr: ptr(Some(6), 0), len: None }, true).unwrap();
+    let sb_m = mem_of(vec![alloc(6, 3, mt, sb_bs)]);
+    assert_eq!(
+        refs_valid_in_mem(&sb_m, LE, &rty(mt, box_u64), &Val::Ptr(ptr(Some(6), 0)))
+            .unwrap_err()
+            .kind,
+        FaultKind::Undefined
+    );
+
+    // Disjoint handle (7) + buffer (8), plus reference access-span alignment:
+    // `value_access_spans_list` traverses owned heap buffers behind
+    // references (`nestedOwnedRefSpansV2`, `Bytes.lean:2306-2346`), narrowing
+    // mutability by `isMut && reqMut == Mut`.
+    let v_bs =
+        encode_val(LE, &vec_u8, &Val::Vec { ptr: ptr(Some(8), 0), cap: 4, len: 4 }, true).unwrap();
+    let (rmv, rsv) = (rty(mt, vec_u8.clone()), rty(sh, vec_u8.clone()));
+    let (rms, rss) = (rty(mt, sl_u8.clone()), rty(sh, sl_u8));
+    let hp = Val::Ptr(ptr(Some(7), 0));
+    let outer_bs = encode_val(LE, &rsv, &hp, true).unwrap();
+    let box_u8 = bx(Ty::Int(U8));
+    let box_box_u8 = bx(box_u8.clone());
+    let inner_bx_bs =
+        encode_val(LE, &box_u8, &Val::BoxPtr { ptr: ptr(Some(11), 0), len: None }, true).unwrap();
+    let mem = mem_of(vec![
+        alloc(7, 3, mt, v_bs),
+        alloc(8, 0, mt, init_b(&[1, 2, 3, 4], None)),
+        alloc(9, 3, sh, outer_bs),
+        alloc(10, 3, mt, inner_bx_bs),
+        alloc(11, 0, mt, init_b(&[9], None)),
+    ]);
+    let sp = Val::SlicePtr { ptr: ptr(Some(8), 0), len: 4 };
+    assert!(refs_valid_in_mem(&mem, LE, &rmv, &hp).is_ok());
+    assert!(ty_has_nested_heap_handle_v2(&rmv));
+    assert!(!ty_has_nested_heap_handle_v2(&vec_u8));
+    assert!(ty_has_nested_heap_handle_v2(&box_box_u8));
+    // `&mut Vec` + `&[u8]` and `&Vec` + `&mut [u8]` conflict on the Vec's
+    // buffer, whereas `&&Vec` skips nested heap spans in `Lean` because
+    // `tyHasHeapHandleV2 (.ref ..)` is false (`Enum.lean:736-741`).
+    let cases = [
+        (rmv.clone(), hp.clone(), rss, sp.clone(), false),
+        (rsv.clone(), hp.clone(), rms.clone(), sp.clone(), false),
+        (rty(sh, rsv.clone()), Val::Ptr(ptr(Some(9), 0)), rms, sp, true),
+        (rsv.clone(), hp.clone(), rsv, hp.clone(), true),
+        (rmv.clone(), hp.clone(), rmv, hp, false),
+        (
+            box_box_u8,
+            Val::BoxPtr { ptr: ptr(Some(10), 0), len: None },
+            rty(sh, Ty::Int(U8)),
+            Val::Ptr(ptr(Some(11), 0)),
+            false,
+        ),
+    ];
+    for (t1, v1, t2, v2, want) in cases {
+        assert_eq!(
+            spans_pairwise_disjoint(
+                &value_access_spans_list(&mem, LE, &[t1, t2], &[v1, v2]).unwrap()
+            ),
+            want
+        );
+    }
+}
+
+#[test]
+fn entry_mem_nested_spans_and_owned_tree() {
+    let (sh, mt) = (Mutability::Shared, Mutability::Mut);
+    // By-value `Vec<Box<u8>>` plus `&u8` into the inner box violates span
+    // disjointness (`tyHasNestedHeapHandleV2`, `Enum.lean:864-874`).
+    let bu8 = bx(Ty::Int(U8));
+    let vb = Ty::Vec { elem: Box::new(bu8.clone()) };
+    let inner =
+        encode_val(LE, &bu8, &Val::BoxPtr { ptr: ptr(Some(32), 0), len: None }, true).unwrap();
+    let vb_m = mem_of(vec![
+        alloc(31, 3, mt, inner.clone()),
+        alloc(32, 0, mt, init_b(&[9], None)),
+        alloc(33, 3, mt, inner),
+    ]);
+    let vbh = Val::Vec { ptr: ptr(Some(31), 0), cap: 1, len: 1 };
+    assert!(ty_has_nested_heap_handle_v2(&vb));
+    assert!(refs_valid_in_mem(&vb_m, LE, &vb, &vbh).is_ok());
+    let vb_spans = value_access_spans_list(
+        &vb_m,
+        LE,
+        &[vb, rty(sh, Ty::Int(U8))],
+        &[vbh, Val::Ptr(ptr(Some(32), 0))],
+    )
+    .unwrap();
+    assert!(!spans_pairwise_disjoint(&vb_spans));
+
+    // Recursive `RecAdt` node plus `&u8` into its tail node violates span
+    // disjointness (`Enum.lean:873`).
+    let node_defn = st(50, 8, 3, &[0], vec![opt(bx(Ty::RecSelf { id: 50 }))]);
+    let node = Ty::RecAdt { id: 50, defn: Box::new(node_defn) };
+    let some_box = |aid: u64| {
+        Val::Tuple(vec![Val::OptionVal(Some(Box::new(Val::BoxPtr {
+            ptr: ptr(Some(aid), 0),
+            len: None,
+        })))])
+    };
+    let n41 = encode_val(LE, &node, &some_box(42), true).unwrap();
+    let n42 = encode_val(LE, &node, &Val::Tuple(vec![Val::OptionVal(None)]), true).unwrap();
+    let rec_m = mem_of(vec![alloc(41, 3, mt, n41), alloc(42, 3, mt, n42)]);
+    let head = some_box(41);
+    assert!(ty_has_nested_heap_handle_v2(&node));
+    assert!(refs_valid_in_mem(&rec_m, LE, &node, &head).is_ok());
+    let rec_spans = value_access_spans_list(
+        &rec_m,
+        LE,
+        &[node.clone(), rty(sh, Ty::Int(U8))],
+        &[head, Val::Ptr(ptr(Some(42), 0))],
+    )
+    .unwrap();
+    assert!(!spans_pairwise_disjoint(&rec_spans));
+
+    // `value_access_spans_list` fails closed with `Unsupported` when a nested
+    // chain exceeds `MAX_WALK_DEPTH`, instead of dropping tail spans.
+    let mut deep_allocs = Vec::with_capacity(520);
+    for id in 100u64..620 {
+        let nxt =
+            if id + 1 < 620 { some_box(id + 1) } else { Val::Tuple(vec![Val::OptionVal(None)]) };
+        deep_allocs.push(alloc(id, 3, mt, encode_val(LE, &node, &nxt, true).unwrap()));
+    }
+    let deep_m = MemoryState::new(1000, deep_allocs);
+    assert_eq!(
+        value_access_spans_list(&deep_m, LE, &[node], &[some_box(100)]).unwrap_err().kind,
+        FaultKind::Unsupported
+    );
+
+    // `owned_tree_ok_v2` rejects duplicate ZST owners, owner + ref into buf,
+    // and two `&mut` roots aliasing one buffer, while allowing two `&` roots
+    // (`Bytes.lean:2700-2723`).
+    let box_unit = bx(Ty::Unit);
+    let zst_h = Val::BoxPtr { ptr: ptr(Some(72), 0), len: None };
+    let zst_m = mem_of(vec![alloc(72, 0, mt, Vec::new())]);
+    assert!(
+        !owned_tree_ok_v2(
+            &zst_m,
+            LE,
+            &[box_unit.clone(), box_unit.clone()],
+            &[zst_h.clone(), zst_h.clone()],
+        )
+        .unwrap()
+    );
+    assert!(
+        !owned_tree_ok_v2(
+            &zst_m,
+            LE,
+            &[box_unit, rty(sh, Ty::Unit)],
+            &[zst_h, Val::Ptr(ptr(Some(72), 0))],
+        )
+        .unwrap()
+    );
+    let b32 = Val::BoxPtr { ptr: ptr(Some(32), 0), len: None };
+    assert!(
+        !owned_tree_ok_v2(
+            &vb_m,
+            LE,
+            &[bu8.clone(), rty(sh, Ty::Int(U8))],
+            &[b32, Val::Ptr(ptr(Some(32), 0))],
+        )
+        .unwrap()
+    );
+    assert!(
+        !owned_tree_ok_v2(
+            &vb_m,
+            LE,
+            &[rty(mt, bu8.clone()), rty(mt, bu8.clone())],
+            &[Val::Ptr(ptr(Some(31), 0)), Val::Ptr(ptr(Some(33), 0))],
+        )
+        .unwrap()
+    );
+    assert!(
+        owned_tree_ok_v2(
+            &vb_m,
+            LE,
+            &[rty(sh, bu8.clone()), rty(sh, bu8)],
+            &[Val::Ptr(ptr(Some(31), 0)), Val::Ptr(ptr(Some(33), 0))],
+        )
+        .unwrap()
     );
 }

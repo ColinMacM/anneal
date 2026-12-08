@@ -28,10 +28,10 @@ use crate::{
     memory::{
         CallerMemory, ISIZE_MAX_BYTES, LayoutData, MemPlace, MemoryState, TargetEndian, decode_val,
         deinit_indirect, encode_val, eval_const_lit, has_escaping_rodata_ptr, int_layout,
-        layout_of_ty, load_indirect, offset_is_aligned, ptr_add_in_mem, ref_access_spans,
-        ref_access_spans_list, ref_valid_in_mem, refs_stay_in_caller_mem, refs_valid_in_mem,
-        refs_valid_in_mem_list, slice_get_unchecked_check, spans_pairwise_disjoint, store_indirect,
-        str_slice_utf8_in_mem, valid_caller_memory,
+        layout_of_ty, load_indirect, offset_is_aligned, owned_tree_ok_v2, ptr_add_in_mem,
+        ref_valid_in_mem, refs_stay_in_caller_mem, refs_valid_in_mem, refs_valid_in_mem_list,
+        slice_get_unchecked_check, spans_pairwise_disjoint, store_indirect, str_slice_utf8_in_mem,
+        valid_caller_memory, value_access_spans, value_access_spans_list,
     },
     ops::{eval_bin_op, eval_int_to_int_cast, eval_un_op},
     value::{
@@ -576,10 +576,17 @@ impl MachineState {
                     format!("invalid Profile v2 entry reference argument: {}", err.reason),
                 ));
             }
-            if !spans_pairwise_disjoint(&ref_access_spans_list(param_tys, args)) {
+            let spans = value_access_spans_list(&entry_mem, config.endian, param_tys, args)?;
+            if !spans_pairwise_disjoint(&spans) {
                 return Err(FaultDetail::undefined_classified(
                     UbClass::EntryInvalidRefArg,
                     "overlapping mutable reference arguments at Profile v2 entry",
+                ));
+            }
+            if !owned_tree_ok_v2(&entry_mem, config.endian, param_tys, args)? {
+                return Err(FaultDetail::undefined_classified(
+                    UbClass::EntryInvalidRefArg,
+                    "owned heap buffers violate unique-ownership forest invariant at entry",
                 ));
             }
             let locals = init_locals(body, args);
@@ -1517,7 +1524,11 @@ impl MachineState {
                 if let Err(err) = refs_valid_in_mem(&self.mem, config.endian, ret_ty, &ret_val) {
                     return StepOutcome::Fault(err);
                 }
-                if !spans_pairwise_disjoint(&ref_access_spans(ret_ty, &ret_val)) {
+                let spans = match value_access_spans(&self.mem, config.endian, ret_ty, &ret_val) {
+                    Ok(spans) => spans,
+                    Err(err) => return StepOutcome::Fault(err),
+                };
+                if !spans_pairwise_disjoint(&spans) {
                     return StepOutcome::Fault(FaultDetail::undefined_classified(
                         UbClass::OverlappingMutRefsReturned,
                         "returned references violate mutable-borrow disjointness",

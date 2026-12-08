@@ -60,11 +60,12 @@ pub use memory::{
     VEC_PTR_OFFSET_V2, decode_val, deinit_indirect, encode_val, eval_const_lit,
     has_escaping_rodata_ptr, int_layout, is_ref_enum_ty_v2, is_slice_all_init, layout_of_ty,
     load_indirect, offset_is_aligned, overflow_pair_layout, owned_heap_buf_valid_in_mem,
-    owned_valid_in_mem, ptr_add_in_mem, read_ptr_prov, rec_ty_wf_v2, ref_access_spans,
-    ref_access_spans_list, ref_valid_in_mem, refs_stay_in_caller_mem, refs_valid_in_mem,
-    refs_valid_in_mem_list, slice_from_raw_parts_check, slice_get_unchecked_check,
-    spans_pairwise_disjoint, store_indirect, str_slice_utf8_in_mem, ty_has_heap_handle_v2,
-    valid_caller_memory,
+    owned_tree_ok_v2, owned_valid_in_mem, ptr_add_in_mem, read_ptr_prov, rec_ty_wf_v2,
+    ref_access_spans, ref_access_spans_list, ref_valid_in_mem, refs_stay_in_caller_mem,
+    refs_valid_in_mem, refs_valid_in_mem_list, slice_from_raw_parts_check,
+    slice_get_unchecked_check, spans_pairwise_disjoint, store_indirect, str_slice_utf8_in_mem,
+    ty_has_heap_handle_v2, ty_has_nested_heap_handle_v2, valid_caller_memory, value_access_spans,
+    value_access_spans_list,
 };
 pub use ops::{eval_bin_op, eval_int_to_int_cast, eval_un_op};
 pub use panic_repro::{
