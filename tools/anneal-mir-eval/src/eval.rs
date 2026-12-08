@@ -568,6 +568,9 @@ impl MachineState {
             }
             let entry_mem = MemoryState::entry_memory_for_args_v2(&caller_mem, param_tys, args)?;
             if let Err(err) = refs_valid_in_mem_list(&entry_mem, config.endian, param_tys, args) {
+                if err.kind == FaultKind::Unsupported {
+                    return Err(err);
+                }
                 return Err(FaultDetail::undefined_classified(
                     UbClass::EntryInvalidRefArg,
                     format!("invalid Profile v2 entry reference argument: {}", err.reason),
@@ -4750,7 +4753,11 @@ fn promote_local_to_memory(
             }
         }
         LocalSlot::Immediate { val } => {
-            // Option locals use explicit layouts enabled by later slices.
+            // Intentional fail-closed lag vs. `Step.lean:1127`
+            // (`promoteLocalToMemory`): Lean promotes any local with a
+            // `layoutOfTyV2` layout, while Profile v2 here still rejects
+            // address-taken `Option` locals until `&Option<T>` locals are
+            // admitted (preserving edge-test coverage).
             let Some(lay) = (!matches!(local_ty, Ty::Option { .. }))
                 .then(|| layout_of_ty(local_ty, true))
                 .flatten()

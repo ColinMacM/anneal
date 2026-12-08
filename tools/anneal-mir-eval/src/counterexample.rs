@@ -25,7 +25,10 @@ use crate::{
         validate_body_in_program, validate_program_config,
     },
     ir::{IntTy, IntWidth, Mutability, Program, Ty},
-    memory::{Allocation, CallerMemory, TargetEndian, encode_val, int_layout, layout_of_ty},
+    memory::{
+        Allocation, CallerMemory, MAX_HOST_ALLOC_BYTES, TargetEndian, encode_val, int_layout,
+        layout_of_ty,
+    },
     value::{
         AllocByte, FaultDetail, FaultKind, OrderingVal, PtrVal, ScalarVal, Val, WitnessClass,
         enum_admitted, is_supported_v2_local_ty,
@@ -287,19 +290,25 @@ impl ArgCandidate {
     }
 }
 
-fn remap_val_allocs(val: &Val, delta: u64) -> Val {
+fn map_val_allocs(val: &Val, shift: &impl Fn(u64) -> u64) -> Val {
+    let mp = |p: &PtrVal| PtrVal { alloc_id: p.alloc_id.map(shift), ..*p };
     match val {
-        Val::Ptr(p) => Val::Ptr(PtrVal { alloc_id: p.alloc_id.map(|id| id + delta), ..*p }),
-        Val::SlicePtr { ptr, len } => Val::SlicePtr {
-            ptr: PtrVal { alloc_id: ptr.alloc_id.map(|id| id + delta), ..*ptr },
-            len: *len,
-        },
-        Val::Tuple(vs) => Val::Tuple(vs.iter().map(|v| remap_val_allocs(v, delta)).collect()),
-        Val::OptionVal(Some(inner)) => {
-            Val::OptionVal(Some(Box::new(remap_val_allocs(inner, delta))))
+        Val::Ptr(p) => Val::Ptr(mp(p)),
+        Val::SlicePtr { ptr, len } => Val::SlicePtr { ptr: mp(ptr), len: *len },
+        Val::Vec { ptr, cap, len } => Val::Vec { ptr: mp(ptr), cap: *cap, len: *len },
+        Val::BoxPtr { ptr, len } => Val::BoxPtr { ptr: mp(ptr), len: *len },
+        Val::AdtVal { variant, payload } => {
+            Val::AdtVal { variant: *variant, payload: Box::new(map_val_allocs(payload, shift)) }
         }
+        Val::Tuple(vs) => Val::Tuple(vs.iter().map(|v| map_val_allocs(v, shift)).collect()),
+        Val::Array(vs) => Val::Array(vs.iter().map(|v| map_val_allocs(v, shift)).collect()),
+        Val::OptionVal(Some(inner)) => Val::OptionVal(Some(Box::new(map_val_allocs(inner, shift)))),
         other => other.clone(),
     }
+}
+
+fn remap_val_allocs(val: &Val, delta: u64) -> Val {
+    map_val_allocs(val, &|id| id + delta)
 }
 
 fn materialize_case(candidates: &[ArgCandidate]) -> (Vec<Val>, CallerMemory) {
@@ -531,6 +540,9 @@ fn boundary_candidates_for_ref(
         }
         other => {
             let lay = layout_of_ty(other, true)?;
+            if lay.size > MAX_HOST_ALLOC_BYTES / 2 {
+                return None;
+            }
             let pointee_vals = boundary_candidates_for_ty(other, true, endian)?;
             if pointee_vals.is_empty() {
                 // `&!` / `&mut !` is uninhabited because `refValidInMem`
@@ -615,6 +627,9 @@ fn boundary_candidates_for_raw_ptr(
         }
         other => {
             let lay = layout_of_ty(other, true)?;
+            if lay.size > MAX_HOST_ALLOC_BYTES / 2 {
+                return None;
+            }
             let mut out = Vec::new();
             // 1. Valid live mutable aligned allocation (for inhabited pointee).
             if let Some(pointee_cands) = boundary_candidates_for_ty(other, true, endian)
@@ -865,18 +880,7 @@ fn boundary_candidates_for_ty(
 }
 
 fn shift_val_allocs_down(val: &Val, delta: u64) -> Val {
-    match val {
-        Val::Ptr(p) => Val::Ptr(PtrVal { alloc_id: p.alloc_id.map(|id| id - delta), ..*p }),
-        Val::SlicePtr { ptr, len } => Val::SlicePtr {
-            ptr: PtrVal { alloc_id: ptr.alloc_id.map(|id| id - delta), ..*ptr },
-            len: *len,
-        },
-        Val::Tuple(vs) => Val::Tuple(vs.iter().map(|v| shift_val_allocs_down(v, delta)).collect()),
-        Val::OptionVal(Some(inner)) => {
-            Val::OptionVal(Some(Box::new(shift_val_allocs_down(inner, delta))))
-        }
-        other => other.clone(),
-    }
+    map_val_allocs(val, &|id| id - delta)
 }
 
 fn random_candidate_for_ty(

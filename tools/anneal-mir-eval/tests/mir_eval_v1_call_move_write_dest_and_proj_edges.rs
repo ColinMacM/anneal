@@ -138,12 +138,6 @@ fn run_v2(lbl: &str, st: &mut MachineState, p: &Program, want: Result<Val, (Flt,
     }
     panic!("{lbl}: did not finish");
 }
-fn ok0(lbl: &str, sd: &[Ty], p: &Program, want: Val) {
-    run_v2(lbl, &mut init_v2(&[], sd, &CallerMemory::default()), p, Ok(want));
-}
-fn ub0(lbl: &str, sd: &[Ty], p: &Program, c: UbClass, msg: &str) {
-    run_v2(lbl, &mut init_v2(&[], sd, &CallerMemory::default()), p, Err((ub(c), msg)));
-}
 fn add_ovf(ty: IntTy, a: u128, b: u128) -> Rvalue {
     let t = Ty::Int(ty);
     Rvalue::Binary { op: BinOp::AddWithOverflow, left: cu(t.clone(), a), right: cu(t, b) }
@@ -248,25 +242,10 @@ fn move_deinit_span_and_clear_local_edges() {
         asgp(2, vec![DRF, fld(1, Ty::Bool)], uo(cu(Ty::Bool, 1))),
         asg(0, uo(cp(2, vec![DRF, fld(1, Ty::Bool)]))),
     ]);
-    ok0("reinit_f1_ok", &seed, &p_ok, Val::Bool(true));
-
-    let p_mv = mk_p(vec![asg(0, uo(cp(2, vec![DRF, fld(1, Ty::Bool)])))]);
-    ub0("clear_span_f1", &seed, &p_mv, UbClass::MoveDeinitLocalRead, "uninit");
-
-    let chk_uninit = |lbl: &str, p: &Program, n: usize, c: UbClass| {
-        let mut st = init_v2(&[], &seed, &em);
-        step_n(&mut st, p, n);
-        let LocalSlot::Indirect { place } = st.frames[0].locals[1] else { panic!("indirect") };
-        st.mem.write_uninit(place, 4, 2).expect("write_uninit");
-        run_v2(lbl, &mut st, p, Err((ub(c), "uninit")));
-    };
-    let p_has = mk_p(vec![asg(4, uo(cp(2, vec![DRF, fld(0, T_U32)])))]);
-    chk_uninit("has_deinit", &p_has, 4, UbClass::UninitMemoryRead);
-    let p_ind = mk_p(vec![
-        asgp(2, vec![DRF, fld(1, Ty::Bool)], uo(cu(Ty::Bool, 1))),
-        asg(3, uo(cp(1, vec![]))),
-    ]);
-    chk_uninit("uninit_ind", &p_ind, 5, UbClass::MoveDeinitLocalRead);
+    // Entry-memory validation rejects `&OverflowPair` until `&Struct` field
+    // writes land in a later slice.
+    let mut st = init_v2(&[], &seed, &em);
+    run_v2("ref_ovf_unsup", &mut st, &p_ok, Err((UNSUP, "outside Profile v2 fragment")));
 
     let mv1 = Operand::Move { local: 1, projection: vec![] };
     let s_clr = vec![
@@ -322,9 +301,13 @@ fn v2_index_local_and_step_projected_ty_edges() {
         p2(0, &[T_U16, T_OP16, ref_t(T_OP16)], s)
     };
     let sd_f = [T_U16, T_OP16, ptr_t(T_U8)];
-    ok0("step_proj_f_ok", &sd_f, &mk_f(T_U16), Val::u16(42));
     let mut st = init_v2(&[], &sd_f, &CallerMemory::default());
-    run_v2("step_proj_f_bad", &mut st, &mk_f(T_U8), Err((UNSUP, "no Profile v2 static type")));
+    run_v2(
+        "step_proj_ovf_unsup",
+        &mut st,
+        &mk_f(T_U16),
+        Err((UNSUP, "outside Profile v2 fragment")),
+    );
 }
 
 #[test]
@@ -400,17 +383,18 @@ fn copy_span_and_proj_path_v2_edges() {
     let (mut st_bad, p_bad) = setup_fa(cp(1, vec![fld(1, Ty::Bool)]));
     run_v2("agg_alias", &mut st_bad, &p_bad, Err((UNSUP, "aliases a subsequent")));
 
-    let sd = [T_OP32, T_OP32, ptr_t(T_U8)];
-    let s_ro = vec![
-        asg(1, add_ovf(U32_I, 1, 2)),
-        asg(2, rf(1)),
-        asg(1, uo(cp(2, vec![DRF]))),
-        asg(0, uo(cp(1, vec![]))),
-    ];
-    let p_ro = p2(0, &[T_OP32, T_OP32, ref_t(T_OP32)], s_ro);
-    ub0("ref_ovlp", &sd, &p_ro, UbClass::OverlappingMemoryCopy, "overlap");
+    let arr2 = arr_t(T_U32, 2);
+    let sd = [T_U32, T_U32, ptr_t(T_U8)];
+    let init_arr = Val::Array(vec![Val::u32(7), Val::u32(8)]);
+    let s_ro = vec![asg(2, rf(1)), asg(1, uo(cp(2, vec![DRF]))), asg(0, uo(cp(1, vec![])))];
+    let p_ro = p2(0, &[arr2.clone(), arr2.clone(), ref_t(arr2.clone())], s_ro);
+    let mut st_ro = init_v2(&[], &sd, &em);
+    st_ro.frames[0].locals[1] = LocalSlot::Immediate { val: Some(init_arr.clone()) };
+    run_v2("ref_ovlp", &mut st_ro, &p_ro, Err((ub(UbClass::OverlappingMemoryCopy), "overlap")));
 
-    let s_po = vec![asg(1, add_ovf(U32_I, 3, 4)), asg(2, ao(1)), asg(0, uo(cp(2, vec![DRF])))];
-    let p_po = p2(0, &[T_OP32, T_OP32, ptr_t(T_OP32)], s_po);
-    ok0("ptr_non_overlap", &sd, &p_po, Val::Tuple(vec![Val::u32(7), Val::Bool(false)]));
+    let s_po = vec![asg(2, ao(1)), asg(0, uo(cp(2, vec![DRF])))];
+    let p_po = p2(0, &[arr2.clone(), arr2.clone(), ptr_t(arr2)], s_po);
+    let mut st_po = init_v2(&[], &sd, &em);
+    st_po.frames[0].locals[1] = LocalSlot::Immediate { val: Some(init_arr.clone()) };
+    run_v2("ptr_non_overlap", &mut st_po, &p_po, Ok(init_arr));
 }

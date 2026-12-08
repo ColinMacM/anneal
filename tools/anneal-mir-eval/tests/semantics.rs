@@ -7645,9 +7645,11 @@ fn nested_wide_refs_validity_deref_copy_and_fail_closed_parity() {
         (
             Ty::Ref {
                 mutability: Mutability::Shared,
-                pointee: Box::new(Ty::Option { elem: Box::new(u8_ty.clone()) }),
+                pointee: Box::new(Ty::Option {
+                    elem: Box::new(Ty::OverflowPair(IntTy { width: IntWidth::I8, signed: false })),
+                }),
             },
-            dangling_ptr,
+            dangling_ptr.clone(),
         ),
     ] {
         let err = memory::ref_valid_in_mem(
@@ -7660,6 +7662,19 @@ fn nested_wide_refs_validity_deref_copy_and_fail_closed_parity() {
         .unwrap_err();
         assert_eq!(err.kind, FaultKind::Unsupported, "{pt:?} {outer_val:?}: {err:?}");
     }
+    let err_opt_u8 = memory::ref_valid_in_mem(
+        &mem,
+        TargetEndian::Little,
+        Mutability::Shared,
+        &Ty::Ref {
+            mutability: Mutability::Shared,
+            pointee: Box::new(Ty::Option { elem: Box::new(u8_ty.clone()) }),
+        },
+        &dangling_ptr,
+    )
+    .unwrap_err();
+    assert_eq!(err_opt_u8.kind, FaultKind::Undefined);
+    assert_eq!(err_opt_u8.ub_class, Some(UbClass::InvalidReferenceProduced));
 
     // 3. End-to-end execution of intra-body `&&[u8]`
     //    (`_2 = &_1; _3 = copy (*_2); _0 = (*_3)[1]`) and `&&str`

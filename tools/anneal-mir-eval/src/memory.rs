@@ -26,10 +26,13 @@ pub use self::{
         STRUCT_SIZE_BOUND, VEC_CAP_OFFSET_V2, VEC_LEN_OFFSET_V2, VEC_NONE_NICHE_V2,
         VEC_PTR_OFFSET_V2,
     },
-    entry_mem::ref_valid_in_mem,
+    entry_mem::{
+        is_ref_enum_ty_v2, owned_heap_buf_valid_in_mem, owned_valid_in_mem, rec_ty_wf_v2,
+        ty_has_heap_handle_v2,
+    },
 };
 use crate::{
-    ir::{ConstLit, EnumTagRepr, IntWidth, Mutability, Ty},
+    ir::{ConstLit, EnumTagRepr, IntWidth, Mutability, StructTy, Ty},
     value::{
         AllocByte, FaultDetail, FaultKind, OrderingVal, PtrVal, ScalarVal, UbClass, Val, check_val,
         enum_admitted, find_discr_variant, is_unicode_scalar, is_zst_enum_ty,
@@ -76,6 +79,12 @@ pub(crate) const HOST_ZST_ARRAY_LIMIT_MSG: &str =
 
 pub(crate) const HOST_DECODE_NODE_LIMIT_MSG: &str =
     "decoded value exceeds evaluator host node limit";
+
+pub(crate) const WALK_DEPTH_LIMIT_MSG: &str =
+    "recursive entry-memory walk depth exceeds host bound";
+
+pub(crate) const OWNED_WALK_PTR_REF_MSG: &str =
+    "references and raw pointers are unsupported inside owned-data walk";
 
 pub(super) fn charge_decode_nodes(budget: &mut u64, count: u64) -> Result<(), FaultDetail> {
     if count > *budget {
@@ -1347,32 +1356,106 @@ pub fn deinit_indirect(
     mem.write_uninit(place, layout.size, layout.align_log2)
 }
 
-/// Validate all references inside `(ty, val)` against `mem`, matching
-/// `Trusted.MirSemantics.refsValidInMem`.
-///
-/// Always returns `FaultKind::Undefined` on failure (mirroring `refsValidInMem`
-/// returning `false` whenever `refValidInMem` returns any error).
+/// Validate Rust language validity invariants for a `&T`, `&mut T`, `&[uN]`,
+/// `&mut [uN]`, or `&str` in `mem` (`Trusted.MirSemantics.refValidInMem`).
+pub fn ref_valid_in_mem(
+    mem: &MemoryState,
+    endian: TargetEndian,
+    req_mut: Mutability,
+    pointee: &Ty,
+    val: &Val,
+) -> Result<(), FaultDetail> {
+    let mut budget = MAX_HOST_DECODE_NODES;
+    entry_mem::ref_valid_in_mem_v2(mem, endian, req_mut, pointee, val, &mut budget)
+}
+
+fn preserves_unsupported(err: &FaultDetail) -> bool {
+    err.kind == FaultKind::Unsupported
+        && matches!(
+            err.reason.as_str(),
+            HOST_ZST_ARRAY_LIMIT_MSG
+                | HOST_DECODE_NODE_LIMIT_MSG
+                | WALK_DEPTH_LIMIT_MSG
+                | OWNED_WALK_PTR_REF_MSG
+        )
+}
+
+fn to_undef(err: FaultDetail) -> FaultDetail {
+    if err.kind == FaultKind::Undefined || preserves_unsupported(&err) {
+        err
+    } else {
+        FaultDetail::undefined(err.reason)
+    }
+}
+
+/// Validate all references and owned heap handles inside `(ty, val)` against
+/// `mem`, matching `Trusted.MirSemantics.refsValidInMem`.
 pub fn refs_valid_in_mem(
     mem: &MemoryState,
     endian: TargetEndian,
     ty: &Ty,
     val: &Val,
 ) -> Result<(), FaultDetail> {
+    let mut budget = MAX_HOST_DECODE_NODES;
+    refs_valid_in_mem_with_budget(mem, endian, ty, val, &mut budget)
+}
+
+fn refs_valid_in_mem_with_budget(
+    mem: &MemoryState,
+    endian: TargetEndian,
+    ty: &Ty,
+    val: &Val,
+    budget: &mut u64,
+) -> Result<(), FaultDetail> {
     match (ty, val) {
         (Ty::Ref { mutability, pointee }, v) => {
-            ref_valid_in_mem(mem, endian, *mutability, pointee, v).map_err(|err| {
-                if err.kind == FaultKind::Undefined {
-                    err
-                } else {
-                    FaultDetail::undefined(err.reason)
-                }
-            })
+            entry_mem::ref_valid_in_mem_v2(mem, endian, *mutability, pointee, v, budget)
+                .map_err(to_undef)
         }
-        (Ty::Tuple { fields }, Val::Tuple(vals)) => {
-            refs_valid_in_mem_list(mem, endian, fields, vals)
+        (Ty::Vec { .. }, Val::Vec { .. })
+        | (Ty::Box { .. }, Val::BoxPtr { .. })
+        | (Ty::RecAdt { .. }, _) => {
+            entry_mem::owned_valid_in_mem_with_budget(mem, endian, true, ty, val, budget)
+                .map_err(to_undef)
+        }
+        (Ty::Array { elem, .. }, v) if ty_has_heap_handle_v2(elem) => {
+            if entry_mem::ty_has_ptr_or_ref_leaf(elem) {
+                return Err(FaultDetail::unsupported(
+                    "array elements with pointers or references inside heap-handle walk are \
+                     unsupported",
+                ));
+            }
+            entry_mem::owned_valid_in_mem_with_budget(mem, endian, true, ty, v, budget)
+                .map_err(to_undef)
+        }
+        (Ty::Array { elem, .. }, Val::Array(vs)) => {
+            vs.iter().try_for_each(|x| refs_valid_in_mem_with_budget(mem, endian, elem, x, budget))
+        }
+        (Ty::Tuple { fields } | Ty::Struct(StructTy { fields, .. }), Val::Tuple(vals)) => {
+            refs_valid_in_mem_list_with_budget(mem, endian, fields, vals, budget)
+        }
+        (Ty::AdtEnum(a), v) if is_ref_enum_ty_v2(ty) => match v {
+            Val::AdtVal { variant, payload } => {
+                match (a.variants.get(*variant), payload.as_ref()) {
+                    (Some(Ty::Struct(sv)), Val::Tuple(pvs)) => {
+                        refs_valid_in_mem_list_with_budget(mem, endian, &sv.fields, pvs, budget)
+                    }
+                    _ => Err(FaultDetail::undefined("invalid ref-enum variant payload")),
+                }
+            }
+            _ => Err(FaultDetail::undefined("ref-enum requires AdtVal")),
+        },
+        (Ty::AdtEnum(_), v) => {
+            if entry_mem::ty_has_ptr_or_ref_leaf(ty) {
+                return Err(FaultDetail::unsupported(
+                    "payload enum with unmodeled pointer or reference field is unsupported",
+                ));
+            }
+            entry_mem::owned_valid_in_mem_with_budget(mem, endian, true, ty, v, budget)
+                .map_err(to_undef)
         }
         (Ty::Option { elem }, Val::OptionVal(Some(inner))) => {
-            refs_valid_in_mem(mem, endian, elem, inner)
+            refs_valid_in_mem_with_budget(mem, endian, elem, inner, budget)
         }
         _ => Ok(()),
     }
@@ -1386,13 +1469,24 @@ pub fn refs_valid_in_mem_list(
     tys: &[Ty],
     vals: &[Val],
 ) -> Result<(), FaultDetail> {
+    let mut budget = MAX_HOST_DECODE_NODES;
+    refs_valid_in_mem_list_with_budget(mem, endian, tys, vals, &mut budget)
+}
+
+fn refs_valid_in_mem_list_with_budget(
+    mem: &MemoryState,
+    endian: TargetEndian,
+    tys: &[Ty],
+    vals: &[Val],
+    budget: &mut u64,
+) -> Result<(), FaultDetail> {
     if tys.len() != vals.len() {
         return Err(FaultDetail::undefined(
             "tuple or argument arity mismatch during reference validation",
         ));
     }
     for (ty, val) in tys.iter().zip(vals.iter()) {
-        refs_valid_in_mem(mem, endian, ty, val)?;
+        refs_valid_in_mem_with_budget(mem, endian, ty, val, budget)?;
     }
     Ok(())
 }
@@ -1466,9 +1560,17 @@ fn collect_ptr_or_ref_alloc_ids(ty: &Ty, val: &Val, out: &mut Vec<u64>) {
             out.extend(ptr.alloc_id);
         }
         (Ty::Ref { .. } | Ty::RawPtr { .. }, Val::Ptr(p)) => out.extend(p.alloc_id),
-        (Ty::Tuple { fields }, Val::Tuple(vals)) if fields.len() == vals.len() => {
-            for (t, v) in fields.iter().zip(vals.iter()) {
-                collect_ptr_or_ref_alloc_ids(t, v, out);
+        (Ty::Tuple { fields } | Ty::Struct(StructTy { fields, .. }), Val::Tuple(vals))
+            if fields.len() == vals.len() =>
+        {
+            fields.iter().zip(vals).for_each(|(t, v)| collect_ptr_or_ref_alloc_ids(t, v, out));
+        }
+        (Ty::Array { elem, .. }, Val::Array(vals)) => {
+            vals.iter().for_each(|v| collect_ptr_or_ref_alloc_ids(elem, v, out));
+        }
+        (Ty::AdtEnum(a), Val::AdtVal { variant, payload }) => {
+            if let Some(vty) = a.variants.get(*variant) {
+                collect_ptr_or_ref_alloc_ids(vty, payload, out);
             }
         }
         (Ty::Option { elem }, Val::OptionVal(Some(inner))) => {
@@ -1521,11 +1623,14 @@ pub fn refs_stay_in_caller_mem(cm: &CallerMemory, ty: &Ty, val: &Val) -> Result<
             }
             Ok(())
         }
-        (Ty::Tuple { fields }, Val::Tuple(vals)) => {
-            for (t, v) in fields.iter().zip(vals.iter()) {
-                refs_stay_in_caller_mem(cm, t, v)?;
-            }
-            Ok(())
+        (Ty::Tuple { fields } | Ty::Struct(StructTy { fields, .. }), Val::Tuple(vals)) => {
+            fields.iter().zip(vals).try_for_each(|(t, v)| refs_stay_in_caller_mem(cm, t, v))
+        }
+        (Ty::Array { elem, .. }, Val::Array(vals)) => {
+            vals.iter().try_for_each(|v| refs_stay_in_caller_mem(cm, elem, v))
+        }
+        (Ty::AdtEnum(a), Val::AdtVal { variant, payload }) => {
+            a.variants.get(*variant).map_or(Ok(()), |vty| refs_stay_in_caller_mem(cm, vty, payload))
         }
         (Ty::Option { elem }, Val::OptionVal(Some(inner))) => {
             refs_stay_in_caller_mem(cm, elem, inner)
