@@ -6,21 +6,22 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-//! Profile v2 value projection, chained dereference reads, and drop-layout
-//! helpers extracted from `eval` and `eval::drop`.
+//! Profile v2 `ProjectionElem::{Index, ConstantIndex}` bounds checks, slice and
+//! array read projections, layout projections, and projected discriminants
+//! aligned with `Trusted.MirSemantics.Step`.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 use super::{
-    LocalSlot, MoveView, ReadSlotVal, layout_of_array_elem_v2, read_ptr_slot_v2, tuple_field_tys,
+    LocalSlot, MoveTracker, MoveView, ReadSlotVal, layout_of_array_elem_v2, tuple_field_tys,
 };
 use crate::{
-    ir::{IntTy, IntWidth, ProjectionElem, StructTy, Ty},
+    ir::{AdtEnumTy, IntTy, IntWidth, Place, ProjectionElem, StructTy, Ty},
     memory::{
         MemPlace, MemoryState, TargetEndian, decode_val, int_layout, layout_of_ty, load_indirect,
         offset_is_aligned, ptr_add_in_mem, unfold_rec_v2,
     },
-    value::{FaultDetail, PtrVal, UbClass, Val, is_option_payload_supported_v2},
+    value::{FaultDetail, FaultKind, PtrVal, UbClass, Val, is_option_payload_supported_v2},
 };
 
 type Res<T> = Result<T, FaultDetail>;
@@ -30,8 +31,18 @@ fn unsup(m: &'static str) -> FaultDetail {
 fn ud(m: &'static str) -> FaultDetail {
     FaultDetail::undefined(m)
 }
-fn req(ok: bool, m: &'static str) -> Res<()> {
-    ok.then_some(()).ok_or_else(|| unsup(m))
+const fn usize_ty() -> Ty {
+    Ty::Int(IntTy { width: IntWidth::Isize, signed: false })
+}
+fn unfold_adt_enum(ty: &Ty) -> Option<Box<AdtEnumTy>> {
+    match ty {
+        Ty::AdtEnum(a) => Some(a.clone()),
+        Ty::RecAdt { id, defn } => match unfold_rec_v2(*id, defn) {
+            Ty::AdtEnum(a) => Some(a),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Read-only context for resolving Profile v2 projected places.
@@ -45,10 +56,87 @@ pub(super) struct PlaceCtx<'a> {
 }
 
 impl PlaceCtx<'_> {
+    fn uninit_loc(&self, lid: u32) -> UbClass {
+        self.moved.map_or(UbClass::UninitLocalRead, |m| m.uninit_local(lid))
+    }
+    fn uninit_ind(&self, lid: u32, mp: MemPlace, ty: &Ty) -> UbClass {
+        self.moved.map_or(UbClass::UninitMemoryRead, |m| m.uninit_indirect_local(lid, mp, ty, true))
+    }
     fn uninit_deref(&self, mp: MemPlace, sz: u64) -> UbClass {
         self.moved.map_or(UbClass::UninitMemoryRead, |m| m.uninit_deref(mp, sz))
     }
 
+    pub(super) fn read_slot_val(
+        &self,
+        lid: u32,
+        ty: &Ty,
+        slot: &LocalSlot,
+        msg: &'static str,
+    ) -> Res<Val> {
+        match slot {
+            LocalSlot::Dead => {
+                Err(FaultDetail::undefined_classified(UbClass::DeadLocalAccess, msg))
+            }
+            LocalSlot::PartialTuple { .. } => {
+                Err(FaultDetail::undefined_classified(UbClass::MoveDeinitLocalRead, msg))
+            }
+            LocalSlot::Immediate { val } => val
+                .clone()
+                .ok_or_else(|| FaultDetail::undefined_classified(self.uninit_loc(lid), msg)),
+            LocalSlot::Indirect { place } => {
+                load_indirect(self.mem, self.endian, ty, *place, true)?.ok_or_else(|| {
+                    FaultDetail::undefined_classified(self.uninit_ind(lid, *place, ty), msg)
+                })
+            }
+        }
+    }
+
+    /// Resolve every `ProjectionElem::Index` to `ConstantIndex`
+    /// (`resolveIndexProjsV2`).
+    pub(super) fn resolve_index_projs(&self, projs: &[ProjectionElem]) -> Res<Vec<ProjectionElem>> {
+        resolve_index_projs_impl(*self, projs)
+    }
+
+    /// Copy out of an immediate or indirect local along resolved projections.
+    pub(super) fn read_projected_local(
+        &self,
+        lid: u32,
+        base_ty: &Ty,
+        slot: &LocalSlot,
+        projs: &[ProjectionElem],
+        uninit_msg: &'static str,
+    ) -> Res<(Ty, ReadSlotVal)> {
+        match slot {
+            LocalSlot::Dead => unreachable!("checked by caller"),
+            LocalSlot::Immediate { val: None } => {
+                Err(FaultDetail::undefined_classified(self.uninit_loc(lid), uninit_msg))
+            }
+            LocalSlot::Immediate { val: Some(v) } => {
+                let (fty, fv) = project_val_field_v2(base_ty, v, projs)?;
+                Ok((fty, ReadSlotVal::Init(fv)))
+            }
+            LocalSlot::Indirect { place } => {
+                let (leaf_ty, off) = project_memory_place_v2(
+                    self.mem,
+                    self.endian,
+                    place.alloc_id,
+                    place.offset,
+                    base_ty,
+                    projs,
+                )?;
+                let mp = MemPlace { alloc_id: place.alloc_id, offset: off };
+                let sv = match load_indirect(self.mem, self.endian, &leaf_ty, mp, true)? {
+                    Some(v) => ReadSlotVal::Init(v),
+                    None => ReadSlotVal::UninitMsg(self.uninit_ind(lid, mp, &leaf_ty), uninit_msg),
+                };
+                Ok((leaf_ty, sv))
+            }
+            LocalSlot::PartialTuple { .. } => unreachable!("handled by caller"),
+        }
+    }
+
+    /// Read `(*p).rest`, including slice elements `(*p)[i].rest`
+    /// (`readDerefProjectedV2`).
     pub(super) fn read_deref_projected(
         &self,
         is_ref: bool,
@@ -58,19 +146,22 @@ impl PlaceCtx<'_> {
         slot: &LocalSlot,
         rest: &[ProjectionElem],
     ) -> Res<(Ty, ReadSlotVal)> {
-        let m = self.moved.ok_or_else(|| unsup("missing move view for deref read"))?;
-        let resolved_rest =
-            resolve_index_projs_v2(self.tys, self.locals, m, self.mem, rest, self.endian)?;
-        let ptr_val =
-            read_ptr_slot_v2(base_ty, lid, slot, m, self.mem, self.endian, "deref operand")?;
+        let map_unsup = |e: FaultDetail| {
+            if e.kind == FaultKind::Unsupported {
+                unsup("chained projection after Deref unsupported in Profile v2")
+            } else {
+                e
+            }
+        };
         if pt.is_unsized() {
             let Ty::Slice { elem } = pt else {
-                return Err(unsup("unsupported chained projection after Deref in Profile v2"));
+                return Err(unsup("chained projection after Deref unsupported in Profile v2"));
             };
-            let Val::SlicePtr { ptr, len } = ptr_val else {
-                return Err(unsup("deref slice operand local does not hold slice pointer"));
+            let Val::SlicePtr { ptr, len } = self.read_slot_val(lid, base_ty, slot, "slice ptr")?
+            else {
+                return Err(unsup("slice deref local does not hold wide pointer"));
             };
-            let (leaf_ty, aid, off) = slice_elem_addr_v2(self.mem, elem, ptr, len, &resolved_rest)?;
+            let (leaf_ty, aid, off) = slice_elem_addr_v2(self.mem, elem, ptr, len, rest)?;
             let lay = layout_of_ty(&leaf_ty, true)
                 .ok_or_else(|| unsup("projected slice leaf has no Profile v2 layout"))?;
             let mp = MemPlace { alloc_id: aid, offset: off };
@@ -82,10 +173,19 @@ impl PlaceCtx<'_> {
         }
         let pt_lay = layout_of_array_elem_v2(pt)
             .ok_or_else(|| unsup("deref pointee has no Profile v2 layout"))?;
-        let Val::Ptr(pv) = ptr_val else {
+        let Val::Ptr(pv) = self.read_slot_val(lid, base_ty, slot, "deref pointer local")? else {
             return Err(unsup("deref operand local does not hold thin pointer"));
         };
-        let (leaf_ty, sub_off) = project_memory_layout_v2(pt, &resolved_rest)?;
+        let (leaf_ty, sub_off, via_dc) = match project_memory_layout_v2(pt, rest) {
+            Ok((lt, so)) => (lt, so, false),
+            Err(err) => {
+                let Some(aid) = pv.alloc_id else { return Err(map_unsup(err)) };
+                let (lt, abs) =
+                    project_memory_place_v2(self.mem, self.endian, aid, pv.offset_bytes, pt, rest)
+                        .map_err(map_unsup)?;
+                (lt, abs - pv.offset_bytes, true)
+            }
+        };
         let leaf_lay = layout_of_ty(&leaf_ty, true)
             .ok_or_else(|| unsup("projected deref leaf has no Profile v2 layout"))?;
         let Some(aid) = pv.alloc_id else {
@@ -159,15 +259,22 @@ impl PlaceCtx<'_> {
                     "projected deref of dangling raw pointer",
                 ));
             }
-            if sub_off > 0
-                && sub_off
-                    .checked_add(leaf_lay.size)
-                    .is_none_or(|span| !MemoryState::is_in_bounds(a, pv.offset_bytes, span))
-            {
-                return Err(FaultDetail::undefined_classified(
-                    UbClass::OutOfBoundsMemoryAccess,
-                    "projected raw pointer offset out of bounds",
-                ));
+            if sub_off > 0 {
+                let in_b = if via_dc {
+                    pv.offset_bytes.checked_add(sub_off).is_some_and(|leaf_off| {
+                        MemoryState::is_in_bounds(a, leaf_off, leaf_lay.size)
+                    })
+                } else {
+                    sub_off
+                        .checked_add(leaf_lay.size)
+                        .is_some_and(|s| MemoryState::is_in_bounds(a, pv.offset_bytes, s))
+                };
+                if !in_b {
+                    return Err(FaultDetail::undefined_classified(
+                        UbClass::OutOfBoundsMemoryAccess,
+                        "projected raw pointer offset out of bounds",
+                    ));
+                }
             }
         }
         let off = pv.offset_bytes.checked_add(sub_off).ok_or_else(|| {
@@ -187,12 +294,12 @@ impl PlaceCtx<'_> {
 
 /// Bounds-checked index offset for `ProjectionElem::ConstantIndex`, matching
 /// `Trusted.MirSemantics.constantIndexOffset` (`Step/PlacesV2.lean`).
-fn constant_index_offset(
+pub(super) fn constant_index_offset(
     len: u64,
     offset: u64,
     min_length: u64,
     from_end: bool,
-) -> Result<u64, FaultDetail> {
+) -> Res<u64> {
     if len < min_length {
         return Err(FaultDetail::undefined_classified(
             UbClass::OutOfBoundsMemoryAccess,
@@ -280,51 +387,47 @@ pub(super) fn slice_subslice_ptr_v2(
 
 /// Read the `usize` index local of `ProjectionElem::Index`, matching
 /// `Trusted.MirSemantics.readIndexLocalV2` (`Step/PlacesV2.lean`).
-fn read_index_local_v2(
-    body_locals: &[Ty],
-    locals: &[LocalSlot],
-    moved: MoveView<'_>,
-    mem: &MemoryState,
-    local_id: u32,
-    endian: TargetEndian,
-) -> Result<u64, FaultDetail> {
+fn read_index_local_v2(ctx: PlaceCtx<'_>, local_id: u32) -> Res<u64> {
     let idx = local_id as usize;
-    let (Some(ty), Some(slot)) = (body_locals.get(idx), locals.get(idx)) else {
-        return Err(FaultDetail::unsupported("Index projection local out of bounds"));
+    let (Some(ty), Some(slot)) = (ctx.tys.get(idx), ctx.locals.get(idx)) else {
+        return Err(unsup("Index projection local out of bounds"));
     };
     if !ty.is_usize() {
-        return Err(FaultDetail::unsupported("Index projection local must have type usize"));
+        return Err(unsup("Index projection local must have type usize"));
     }
-    match slot {
-        LocalSlot::Dead => Err(FaultDetail::undefined_classified(
-            UbClass::DeadLocalAccess,
-            "Index projection local is storage-dead",
-        )),
-        LocalSlot::PartialTuple { .. } => Err(FaultDetail::undefined_classified(
-            UbClass::MoveDeinitLocalRead,
-            "Index projection local is partially moved",
-        )),
-        LocalSlot::Immediate { val: None } => Err(FaultDetail::undefined_classified(
-            moved.uninit_local(local_id),
-            "Index projection local is uninitialized",
-        )),
-        LocalSlot::Immediate { val: Some(Val::Scalar(sv)) }
-            if sv.width == IntWidth::Isize && !sv.signed =>
-        {
+    match ctx.read_slot_val(
+        local_id,
+        ty,
+        slot,
+        "Index local is dead, uninitialized, or partially moved",
+    )? {
+        Val::Scalar(sv) if sv.width == IntWidth::Isize && !sv.signed => {
             Ok(sv.truncated_bits() as u64)
         }
-        LocalSlot::Indirect { place } => match load_indirect(mem, endian, ty, *place, true)? {
-            Some(Val::Scalar(sv)) if sv.width == IntWidth::Isize && !sv.signed => {
-                Ok(sv.truncated_bits() as u64)
-            }
-            None => Err(FaultDetail::undefined_classified(
-                moved.uninit_indirect_local(local_id, *place, ty, true),
-                "Index projection indirect local is uninitialized",
-            )),
-            Some(_) => Err(FaultDetail::unsupported("Index projection local does not hold usize")),
-        },
-        _ => Err(FaultDetail::unsupported("Index projection local does not hold usize")),
+        _ => Err(unsup("Index projection local does not hold usize")),
     }
+}
+
+fn resolve_index_projs_impl(
+    ctx: PlaceCtx<'_>,
+    projs: &[ProjectionElem],
+) -> Res<Vec<ProjectionElem>> {
+    projs
+        .iter()
+        .map(|elem| match elem {
+            ProjectionElem::Index { local } => {
+                let i = read_index_local_v2(ctx, *local)?;
+                let Some(min_length) = i.checked_add(1) else {
+                    return Err(FaultDetail::undefined_classified(
+                        UbClass::OutOfBoundsMemoryAccess,
+                        "slice/array index usize::MAX out of bounds",
+                    ));
+                };
+                Ok(ProjectionElem::ConstantIndex { offset: i, min_length, from_end: false })
+            }
+            other => Ok(other.clone()),
+        })
+        .collect()
 }
 
 /// Replace every `ProjectionElem::Index { local }` with the equivalent
@@ -337,138 +440,93 @@ pub(super) fn resolve_index_projs_v2(
     mem: &MemoryState,
     projs: &[ProjectionElem],
     endian: TargetEndian,
-) -> Result<Vec<ProjectionElem>, FaultDetail> {
-    let mut out = Vec::with_capacity(projs.len());
-    for elem in projs {
-        match elem {
-            ProjectionElem::Index { local } => {
-                let i = read_index_local_v2(body_locals, locals, moved, mem, *local, endian)?;
-                let Some(min_length) = i.checked_add(1) else {
-                    return Err(FaultDetail::undefined_classified(
-                        UbClass::OutOfBoundsMemoryAccess,
-                        "slice/array index usize::MAX out of bounds",
-                    ));
-                };
-                out.push(ProjectionElem::ConstantIndex { offset: i, min_length, from_end: false });
-            }
-            other => out.push(other.clone()),
-        }
-    }
-    Ok(out)
+) -> Res<Vec<ProjectionElem>> {
+    resolve_index_projs_impl(
+        PlaceCtx { tys: body_locals, locals, moved: Some(moved), mem, endian },
+        projs,
+    )
 }
 
-/// Project a memory-backed `Ty` along `Field` and `ConstantIndex` projections,
-/// matching `Trusted.MirSemantics.projectMemoryLayoutV2`
-/// (`Step/PlacesV2.lean#projectMemoryLayoutV2`).
-pub(super) fn project_memory_layout_v2(
-    base_ty: &Ty,
-    projs: &[ProjectionElem],
-) -> Result<(Ty, u64), FaultDetail> {
-    let mut cur_ty = base_ty.clone();
-    let mut off = 0u64;
+fn step_field(s: &StructTy, idx: usize, f_ty: &Ty) -> Res<(Ty, u64)> {
+    let (Some(et), Some(&fo)) = (s.fields.get(idx), s.layout.field_offsets.get(idx)) else {
+        return Err(unsup("struct field out of bounds"));
+    };
+    if !et.structural_eq(f_ty) {
+        return Err(unsup("struct field projection type mismatch"));
+    }
+    Ok((et.clone(), fo as u64))
+}
+
+/// Project a memory-backed `Ty` along `.field` and `.constantIndex` steps
+/// (`projectMemoryLayoutV2`).
+pub(super) fn project_memory_layout_v2(base_ty: &Ty, projs: &[ProjectionElem]) -> Res<(Ty, u64)> {
+    let (mut cur, mut off) = (base_ty.clone(), 0u64);
     for elem in projs {
-        match elem {
+        let (next, add) = match elem {
             ProjectionElem::Field { field_idx, ty: f_ty } => {
-                if let Some(ity) = cur_ty.as_overflow_pair() {
+                if let Some(ity) = cur.as_overflow_pair() {
                     match *field_idx {
-                        0 => {
-                            let expected = Ty::Int(ity);
-                            if !expected.structural_eq(f_ty) {
-                                return Err(FaultDetail::unsupported(
-                                    "unsupported chained projection after Deref in Profile v2",
-                                ));
-                            }
-                            cur_ty = expected;
-                        }
-                        1 => {
-                            if *f_ty != Ty::Bool {
-                                return Err(FaultDetail::unsupported(
-                                    "unsupported chained projection after Deref in Profile v2",
-                                ));
-                            }
-                            off = off.checked_add(int_layout(ity.width).size).ok_or_else(|| {
-                                FaultDetail::undefined_classified(
-                                    UbClass::OutOfBoundsMemoryAccess,
-                                    "projected field byte offset overflow",
-                                )
-                            })?;
-                            cur_ty = Ty::Bool;
-                        }
-                        _ => {
-                            return Err(FaultDetail::unsupported(
-                                "unsupported chained projection after Deref in Profile v2",
-                            ));
-                        }
+                        0 if f_ty.structural_eq(&Ty::Int(ity)) => (Ty::Int(ity), 0),
+                        1 if *f_ty == Ty::Bool => (Ty::Bool, int_layout(ity.width).size),
+                        _ => return Err(unsup("invalid overflow pair field projection")),
                     }
-                } else if matches!(
-                    &cur_ty,
-                    Ty::RangeTo { elem } | Ty::RangeFrom { elem } if elem.is_usize()
-                ) && *field_idx == 0
-                    && f_ty.is_usize()
-                {
-                    cur_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
                 } else {
-                    return Err(FaultDetail::unsupported(
-                        "unsupported chained projection after Deref in Profile v2",
-                    ));
+                    match &cur {
+                        Ty::Struct(s) => step_field(s, *field_idx as usize, f_ty)?,
+                        Ty::RecAdt { id, defn } => match unfold_rec_v2(*id, defn) {
+                            Ty::Struct(s) => step_field(&s, *field_idx as usize, f_ty)?,
+                            _ => return Err(unsup("field projection on non-struct RecAdt")),
+                        },
+                        Ty::RangeTo { elem } | Ty::RangeFrom { elem }
+                            if elem.is_usize() && *field_idx == 0 && f_ty.is_usize() =>
+                        {
+                            (usize_ty(), 0)
+                        }
+                        _ => return Err(unsup("unsupported memory layout projection")),
+                    }
                 }
             }
             ProjectionElem::ConstantIndex { offset, min_length, from_end } => {
-                let Ty::Array { elem, len } = &cur_ty else {
-                    return Err(FaultDetail::unsupported(
-                        "unsupported chained projection after Deref in Profile v2",
-                    ));
+                let Ty::Array { elem, len } = &cur else {
+                    return Err(unsup("unsupported place projection element"));
                 };
-                let Some(elem_lay) = layout_of_array_elem_v2(elem) else {
-                    return Err(FaultDetail::unsupported("array element has no Profile v2 layout"));
-                };
+                let elay = layout_of_array_elem_v2(elem)
+                    .ok_or_else(|| unsup("array element has no Profile v2 layout"))?;
                 let idx = constant_index_offset(*len, *offset, *min_length, *from_end)?;
-                let delta = idx.checked_mul(elem_lay.size).ok_or_else(|| {
+                let delta = idx.checked_mul(elay.size).ok_or_else(|| {
                     FaultDetail::undefined_classified(
                         UbClass::OutOfBoundsMemoryAccess,
                         "array element byte offset overflow",
                     )
                 })?;
-                off = off.checked_add(delta).ok_or_else(|| {
-                    FaultDetail::undefined_classified(
-                        UbClass::OutOfBoundsMemoryAccess,
-                        "array element byte offset overflow",
-                    )
-                })?;
-                cur_ty = (**elem).clone();
+                ((**elem).clone(), delta)
             }
             ProjectionElem::Subslice { from, to, from_end } => {
-                let Ty::Array { elem, len } = &cur_ty else {
-                    return Err(FaultDetail::unsupported(
-                        "unsupported chained projection after Deref in Profile v2",
-                    ));
+                let Ty::Array { elem, len } = &cur else {
+                    return Err(unsup("unsupported memory layout projection"));
                 };
-                let Some(elem_lay) = layout_of_array_elem_v2(elem) else {
-                    return Err(FaultDetail::unsupported("array element has no Profile v2 layout"));
-                };
+                let elay = layout_of_array_elem_v2(elem)
+                    .ok_or_else(|| unsup("array element has no Profile v2 layout"))?;
                 let (start_idx, sub_len) = subslice_range(*len, *from, *to, *from_end)?;
-                let delta = start_idx.checked_mul(elem_lay.size).ok_or_else(|| {
+                let delta = start_idx.checked_mul(elay.size).ok_or_else(|| {
                     FaultDetail::undefined_classified(
                         UbClass::OutOfBoundsMemoryAccess,
                         "array subslice byte offset overflow",
                     )
                 })?;
-                off = off.checked_add(delta).ok_or_else(|| {
-                    FaultDetail::undefined_classified(
-                        UbClass::OutOfBoundsMemoryAccess,
-                        "array subslice byte offset overflow",
-                    )
-                })?;
-                cur_ty = Ty::Array { elem: elem.clone(), len: sub_len };
+                (Ty::Array { elem: elem.clone(), len: sub_len }, delta)
             }
-            _ => {
-                return Err(FaultDetail::unsupported(
-                    "unsupported chained projection after Deref in Profile v2",
-                ));
-            }
-        }
+            _ => return Err(unsup("unsupported memory layout projection")),
+        };
+        off = off.checked_add(add).ok_or_else(|| {
+            FaultDetail::undefined_classified(
+                UbClass::OutOfBoundsMemoryAccess,
+                "projected byte offset overflow",
+            )
+        })?;
+        cur = next;
     }
-    Ok((cur_ty, off))
+    Ok((cur, off))
 }
 
 /// Resolve the element place `(*p)[i].rest` of a slice `[elem]` addressed by
@@ -480,14 +538,13 @@ pub(super) fn slice_elem_addr_v2(
     ptr: PtrVal,
     len: u64,
     rest: &[ProjectionElem],
-) -> Result<(Ty, u64, u64), FaultDetail> {
+) -> Res<(Ty, u64, u64)> {
     let mut cur_ptr = ptr;
     let mut cur_len = len;
     let mut cur_rest = rest;
     while let [ProjectionElem::Subslice { from, to, from_end }, tail @ ..] = cur_rest {
-        let Some(elem_lay) = layout_of_array_elem_v2(elem_ty) else {
-            return Err(FaultDetail::unsupported("slice element has no Profile v2 layout"));
-        };
+        let elem_lay = layout_of_array_elem_v2(elem_ty)
+            .ok_or_else(|| unsup("slice element has no Profile v2 layout"))?;
         let (start_idx, sub_len) = subslice_range(cur_len, *from, *to, *from_end)?;
         cur_ptr = ptr_add_in_mem(mem, elem_lay.size, cur_ptr, start_idx)?;
         cur_len = sub_len;
@@ -495,20 +552,15 @@ pub(super) fn slice_elem_addr_v2(
     }
     let [ProjectionElem::ConstantIndex { offset, min_length, from_end }, tail @ ..] = cur_rest
     else {
-        return Err(FaultDetail::unsupported(
-            "unsupported chained projection after Deref in Profile v2",
-        ));
+        return Err(unsup("slice deref requires leading Index or ConstantIndex"));
     };
-    let Some(elem_lay) = layout_of_array_elem_v2(elem_ty) else {
-        return Err(FaultDetail::unsupported("slice element has no Profile v2 layout"));
-    };
+    let elem_lay = layout_of_array_elem_v2(elem_ty)
+        .ok_or_else(|| unsup("slice element has no Profile v2 layout"))?;
     let idx = constant_index_offset(cur_len, *offset, *min_length, *from_end)?;
     let (leaf_ty, sub_off) = project_memory_layout_v2(elem_ty, tail)?;
-    let Some(aid) = cur_ptr.alloc_id else {
-        return Err(FaultDetail::unsupported(
-            "provenance-free slice element projection unsupported",
-        ));
-    };
+    let aid = cur_ptr
+        .alloc_id
+        .ok_or_else(|| unsup("provenance-free slice element projection unsupported"))?;
     let Some(alloc) = mem.find(aid) else {
         return Err(FaultDetail::undefined_classified(
             UbClass::DanglingOrUnknownAllocAccess,
@@ -559,14 +611,6 @@ pub(super) fn slice_elem_addr_v2(
     Ok((leaf_ty, aid, leaf_off))
 }
 
-fn step_field(s: &StructTy, idx: usize, f_ty: &Ty) -> Res<(Ty, u64)> {
-    let (Some(et), Some(&fo)) = (s.fields.get(idx), s.layout.field_offsets.get(idx)) else {
-        return Err(unsup("struct field out of bounds"));
-    };
-    req(et.structural_eq(f_ty), "struct field projection type mismatch")?;
-    Ok((et.clone(), fo as u64))
-}
-
 fn option_some_offset(inner: &Ty) -> Option<u64> {
     match inner {
         Ty::Ref { .. } | Ty::Box { .. } => Some(0),
@@ -579,135 +623,137 @@ fn option_some_offset(inner: &Ty) -> Option<u64> {
     }
 }
 
-/// Project tuple, range, or `Option` elements through an immediate [`Val`].
+fn step_field_ty(cur: &Ty, idx: usize, f_ty: &Ty) -> Res<Ty> {
+    if let Some(ts) = tuple_field_tys(cur) {
+        let et = ts.get(idx).ok_or_else(|| unsup("tuple field index out of bounds"))?;
+        return if et.structural_eq(f_ty) {
+            Ok(et.clone())
+        } else {
+            Err(unsup("tuple field projection type mismatch"))
+        };
+    }
+    match cur {
+        Ty::Struct(s) => {
+            let et = s.fields.get(idx).ok_or_else(|| unsup("struct field index out of bounds"))?;
+            if et.structural_eq(f_ty) {
+                Ok(et.clone())
+            } else {
+                Err(unsup("struct field mismatch"))
+            }
+        }
+        Ty::RecAdt { id, defn } => match unfold_rec_v2(*id, defn) {
+            Ty::Struct(s) => step_field_ty(&Ty::Struct(s), idx, f_ty),
+            _ => Err(unsup("field projection on non-struct RecAdt")),
+        },
+        Ty::RangeTo { elem } | Ty::RangeFrom { elem }
+            if elem.is_usize() && idx == 0 && f_ty.is_usize() =>
+        {
+            Ok(usize_ty())
+        }
+        Ty::Range { elem } if elem.is_usize() && idx < 2 && f_ty.is_usize() => Ok(usize_ty()),
+        _ => Err(unsup("field projection on non-tuple/range value")),
+    }
+}
+
+fn project_one_elem_v2(ty: &Ty, v: &Val, proj: &ProjectionElem, step_idx: usize) -> Res<(Ty, Val)> {
+    let bad = || {
+        unsup(if step_idx == 0 {
+            "unsupported place projection element"
+        } else {
+            "unsupported nested projection element"
+        })
+    };
+    match proj {
+        ProjectionElem::Field { field_idx, ty: f_ty } => {
+            let idx = *field_idx as usize;
+            let et = step_field_ty(ty, idx, f_ty)?;
+            let ev = match (ty, v) {
+                (
+                    Ty::Tuple { .. } | Ty::OverflowPair(_) | Ty::Struct(_) | Ty::RecAdt { .. },
+                    Val::Tuple(vs),
+                ) => vs.get(idx).cloned().ok_or_else(|| unsup("field index out of bounds"))?,
+                (Ty::RangeTo { .. }, Val::RangeTo(e)) => Val::usize_val(*e),
+                (Ty::RangeFrom { .. }, Val::RangeFrom(s)) => Val::usize_val(*s),
+                (Ty::Range { .. }, Val::Range { start, end }) => {
+                    Val::usize_val(if idx == 0 { *start } else { *end })
+                }
+                _ => return Err(unsup("field projection on non-tuple/range value")),
+            };
+            Ok((et, ev))
+        }
+        ProjectionElem::ConstantIndex { offset, min_length, from_end } => {
+            let (Ty::Array { elem, len }, Val::Array(vs)) = (ty, v) else { return Err(bad()) };
+            if vs.len() as u64 != *len {
+                return Err(unsup("array value length disagrees with type"));
+            }
+            let idx = constant_index_offset(*len, *offset, *min_length, *from_end)?;
+            let ev = usize::try_from(idx)
+                .ok()
+                .and_then(|i| vs.get(i))
+                .ok_or_else(|| ud("ConstantIndex array element out of bounds"))?;
+            Ok(((**elem).clone(), ev.clone()))
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Project tuple, struct, range, `Option`, payload enum, or fixed-size array
+/// elements through an immediate `Val` (`projectValFieldV2`).
 pub(super) fn project_val_field_v2(
     base_ty: &Ty,
     val: &Val,
-    projection: &[ProjectionElem],
+    projs: &[ProjectionElem],
 ) -> Res<(Ty, Val)> {
-    let mut cur_ty = base_ty.clone();
-    let mut cur_val = val.clone();
-    let mut iter = projection.iter();
-    while let Some(elem) = iter.next() {
-        // `projectValFieldV2`'s `.downcast 1 :: .field 0 fTy :: rest` arm: the
-        // `Some` payload of an immediate `Option`.
-        if let ProjectionElem::Downcast { variant_idx } = elem {
-            let Some(ProjectionElem::Field { field_idx: 0, ty: f_ty }) = iter.next() else {
-                return Err(unsup("Downcast must be followed by field 0 of the Option payload"));
+    let (mut cur_ty, mut cur_val, mut i) = (base_ty.clone(), val.clone(), 0);
+    while i < projs.len() {
+        if let ProjectionElem::Downcast { variant_idx } = &projs[i] {
+            let Some(f @ ProjectionElem::Field { field_idx, ty: f_ty }) = projs.get(i + 1) else {
+                return Err(unsup("Downcast must be followed by field projection"));
             };
-            let (1, Ty::Option { elem: inner }, Val::OptionVal(opt)) =
-                (*variant_idx, &cur_ty, &cur_val)
-            else {
-                return Err(unsup("Downcast projection requires variant 1 of an Option value"));
-            };
-            if !inner.structural_eq(f_ty) {
-                return Err(unsup("Option payload projection type mismatch"));
+            match (&cur_ty, &cur_val) {
+                (Ty::Option { elem: inner }, Val::OptionVal(opt)) => {
+                    if *variant_idx != 1 || *field_idx != 0 || !inner.structural_eq(f_ty) {
+                        return Err(unsup("Option payload projection mismatch"));
+                    }
+                    let Some(p) = opt else {
+                        let cls = if **inner == Ty::Unit {
+                            UbClass::ZstOptionNonePayloadRead
+                        } else {
+                            UbClass::InactiveOptionPayloadRead
+                        };
+                        return Err(FaultDetail::undefined_classified(
+                            cls,
+                            "Option downcast on None",
+                        ));
+                    };
+                    (cur_ty, cur_val) = ((**inner).clone(), (**p).clone());
+                }
+                (_, Val::AdtVal { variant: w, payload }) => {
+                    let a = unfold_adt_enum(&cur_ty).ok_or_else(|| unsup("AdtEnum downcast"))?;
+                    let vi =
+                        usize::try_from(*variant_idx).map_err(|_| unsup("variant overflow"))?;
+                    let p_ty = a.variants.get(vi).ok_or_else(|| unsup("AdtEnum variant oob"))?;
+                    if vi != *w {
+                        return Err(ud("downcast on inactive enum variant"));
+                    }
+                    (cur_ty, cur_val) = project_one_elem_v2(p_ty, payload, f, i + 1)?;
+                }
+                _ => return Err(unsup("Downcast projection requires Option or AdtEnum value")),
             }
-            let Some(payload) = opt else {
-                let class = if **inner == Ty::Unit {
-                    UbClass::ZstOptionNonePayloadRead
-                } else {
-                    UbClass::InactiveOptionPayloadRead
-                };
-                return Err(FaultDetail::undefined_classified(
-                    class,
-                    "Option payload projection on None",
-                ));
-            };
-            let next_val = (**payload).clone();
-            cur_ty = (**inner).clone();
-            cur_val = next_val;
+            i += 2;
             continue;
         }
-        let ProjectionElem::Field { field_idx, ty: f_ty } = elem else {
-            return Err(unsup("unsupported nested projection element"));
-        };
-        let idx = *field_idx as usize;
-        match (&cur_ty, &cur_val) {
-            (Ty::Tuple { .. } | Ty::OverflowPair(_), Val::Tuple(vs)) => {
-                let Some(ts) = tuple_field_tys(&cur_ty) else {
-                    return Err(unsup("expected tuple field types"));
-                };
-                let (Some(elem_ty), Some(elem_val)) = (ts.get(idx), vs.get(idx)) else {
-                    return Err(unsup("tuple field index out of bounds"));
-                };
-                if !elem_ty.structural_eq(f_ty) {
-                    return Err(unsup("tuple field projection type mismatch"));
-                }
-                cur_ty = elem_ty.clone();
-                cur_val = elem_val.clone();
-            }
-            (Ty::RangeTo { elem }, Val::RangeTo(end)) if elem.is_usize() && idx == 0 => {
-                if !f_ty.is_usize() {
-                    return Err(unsup("RangeTo field 0 must be usize"));
-                }
-                cur_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
-                cur_val = Val::usize_val(*end);
-            }
-            (Ty::RangeFrom { elem }, Val::RangeFrom(start)) if elem.is_usize() && idx == 0 => {
-                if !f_ty.is_usize() {
-                    return Err(unsup("RangeFrom field 0 must be usize"));
-                }
-                cur_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
-                cur_val = Val::usize_val(*start);
-            }
-            _ => {
-                return Err(unsup("field projection on non-tuple/range value"));
-            }
-        }
+        (cur_ty, cur_val) = project_one_elem_v2(&cur_ty, &cur_val, &projs[i], i)?;
+        i += 1;
     }
     Ok((cur_ty, cur_val))
 }
 
-/// Project a memory-backed place layout for Profile v2 drop targets.
-pub(super) fn project_drop_layout_v2(base_ty: &Ty, projs: &[ProjectionElem]) -> Res<(Ty, u64)> {
-    let (mut cur, mut off) = (base_ty.clone(), 0u64);
-    for elem in projs {
-        let ProjectionElem::Field { field_idx, ty: f_ty } = elem else {
-            return Err(unsup("unsupported projection in memory layout drop"));
-        };
-        let (next, add) = if let Some(ity) = cur.as_overflow_pair() {
-            match *field_idx {
-                0 if f_ty.structural_eq(&Ty::Int(ity)) => (Ty::Int(ity), 0),
-                1 if *f_ty == Ty::Bool => (Ty::Bool, int_layout(ity.width).size),
-                _ => return Err(unsup("invalid overflow pair field projection")),
-            }
-        } else {
-            match &cur {
-                Ty::Struct(s) => step_field(s, *field_idx as usize, f_ty)?,
-                Ty::RecAdt { id, defn } => match unfold_rec_v2(*id, defn) {
-                    Ty::Struct(s) => step_field(&s, *field_idx as usize, f_ty)?,
-                    _ => return Err(unsup("field projection on non-struct RecAdt")),
-                },
-                Ty::RangeTo { elem } | Ty::RangeFrom { elem }
-                    if elem.is_usize() && *field_idx == 0 && f_ty.is_usize() =>
-                {
-                    (Ty::Int(IntTy { width: IntWidth::Isize, signed: false }), 0)
-                }
-                _ => return Err(unsup("unsupported memory field projection base")),
-            }
-        };
-        off = off.checked_add(add).ok_or_else(|| unsup("field offset overflow"))?;
-        cur = next;
-    }
-    Ok((cur, off))
-}
-
-fn adt_variant_payload(ty: &Ty, vi: usize) -> Option<Ty> {
-    match ty {
-        Ty::AdtEnum(a) => a.variants.get(vi).cloned(),
-        Ty::RecAdt { id, defn } => match unfold_rec_v2(*id, defn) {
-            Ty::AdtEnum(a) => a.variants.get(vi).cloned(),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Resolve a downcast-bearing memory place for Profile v2 drop targets.
-pub(super) fn project_drop_place_v2(
-    m: &MemoryState,
-    e: TargetEndian,
+/// Resolve a projected place in `aid`, including downcasts
+/// (`projectMemoryPlaceV2`).
+pub(super) fn project_memory_place_v2(
+    mem: &MemoryState,
+    endian: TargetEndian,
     aid: u64,
     mut base: u64,
     start_ty: &Ty,
@@ -718,17 +764,16 @@ pub(super) fn project_drop_place_v2(
         if let ProjectionElem::Downcast { variant_idx } = &projs[i]
             && let Some(ProjectionElem::Field { field_idx, ty: f_ty }) = projs.get(i + 1)
         {
-            let (mid, off) = project_drop_layout_v2(&cur, &pre)?;
+            let (mid, off) = project_memory_layout_v2(&cur, &pre)?;
             base = base.checked_add(off).ok_or_else(|| ud("projected offset overflow"))?;
             pre.clear();
             let mp = MemPlace { alloc_id: aid, offset: base };
             if let Ty::Option { elem: inner } = &mid {
-                req(
-                    *variant_idx == 1 && *field_idx == 0 && inner.structural_eq(f_ty),
-                    "Option dc",
-                )?;
-                let so = option_some_offset(inner).ok_or_else(|| unsup("Option payload offset"))?;
-                match load_indirect(m, e, &mid, mp, true)? {
+                if *variant_idx != 1 || *field_idx != 0 || !inner.structural_eq(f_ty) {
+                    return Err(unsup("Option downcast mismatch"));
+                }
+                let so = option_some_offset(inner).ok_or_else(|| unsup("Option offset"))?;
+                match load_indirect(mem, endian, &mid, mp, true)? {
                     Some(Val::OptionVal(Some(_))) => {
                         base = base.checked_add(so).ok_or_else(|| ud("Option offset overflow"))?;
                         cur = (**inner).clone();
@@ -738,8 +783,10 @@ pub(super) fn project_drop_place_v2(
                 }
             } else {
                 let vi = usize::try_from(*variant_idx).map_err(|_| unsup("variant overflow"))?;
-                let pty = adt_variant_payload(&mid, vi).ok_or_else(|| unsup("AdtEnum downcast"))?;
-                match load_indirect(m, e, &mid, mp, true)? {
+                let pty = unfold_adt_enum(&mid)
+                    .and_then(|a| a.variants.into_iter().nth(vi))
+                    .ok_or_else(|| unsup("Adt downcast"))?;
+                match load_indirect(mem, endian, &mid, mp, true)? {
                     Some(Val::AdtVal { variant: w, .. }) if w == vi => {
                         cur = pty;
                         pre.push(ProjectionElem::Field { field_idx: *field_idx, ty: f_ty.clone() });
@@ -754,6 +801,35 @@ pub(super) fn project_drop_place_v2(
         pre.push(projs[i].clone());
         i += 1;
     }
-    let (leaf, off) = project_drop_layout_v2(&cur, &pre)?;
+    let (leaf, off) = project_memory_layout_v2(&cur, &pre)?;
     Ok((leaf, base.checked_add(off).ok_or_else(|| ud("projected offset overflow"))?))
+}
+
+/// Evaluate a projected `Rvalue::Discriminant` in Profile v2
+/// (`Step.lean:3206-3228`).
+pub(super) fn eval_projected_discriminant_v2(
+    ctx: PlaceCtx<'_>,
+    place: &Place,
+    dst_ty: &Ty,
+) -> Res<Val> {
+    let mut loc_copy = ctx.locals.to_vec();
+    let (mut ml, mut mb) =
+        ctx.moved.map_or_else(Default::default, |m| (m.locals.clone(), m.bytes.clone()));
+    let mut mem_copy = ctx.mem.clone();
+    let mut tracker = MoveTracker { locals: &mut ml, bytes: &mut mb };
+    let (src_ty, sv) = super::read_place_v2(
+        ctx.tys,
+        &mut loc_copy,
+        &mut tracker,
+        &mut mem_copy,
+        false,
+        place.local,
+        &place.projection,
+        ctx.endian,
+    )?;
+    let (opt_val, cls) = match sv {
+        ReadSlotVal::Init(v) => (Some(v), UbClass::UninitMemoryRead),
+        ReadSlotVal::Uninit(c) | ReadSlotVal::UninitMsg(c, _) => (None, c),
+    };
+    super::eval_discriminant_value_v2(&src_ty, opt_val.as_ref(), dst_ty, cls)
 }

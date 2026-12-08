@@ -191,10 +191,10 @@ fn schema_v5_golden_round_trips_and_evaluates() {
         ptr_trace.outcome
     );
 
-    // `slice_byte` captures `[Deref, Index { local }]`, which now resolves
-    // through chained `Deref + Index` and returns the indexed byte `7u8`.
-    // Single-element `ProjectionElem::Index` refusal is tested separately
-    // below.
+    // `slice_byte` captures `[Deref, Index { local }]`, which decodes cleanly
+    // in Schema v5 and evaluates the indexed slice read in Profile v2.
+    // Single-element `ProjectionElem::Index` refusal on a scalar is tested
+    // separately below.
     let slice_idx = program
         .bodies
         .iter()
@@ -224,8 +224,7 @@ fn schema_v5_golden_round_trips_and_evaluates() {
     assert!(
         matches!(
             slice_trace.outcome,
-            Outcome::Returned(TerminalOut::Returned { ret: Val::Scalar(sv), .. })
-                if sv.width == IntWidth::I8 && !sv.signed && sv.bits == 7
+            Outcome::Returned(TerminalOut::Returned { ref ret, .. }) if *ret == Val::u8(7)
         ),
         "expected Returned(7u8) for slice_byte, got {:?}",
         slice_trace.outcome

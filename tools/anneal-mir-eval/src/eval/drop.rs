@@ -13,7 +13,7 @@ use super::{
     LocalSlot, MoveTracker, ReadSlotVal,
     alloc_ops::{AllocCtx, drop_glue_v2},
     deinit_indirect_tracked, live_uninit_slot,
-    proj_v2::{project_drop_layout_v2, project_drop_place_v2},
+    proj_v2::{PlaceCtx, project_memory_layout_v2, project_memory_place_v2},
     promote_local_to_memory, read_place_v2,
 };
 use crate::{
@@ -68,7 +68,7 @@ impl DropCtx<'_, '_> {
 
     fn drop_deref(&mut self, pt: &Ty, pv: PtrVal, rest: &[ProjectionElem]) -> Res<()> {
         let pt_lay = layout_of_ty(pt, true).ok_or_else(|| unsup("drop deref pointee layout"))?;
-        let (leaf_ty, sub_off) = project_drop_layout_v2(pt, rest)?;
+        let (leaf_ty, sub_off) = project_memory_layout_v2(pt, rest)?;
         let aid = pv.alloc_id.ok_or_else(|| unsup("drop deref pointer lacks prov"))?;
         req(is_supported_v2_local_ty(&leaf_ty) && ty_needs_drop_v2(&leaf_ty), "drop deref leaf")?;
         let a = self.m.find(aid).ok_or_else(|| ud("drop deref unknown allocation"))?;
@@ -97,15 +97,17 @@ impl DropCtx<'_, '_> {
             self.e,
         )?;
         req(mp.offset == 0, "drop local stack allocation has non-zero offset")?;
-        if place.projection.iter().any(|p| matches!(p, ProjectionElem::Downcast { .. })) {
-            let (leaf_ty, off) = project_drop_place_v2(
-                self.m,
-                self.e,
-                mp.alloc_id,
-                mp.offset,
-                &lt,
-                &place.projection,
-            )?;
+        let pctx = PlaceCtx {
+            tys: self.tys,
+            locals: self.locals,
+            moved: Some(self.moved.as_view()),
+            mem: self.m,
+            endian: self.e,
+        };
+        let resolved = pctx.resolve_index_projs(&place.projection)?;
+        if resolved.iter().any(|p| matches!(p, ProjectionElem::Downcast { .. })) {
+            let (leaf_ty, off) =
+                project_memory_place_v2(self.m, self.e, mp.alloc_id, mp.offset, &lt, &resolved)?;
             req(
                 is_supported_v2_local_ty(&leaf_ty) && ty_needs_drop_v2(&leaf_ty),
                 "drop downcast leaf",
@@ -116,7 +118,7 @@ impl DropCtx<'_, '_> {
             return drop_glue_v2(self.m, self.e, &leaf_ty, &v);
         }
         let pv = PtrVal { alloc_id: Some(mp.alloc_id), offset_bytes: 0, width: IntWidth::Isize };
-        self.drop_deref(&lt, pv, &place.projection)
+        self.drop_deref(&lt, pv, &resolved)
     }
 
     fn drop_projected(&mut self, place: &Place) -> Res<()> {
@@ -130,7 +132,17 @@ impl DropCtx<'_, '_> {
                 };
                 match self.read_mut_ref(rty, slot)? {
                     None => Err(ud("dropping through uninitialized &mut reference")),
-                    Some(Val::Ptr(pv)) => self.drop_deref(pointee, pv, rest),
+                    Some(Val::Ptr(pv)) => {
+                        let pctx = PlaceCtx {
+                            tys: self.tys,
+                            locals: self.locals,
+                            moved: Some(self.moved.as_view()),
+                            mem: self.m,
+                            endian: self.e,
+                        };
+                        let resolved = pctx.resolve_index_projs(rest)?;
+                        self.drop_deref(pointee, pv, &resolved)
+                    }
                     Some(_) => Err(unsup("projected deref drop requires thin pointer")),
                 }
             }

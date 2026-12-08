@@ -610,7 +610,6 @@ pub enum ProjectionElem {
         field_idx: u32,
         ty: Ty,
     },
-    /// `ProjectionElem::ConstantIndex`; captured, but not yet evaluated.
     ConstantIndex {
         offset: u64,
         min_length: u64,
@@ -622,13 +621,11 @@ pub enum ProjectionElem {
         to: u64,
         from_end: bool,
     },
-    /// `ProjectionElem::Downcast`; Profile v2 evaluates only the `Option`
-    /// payload path `.downcast 1` followed by `.field 0`.
+    /// `ProjectionElem::Downcast`; Profile v2 evaluates the `Option` payload
+    /// path `.downcast 1` followed by `.field 0` and payload-enum reads/drops.
     Downcast {
         variant_idx: u64,
     },
-    /// `ProjectionElem::Index` (`PlaceElem::Index`); captured, but not yet
-    /// evaluated.
     Index {
         local: u32,
     },
