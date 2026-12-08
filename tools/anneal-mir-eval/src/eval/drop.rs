@@ -9,22 +9,17 @@
 //! Profile v2 `Terminator::Drop`, projected place drops, and handle-ref drops
 //! aligned with `Trusted.MirSemantics.Step`.
 
-use alloc::vec::Vec;
-
 use super::{
     LocalSlot, MoveTracker, ReadSlotVal,
     alloc_ops::{AllocCtx, drop_glue_v2},
-    deinit_indirect_tracked, live_uninit_slot, promote_local_to_memory, read_place_v2,
+    deinit_indirect_tracked, live_uninit_slot,
+    proj_v2::{project_drop_layout_v2, project_drop_place_v2},
+    promote_local_to_memory, read_place_v2,
 };
 use crate::{
-    ir::{IntTy, IntWidth, Mutability as Mut, Place, ProjectionElem, StructTy, Ty},
-    memory::{
-        MemPlace, MemoryState, TargetEndian, int_layout, layout_of_ty, load_indirect, unfold_rec_v2,
-    },
-    value::{
-        FaultDetail, PtrVal, UbClass, Val, is_option_payload_supported_v2,
-        is_supported_v2_local_ty, ty_needs_drop_v2,
-    },
+    ir::{IntWidth, Mutability as Mut, Place, ProjectionElem, Ty},
+    memory::{MemPlace, MemoryState, TargetEndian, layout_of_ty, load_indirect},
+    value::{FaultDetail, PtrVal, UbClass, Val, is_supported_v2_local_ty, ty_needs_drop_v2},
 };
 
 type Res<T> = Result<T, FaultDetail>;
@@ -46,123 +41,6 @@ pub fn is_drop_handle_ref_v2(body_locals: &[Ty], local_id: u32) -> bool {
         Some(Ty::Ref { mutability: Mut::Mut, pointee })
             if matches!(pointee.as_ref(), Ty::Vec { .. } | Ty::Box { .. })
     )
-}
-
-fn step_field(s: &StructTy, idx: usize, f_ty: &Ty) -> Res<(Ty, u64)> {
-    let (Some(et), Some(&fo)) = (s.fields.get(idx), s.layout.field_offsets.get(idx)) else {
-        return Err(unsup("struct field out of bounds"));
-    };
-    req(et.structural_eq(f_ty), "struct field projection type mismatch")?;
-    Ok((et.clone(), fo as u64))
-}
-
-fn project_layout_v2(base_ty: &Ty, projs: &[ProjectionElem]) -> Res<(Ty, u64)> {
-    let (mut cur, mut off) = (base_ty.clone(), 0u64);
-    for elem in projs {
-        let ProjectionElem::Field { field_idx, ty: f_ty } = elem else {
-            return Err(unsup("unsupported projection in memory layout drop"));
-        };
-        let (next, add) = if let Some(ity) = cur.as_overflow_pair() {
-            match *field_idx {
-                0 if f_ty.structural_eq(&Ty::Int(ity)) => (Ty::Int(ity), 0),
-                1 if *f_ty == Ty::Bool => (Ty::Bool, int_layout(ity.width).size),
-                _ => return Err(unsup("invalid overflow pair field projection")),
-            }
-        } else {
-            match &cur {
-                Ty::Struct(s) => step_field(s, *field_idx as usize, f_ty)?,
-                Ty::RecAdt { id, defn } => match unfold_rec_v2(*id, defn) {
-                    Ty::Struct(s) => step_field(&s, *field_idx as usize, f_ty)?,
-                    _ => return Err(unsup("field projection on non-struct RecAdt")),
-                },
-                Ty::RangeTo { elem } | Ty::RangeFrom { elem }
-                    if elem.is_usize() && *field_idx == 0 && f_ty.is_usize() =>
-                {
-                    (Ty::Int(IntTy { width: IntWidth::Isize, signed: false }), 0)
-                }
-                _ => return Err(unsup("unsupported memory field projection base")),
-            }
-        };
-        off = off.checked_add(add).ok_or_else(|| unsup("field offset overflow"))?;
-        cur = next;
-    }
-    Ok((cur, off))
-}
-
-fn option_some_offset(inner: &Ty) -> Option<u64> {
-    match inner {
-        Ty::Ref { .. } | Ty::Box { .. } => Some(0),
-        Ty::Vec { elem } => layout_of_ty(elem, true).filter(|l| l.size != 0).map(|_| 0),
-        Ty::Bool | Ty::Unit => None,
-        _ if is_option_payload_supported_v2(inner) => {
-            layout_of_ty(inner, true).map(|l| 1u64 << l.align_log2)
-        }
-        _ => None,
-    }
-}
-
-fn adt_variant_payload(ty: &Ty, vi: usize) -> Option<Ty> {
-    match ty {
-        Ty::AdtEnum(a) => a.variants.get(vi).cloned(),
-        Ty::RecAdt { id, defn } => match unfold_rec_v2(*id, defn) {
-            Ty::AdtEnum(a) => a.variants.get(vi).cloned(),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn project_place_v2(
-    m: &MemoryState,
-    e: TargetEndian,
-    aid: u64,
-    mut base: u64,
-    start_ty: &Ty,
-    projs: &[ProjectionElem],
-) -> Res<(Ty, u64)> {
-    let (mut cur, mut pre, mut i) = (start_ty.clone(), Vec::new(), 0);
-    while i < projs.len() {
-        if let ProjectionElem::Downcast { variant_idx } = &projs[i]
-            && let Some(ProjectionElem::Field { field_idx, ty: f_ty }) = projs.get(i + 1)
-        {
-            let (mid, off) = project_layout_v2(&cur, &pre)?;
-            base = base.checked_add(off).ok_or_else(|| ud("projected offset overflow"))?;
-            pre.clear();
-            let mp = MemPlace { alloc_id: aid, offset: base };
-            if let Ty::Option { elem: inner } = &mid {
-                req(
-                    *variant_idx == 1 && *field_idx == 0 && inner.structural_eq(f_ty),
-                    "Option dc",
-                )?;
-                let so = option_some_offset(inner).ok_or_else(|| unsup("Option payload offset"))?;
-                match load_indirect(m, e, &mid, mp, true)? {
-                    Some(Val::OptionVal(Some(_))) => {
-                        base = base.checked_add(so).ok_or_else(|| ud("Option offset overflow"))?;
-                        cur = (**inner).clone();
-                    }
-                    Some(Val::OptionVal(None)) | None => return Err(ud("downcast on None/uninit")),
-                    Some(_) => return Err(unsup("malformed Option value in downcast")),
-                }
-            } else {
-                let vi = usize::try_from(*variant_idx).map_err(|_| unsup("variant overflow"))?;
-                let pty = adt_variant_payload(&mid, vi).ok_or_else(|| unsup("AdtEnum downcast"))?;
-                match load_indirect(m, e, &mid, mp, true)? {
-                    Some(Val::AdtVal { variant: w, .. }) if w == vi => {
-                        cur = pty;
-                        pre.push(ProjectionElem::Field { field_idx: *field_idx, ty: f_ty.clone() });
-                    }
-                    Some(Val::AdtVal { .. }) | None => return Err(ud("inactive/uninit variant")),
-                    Some(_) => return Err(unsup("malformed AdtEnum value in downcast")),
-                }
-            }
-            i += 2;
-            continue;
-        }
-        pre.push(projs[i].clone());
-        i += 1;
-    }
-    let (leaf, off) = project_layout_v2(&cur, &pre)?;
-    Ok((leaf, base.checked_add(off).ok_or_else(|| ud("projected offset overflow"))?))
 }
 
 struct DropCtx<'a, 'b> {
@@ -190,7 +68,7 @@ impl DropCtx<'_, '_> {
 
     fn drop_deref(&mut self, pt: &Ty, pv: PtrVal, rest: &[ProjectionElem]) -> Res<()> {
         let pt_lay = layout_of_ty(pt, true).ok_or_else(|| unsup("drop deref pointee layout"))?;
-        let (leaf_ty, sub_off) = project_layout_v2(pt, rest)?;
+        let (leaf_ty, sub_off) = project_drop_layout_v2(pt, rest)?;
         let aid = pv.alloc_id.ok_or_else(|| unsup("drop deref pointer lacks prov"))?;
         req(is_supported_v2_local_ty(&leaf_ty) && ty_needs_drop_v2(&leaf_ty), "drop deref leaf")?;
         let a = self.m.find(aid).ok_or_else(|| ud("drop deref unknown allocation"))?;
@@ -220,8 +98,14 @@ impl DropCtx<'_, '_> {
         )?;
         req(mp.offset == 0, "drop local stack allocation has non-zero offset")?;
         if place.projection.iter().any(|p| matches!(p, ProjectionElem::Downcast { .. })) {
-            let (leaf_ty, off) =
-                project_place_v2(self.m, self.e, mp.alloc_id, mp.offset, &lt, &place.projection)?;
+            let (leaf_ty, off) = project_drop_place_v2(
+                self.m,
+                self.e,
+                mp.alloc_id,
+                mp.offset,
+                &lt,
+                &place.projection,
+            )?;
             req(
                 is_supported_v2_local_ty(&leaf_ty) && ty_needs_drop_v2(&leaf_ty),
                 "drop downcast leaf",
