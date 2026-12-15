@@ -107,6 +107,22 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .simdSplat _ => false
   | .simdFromArray _ => false
   | .simdToArray _ => false
+  | .simdAdd _ => false
+  | .simdSub _ => false
+  | .simdMul _ => false
+  | .simdDiv _ => false
+  | .simdRem _ => false
+  | .simdShl _ => false
+  | .simdShr _ => false
+  | .simdAnd _ => false
+  | .simdOr _ => false
+  | .simdXor _ => false
+  | .simdEq _ => false
+  | .simdNe _ => false
+  | .simdLt _ => false
+  | .simdLe _ => false
+  | .simdGt _ => false
+  | .simdGe _ => false
   | .ptrCast _ => false
   | .optionIsSome _ => false
   | .optionIsNone _ => false
@@ -704,6 +720,9 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | ptrSliceFromRawParts _ _
   | fmtWriteStr
   | simdSplat _ | simdFromArray _ | simdToArray _
+  | simdAdd _ | simdSub _ | simdMul _ | simdDiv _ | simdRem _
+  | simdShl _ | simdShr _ | simdAnd _ | simdOr _ | simdXor _
+  | simdEq _ | simdNe _ | simdLt _ | simdLe _ | simdGt _ | simdGe _
   | ptrWriteUnaligned _ | ptrCopyNonoverlapping _ _
   | ptrCopyFromNonoverlapping _
   | nonNullNewUnchecked _

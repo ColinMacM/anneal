@@ -1215,6 +1215,70 @@ pub enum CoreCallOp {
     SimdToArray {
         ty: Ty,
     },
+    /// `core::intrinsics::simd::simd_add`; not yet evaluated.
+    SimdAdd {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_sub`; not yet evaluated.
+    SimdSub {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_mul`; not yet evaluated.
+    SimdMul {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_div`; not yet evaluated.
+    SimdDiv {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_rem`; not yet evaluated.
+    SimdRem {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_shl`; not yet evaluated.
+    SimdShl {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_shr`; not yet evaluated.
+    SimdShr {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_and`; not yet evaluated.
+    SimdAnd {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_or`; not yet evaluated.
+    SimdOr {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_xor`; not yet evaluated.
+    SimdXor {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_eq`; not yet evaluated.
+    SimdEq {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_ne`; not yet evaluated.
+    SimdNe {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_lt`; not yet evaluated.
+    SimdLt {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_le`; not yet evaluated.
+    SimdLe {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_gt`; not yet evaluated.
+    SimdGt {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_ge`; not yet evaluated.
+    SimdGe {
+        ty: Ty,
+    },
     /// `core::mem::size_of_val`; captured, but not yet evaluated.
     MemSizeOfVal {
         pointee: Ty,

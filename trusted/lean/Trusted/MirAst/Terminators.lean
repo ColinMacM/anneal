@@ -189,6 +189,28 @@ Every other external `Call` remains `.unsupported`.
   and `library/portable-simd/crates/core_simd/src/vector.rs`, `rust-lang/rust`
   `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), `Simd::<T, N>::from_array`, and
   `Simd::<T, N>::to_array`.
+- `.simdAdd ty`, `.simdSub ty`, `.simdMul ty`, `.simdDiv ty`, `.simdRem ty`,
+  `.simdShl ty`, `.simdShr ty`, `.simdAnd ty`, `.simdOr ty`, `.simdXor ty`,
+  `.simdEq ty`, `.simdNe ty`, `.simdLt ty`, `.simdLe ty`, `.simdGt ty`, and
+  `.simdGe ty` are the lane-wise `core::intrinsics::simd` intrinsics
+  `simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_rem`, `simd_shl`,
+  `simd_shr`, `simd_and`, `simd_or`, `simd_xor`, `simd_eq`, `simd_ne`,
+  `simd_lt`, `simd_le`, `simd_gt`, and `simd_ge` on two operands of the
+  admitted `MirTy.simd` vector `ty`
+  (`library/core/src/intrinsics/simd/mod.rs:64-134,182-201,279-343`, same
+  pin):
+
+  > "For integers, wrapping arithmetic is used."
+  > "For integers, `rhs` must not contain any zero elements.
+  > Additionally for signed integers, `<int>::MIN / -1` is undefined
+  > behavior."
+  > "Each element of `rhs` must be less than `<int>::BITS`."
+  > "`U` must be a vector of integers with the same number of elements and
+  > element size as `T`.
+  > Returns `0` for false and `!0` for true."
+
+  `ty` names the operand vector `T`; the comparisons return the integer mask
+  vector `U`. See `execSimdLanewiseV2`.
 - `.memSizeOf ty` is `core::mem::size_of::<T>()` for sized Profile v2 types
   (`library/core/src/mem/mod.rs:373-375`, `rust-lang/rust`
   `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`).
@@ -472,6 +494,22 @@ inductive CoreCallOp where
   | simdSplat (ty : MirTy)
   | simdFromArray (ty : MirTy)
   | simdToArray (ty : MirTy)
+  | simdAdd (ty : MirTy)
+  | simdSub (ty : MirTy)
+  | simdMul (ty : MirTy)
+  | simdDiv (ty : MirTy)
+  | simdRem (ty : MirTy)
+  | simdShl (ty : MirTy)
+  | simdShr (ty : MirTy)
+  | simdAnd (ty : MirTy)
+  | simdOr (ty : MirTy)
+  | simdXor (ty : MirTy)
+  | simdEq (ty : MirTy)
+  | simdNe (ty : MirTy)
+  | simdLt (ty : MirTy)
+  | simdLe (ty : MirTy)
+  | simdGt (ty : MirTy)
+  | simdGe (ty : MirTy)
   | atomicNew (inner : MirTy)
   | atomicLoad (inner : MirTy)
   | atomicStore (inner : MirTy)

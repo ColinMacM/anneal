@@ -717,7 +717,11 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .atomicIntoInner ty
   | .arrayEq ty _ | .vecNew ty | .vecWithCapacity ty | .boxNew ty
   | .partialEqNe ty | .scalarClone ty
-  | .simdSplat ty | .simdFromArray ty | .simdToArray ty =>
+  | .simdSplat ty | .simdFromArray ty | .simdToArray ty
+  | .simdAdd ty | .simdSub ty | .simdMul ty | .simdDiv ty | .simdRem ty
+  | .simdShl ty | .simdShr ty | .simdAnd ty | .simdOr ty | .simdXor ty
+  | .simdEq ty | .simdNe ty | .simdLt ty | .simdLe ty | .simdGt ty
+  | .simdGe ty =>
     tyDynTraitIdsAdmittedV2 vtables ty
   | .tryBranchResult ok err | .fromResidualResult ok err
   | .resultIsOk ok err | .resultIsErr ok err =>

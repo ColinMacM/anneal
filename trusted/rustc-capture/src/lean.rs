@@ -1114,6 +1114,54 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         CoreCallOp::SimdToArray { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.simdToArray {})", ty_at(tys, ty, indent))
         }
+        CoreCallOp::SimdAdd { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdAdd {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdSub { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdSub {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdMul { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdMul {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdDiv { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdDiv {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdRem { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdRem {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdShl { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdShl {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdShr { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdShr {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdAnd { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdAnd {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdOr { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdOr {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdXor { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdXor {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdEq { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdEq {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdNe { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdNe {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdLt { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdLt {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdLe { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdLe {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdGt { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdGt {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::SimdGe { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.simdGe {})", ty_at(tys, ty, indent))
+        }
         CoreCallOp::PtrCast { mutability } => format!(
             "(Trusted.MirAst.CoreCallOp.ptrCast Trusted.MirAst.Mutability.{})",
             mutability.lean_name()

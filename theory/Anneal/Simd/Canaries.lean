@@ -29,7 +29,8 @@ open Trusted.MirAst Trusted.MirSemantics Anneal.Simd
 # Decoupled End-to-End SIMD Canaries (`Anneal.Simd.Canaries`)
 
 Positive and single-cause negative kernel-checked witnesses exercising
-`MirTy.simd`, `CoreCallOp.{simdSplat, simdFromArray, simdToArray}`,
+`MirTy.simd`, `CoreCallOp.{simdSplat, simdFromArray, simdToArray}`, the
+lane-wise `CoreCallOp.simd{Add, ..., Ge}` intrinsics,
 `layoutOfTyV2`, `evalPtrToPtrCastV2`, `encodeValV2`/`decodeValV2`,
 `evalTransmuteV2`, and `memZeroed` purely by kernel `rfl` reduction.
 -/
@@ -143,6 +144,104 @@ theorem canary_simd_negative_fail_closed :
       [(.array (.int .i32 false) 3, .array [u32Val 1, u32Val 2, u32Val 3])]
       simdU32x4 = .error .unsupported :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-! ## 4. Lane-wise `core::intrinsics::simd` Binary Intrinsics -/
+
+@[expose] def simdI32x4 : MirTy := portableSimdTy (.int .i32 true) 4 4
+
+@[expose] def u32x4Val (a b c d : Nat) : Val :=
+  .array [u32Val a, u32Val b, u32Val c, u32Val d]
+
+@[expose] def i32x4Val (a b c d : Nat) : Val :=
+  .array [i32Val a, i32Val b, i32Val c, i32Val d]
+
+/-- Run the lane-wise intrinsic `op` on two operands of vector type `ty`. -/
+@[expose] noncomputable def simdBin (op : CoreCallOp) (ty : MirTy) (l r : Val)
+    (dstTy : MirTy) : Except FaultKind Val :=
+  execCoreCallOp MemoryState.empty op [(ty, l), (ty, r)] dstTy
+
+/-- Integer lanes use wrapping `simd_{add, sub, mul}`, truncating signed
+`simd_{div, rem}`, arithmetic `simd_shr` on signed lanes, and bitwise
+`simd_{and, or, xor}`, matching `Miri.Interpreter.IntrinsicSimd.eval`. Signed
+`i32` lanes are written as their 32-bit two's-complement patterns
+(`0xFFFFFFF9` is `-7`). -/
+theorem canary_simd_lanewise_arith_bitwise_shift :
+    simdBin (.simdAdd simdU32x4) simdU32x4 (u32x4Val 0xFFFFFFFF 1 2 3)
+      (u32x4Val 1 1 1 1) simdU32x4 = .ok (u32x4Val 0 2 3 4) ∧
+    simdBin (.simdSub simdU32x4) simdU32x4 (u32x4Val 0 5 6 7)
+      (u32x4Val 1 1 1 1) simdU32x4 = .ok (u32x4Val 0xFFFFFFFF 4 5 6) ∧
+    simdBin (.simdMul simdU32x4) simdU32x4 (u32x4Val 0x80000000 3 0 1)
+      (u32x4Val 2 3 9 1) simdU32x4 = .ok (u32x4Val 0 9 0 1) ∧
+    simdBin (.simdDiv simdI32x4) simdI32x4
+      (i32x4Val 0xFFFFFFF9 7 9 100) (i32x4Val 2 0xFFFFFFFE 3 10) simdI32x4 =
+      .ok (i32x4Val 0xFFFFFFFD 0xFFFFFFFD 3 10) ∧
+    simdBin (.simdRem simdI32x4) simdI32x4
+      (i32x4Val 0xFFFFFFF9 7 9 100) (i32x4Val 2 0xFFFFFFFE 3 7) simdI32x4 =
+      .ok (i32x4Val 0xFFFFFFFF 1 0 2) ∧
+    simdBin (.simdShl simdU32x4) simdU32x4 (u32x4Val 1 1 3 0xFFFFFFFF)
+      (u32x4Val 31 0 2 4) simdU32x4 =
+      .ok (u32x4Val 0x80000000 1 12 0xFFFFFFF0) ∧
+    simdBin (.simdShr simdI32x4) simdI32x4 (i32x4Val 0xFFFFFFF8 8 0x80000000 1)
+      (i32x4Val 1 1 31 0) simdI32x4 =
+      .ok (i32x4Val 0xFFFFFFFC 4 0xFFFFFFFF 1) ∧
+    simdBin (.simdShr simdU32x4) simdU32x4 (u32x4Val 0xFFFFFFF8 8 0x80000000 1)
+      (u32x4Val 1 1 31 0) simdU32x4 = .ok (u32x4Val 0x7FFFFFFC 4 1 1) ∧
+    simdBin (.simdAnd simdU32x4) simdU32x4 (u32x4Val 0xF0 0xFF 0 1)
+      (u32x4Val 0x3C 0x0F 7 1) simdU32x4 = .ok (u32x4Val 0x30 0x0F 0 1) ∧
+    simdBin (.simdOr simdU32x4) simdU32x4 (u32x4Val 0xF0 0xFF 0 1)
+      (u32x4Val 0x3C 0x0F 7 1) simdU32x4 = .ok (u32x4Val 0xFC 0xFF 7 1) ∧
+    simdBin (.simdXor simdU32x4) simdU32x4 (u32x4Val 0xF0 0xFF 0 1)
+      (u32x4Val 0x3C 0x0F 7 1) simdU32x4 = .ok (u32x4Val 0xCC 0xF0 7 0) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Comparisons return `!0` (all ones) for true and `0` for false in a signed
+or unsigned mask vector with the operand's lane width, and compare signed
+lanes as signed integers (`-1 < 1`) and unsigned lanes as unsigned
+(`0xFFFFFFFF > 1`). -/
+theorem canary_simd_lanewise_comparison_masks :
+    let l := u32x4Val 0xFFFFFFFF 1 2 3
+    let r := u32x4Val 1 1 3 2
+    simdBin (.simdEq simdU32x4) simdU32x4 l r simdI32x4 =
+      .ok (i32x4Val 0 0xFFFFFFFF 0 0) ∧
+    simdBin (.simdNe simdU32x4) simdU32x4 l r simdI32x4 =
+      .ok (i32x4Val 0xFFFFFFFF 0 0xFFFFFFFF 0xFFFFFFFF) ∧
+    simdBin (.simdLt simdU32x4) simdU32x4 l r simdI32x4 =
+      .ok (i32x4Val 0 0 0xFFFFFFFF 0) ∧
+    simdBin (.simdLt simdI32x4) simdI32x4 (i32x4Val 0xFFFFFFFF 1 2 3)
+      (i32x4Val 1 1 3 2) simdI32x4 = .ok (i32x4Val 0xFFFFFFFF 0 0xFFFFFFFF 0) ∧
+    simdBin (.simdLe simdU32x4) simdU32x4 l r simdI32x4 =
+      .ok (i32x4Val 0 0xFFFFFFFF 0xFFFFFFFF 0) ∧
+    simdBin (.simdGt simdU32x4) simdU32x4 l r simdI32x4 =
+      .ok (i32x4Val 0xFFFFFFFF 0 0 0xFFFFFFFF) ∧
+    simdBin (.simdGe simdU32x4) simdU32x4 l r simdU32x4 =
+      .ok (u32x4Val 0xFFFFFFFF 0xFFFFFFFF 0 0xFFFFFFFF) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- A zero divisor lane, signed `i32::MIN / -1` or `i32::MIN % -1`, and a shift
+amount that is at least the lane width or negative are undefined behavior;
+float lanes, a mask of another lane width, and an operand whose type is not
+`ty` fail closed. -/
+theorem canary_simd_lanewise_ub_and_fail_closed :
+    simdBin (.simdDiv simdU32x4) simdU32x4 (u32x4Val 1 2 3 4)
+      (u32x4Val 1 1 0 1) simdU32x4 = .error .undefined ∧
+    simdBin (.simdRem simdU32x4) simdU32x4 (u32x4Val 1 2 3 4)
+      (u32x4Val 1 0 1 1) simdU32x4 = .error .undefined ∧
+    simdBin (.simdDiv simdI32x4) simdI32x4 (i32x4Val 0 0 0 0x80000000)
+      (i32x4Val 1 1 1 0xFFFFFFFF) simdI32x4 = .error .undefined ∧
+    simdBin (.simdRem simdI32x4) simdI32x4 (i32x4Val 0x80000000 0 0 0)
+      (i32x4Val 0xFFFFFFFF 1 1 1) simdI32x4 = .error .undefined ∧
+    simdBin (.simdShl simdU32x4) simdU32x4 (u32x4Val 1 1 1 1)
+      (u32x4Val 0 1 32 1) simdU32x4 = .error .undefined ∧
+    simdBin (.simdShr simdI32x4) simdI32x4 (i32x4Val 1 1 1 1)
+      (i32x4Val 0 0xFFFFFFFF 1 1) simdI32x4 = .error .undefined ∧
+    simdBin (.simdAdd m128Ty) m128Ty (u32x4Val 0 0 0 0) (u32x4Val 0 0 0 0)
+      m128Ty = .error .unsupported ∧
+    simdBin (.simdEq simdU32x4) simdU32x4 (u32x4Val 0 0 0 0)
+      (u32x4Val 0 0 0 0) (.simd (.int .i16 true) 4 3) = .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.simdAdd simdU32x4)
+      [(simdU32x4, u32x4Val 0 0 0 0), (simdI32x4, i32x4Val 0 0 0 0)]
+      simdU32x4 = .error .unsupported :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 end Anneal.Simd.Canaries
 

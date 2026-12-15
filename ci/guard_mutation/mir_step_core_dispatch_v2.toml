@@ -1036,3 +1036,257 @@ fixture_module = "StepCoreDispatchRefutations"
 theorem_name = "refute_step_v2_simd_core_call_guards"
 sanity_module = "StepCoreDispatchSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_lanewise_operand_ty"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "execSimdLanewiseV2 requires the left operand type to equal the SIMD vector type"
+anchor = """
+      if !MirTy.beq lTy ty || !MirTy.beq rTy ty ||
+          !simdAdmitted (.int w s) lanes alignLog2 ||"""
+replacement = """
+      if false || !MirTy.beq rTy ty ||
+          !simdAdmitted (.int w s) lanes alignLog2 ||"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_cmp_mask_width"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "SIMD comparison masks must have the operand lane width"
+anchor = """
+          if IntWidth.beq dw w && Nat.beq dLanes lanes &&"""
+replacement = """
+          if true && Nat.beq dLanes lanes &&"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_shl_unchecked"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_shl faults on a lane shift amount of at least the lane width"
+anchor = """
+  | .simdShl ty, _ => execSimdLanewiseV2 .shlUnchecked ty args dstTy"""
+replacement = """
+  | .simdShl ty, _ => execSimdLanewiseV2 .shl ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_add_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_add applies wrapping BinOp.add per lane"
+anchor = """
+  | .simdAdd ty, _ => execSimdLanewiseV2 .add ty args dstTy"""
+replacement = """
+  | .simdAdd ty, _ => execSimdLanewiseV2 .sub ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_sub_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_sub applies wrapping BinOp.sub per lane"
+anchor = """
+  | .simdSub ty, _ => execSimdLanewiseV2 .sub ty args dstTy"""
+replacement = """
+  | .simdSub ty, _ => execSimdLanewiseV2 .add ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_mul_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_mul applies wrapping BinOp.mul per lane"
+anchor = """
+  | .simdMul ty, _ => execSimdLanewiseV2 .mul ty args dstTy"""
+replacement = """
+  | .simdMul ty, _ => execSimdLanewiseV2 .add ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_div_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_div applies BinOp.div per lane"
+anchor = """
+  | .simdDiv ty, _ => execSimdLanewiseV2 .div ty args dstTy"""
+replacement = """
+  | .simdDiv ty, _ => execSimdLanewiseV2 .rem ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_rem_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_rem applies BinOp.rem per lane"
+anchor = """
+  | .simdRem ty, _ => execSimdLanewiseV2 .rem ty args dstTy"""
+replacement = """
+  | .simdRem ty, _ => execSimdLanewiseV2 .div ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_shr_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_shr faults on a lane shift amount of at least the lane width"
+anchor = """
+  | .simdShr ty, _ => execSimdLanewiseV2 .shrUnchecked ty args dstTy"""
+replacement = """
+  | .simdShr ty, _ => execSimdLanewiseV2 .shr ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_and_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_and applies BinOp.bitAnd per lane"
+anchor = """
+  | .simdAnd ty, _ => execSimdLanewiseV2 .bitAnd ty args dstTy"""
+replacement = """
+  | .simdAnd ty, _ => execSimdLanewiseV2 .bitOr ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_or_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_or applies BinOp.bitOr per lane"
+anchor = """
+  | .simdOr ty, _ => execSimdLanewiseV2 .bitOr ty args dstTy"""
+replacement = """
+  | .simdOr ty, _ => execSimdLanewiseV2 .bitXor ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_xor_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_xor applies BinOp.bitXor per lane"
+anchor = """
+  | .simdXor ty, _ => execSimdLanewiseV2 .bitXor ty args dstTy"""
+replacement = """
+  | .simdXor ty, _ => execSimdLanewiseV2 .bitAnd ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_eq_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_eq applies BinOp.eq per lane"
+anchor = """
+  | .simdEq ty, _ => execSimdLanewiseV2 .eq ty args dstTy"""
+replacement = """
+  | .simdEq ty, _ => execSimdLanewiseV2 .ne ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_ne_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_ne applies BinOp.ne per lane"
+anchor = """
+  | .simdNe ty, _ => execSimdLanewiseV2 .ne ty args dstTy"""
+replacement = """
+  | .simdNe ty, _ => execSimdLanewiseV2 .eq ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_lt_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_lt applies strict BinOp.lt per lane"
+anchor = """
+  | .simdLt ty, _ => execSimdLanewiseV2 .lt ty args dstTy"""
+replacement = """
+  | .simdLt ty, _ => execSimdLanewiseV2 .le ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_le_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_le applies BinOp.le per lane"
+anchor = """
+  | .simdLe ty, _ => execSimdLanewiseV2 .le ty args dstTy"""
+replacement = """
+  | .simdLe ty, _ => execSimdLanewiseV2 .lt ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_gt_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_gt applies strict BinOp.gt per lane"
+anchor = """
+  | .simdGt ty, _ => execSimdLanewiseV2 .gt ty args dstTy"""
+replacement = """
+  | .simdGt ty, _ => execSimdLanewiseV2 .ge ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_simd_ge_binop"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "simd_ge applies BinOp.ge per lane"
+anchor = """
+  | .simdGe ty, _ => execSimdLanewiseV2 .ge ty args dstTy"""
+replacement = """
+  | .simdGe ty, _ => execSimdLanewiseV2 .gt ty args dstTy"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_simd_lanewise_binop_map"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false

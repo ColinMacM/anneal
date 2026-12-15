@@ -2950,3 +2950,106 @@ fn simd_core_call_ops_validate_signatures() {
         assert!(mk(dst, args, op).is_err(), "SIMD CoreCallOp must reject {label}");
     }
 }
+
+#[test]
+fn simd_lanewise_core_call_ops_validate_signatures() {
+    let int_elem = |width, signed| SimdElemTy::Int(IntTy { width, signed });
+    let u32x4 = Ty::Simd { elem: int_elem(IntWidth::I32, false), lanes: 4, align_log2: 4 };
+    let i32x4 = Ty::Simd { elem: int_elem(IntWidth::I32, true), lanes: 4, align_log2: 4 };
+    let i16x4 = Ty::Simd { elem: int_elem(IntWidth::I16, true), lanes: 4, align_log2: 3 };
+    let i32x2 = Ty::Simd { elem: int_elem(IntWidth::I32, true), lanes: 2, align_log2: 3 };
+    let f32x4 = Ty::Simd {
+        elem: SimdElemTy::Float { width: FloatWidth::F32 },
+        lanes: 4,
+        align_log2: 4,
+    };
+    let u32x3_unadmitted =
+        Ty::Simd { elem: int_elem(IntWidth::I32, false), lanes: 3, align_log2: 4 };
+
+    let mk = |dst: Ty, args: Vec<Ty>, op: CoreCallOp| {
+        let mut locals = vec![dst];
+        let ops: Vec<_> = (1..=args.len() as u32).map(|i| Operand::Move { local: i }).collect();
+        locals.extend(args);
+        Body::try_new(
+            locals.len() - 1,
+            false,
+            locals,
+            vec![
+                Block {
+                    statements: vec![],
+                    terminator: Terminator::CoreCall {
+                        op,
+                        args: ops,
+                        dst: Place { local: 0, projection: vec![] },
+                        target: Some(1),
+                        unwind: UnwindAction::Unreachable,
+                    },
+                    cleanup: false,
+                },
+                Block { statements: vec![], terminator: Terminator::Ret, cleanup: false },
+            ],
+            "test::simd_lanewise_core_call".into(),
+        )
+    };
+    let lanewise: [fn(Ty) -> CoreCallOp; 10] = [
+        |ty| CoreCallOp::SimdAdd { ty },
+        |ty| CoreCallOp::SimdSub { ty },
+        |ty| CoreCallOp::SimdMul { ty },
+        |ty| CoreCallOp::SimdDiv { ty },
+        |ty| CoreCallOp::SimdRem { ty },
+        |ty| CoreCallOp::SimdShl { ty },
+        |ty| CoreCallOp::SimdShr { ty },
+        |ty| CoreCallOp::SimdAnd { ty },
+        |ty| CoreCallOp::SimdOr { ty },
+        |ty| CoreCallOp::SimdXor { ty },
+    ];
+    let comparisons: [fn(Ty) -> CoreCallOp; 6] = [
+        |ty| CoreCallOp::SimdEq { ty },
+        |ty| CoreCallOp::SimdNe { ty },
+        |ty| CoreCallOp::SimdLt { ty },
+        |ty| CoreCallOp::SimdLe { ty },
+        |ty| CoreCallOp::SimdGt { ty },
+        |ty| CoreCallOp::SimdGe { ty },
+    ];
+
+    for op in lanewise {
+        assert_eq!(op(u32x4.clone()).simd_lanewise(), Some((&u32x4, false)));
+        assert!(mk(u32x4.clone(), vec![u32x4.clone(), u32x4.clone()], op(u32x4.clone())).is_ok());
+        for (label, dst, args, ty) in [
+            ("wrong_dst", i32x4.clone(), vec![u32x4.clone(), u32x4.clone()], u32x4.clone()),
+            ("wrong_rhs", u32x4.clone(), vec![u32x4.clone(), i32x4.clone()], u32x4.clone()),
+            ("one_arg", u32x4.clone(), vec![u32x4.clone()], u32x4.clone()),
+            ("float_lanes", f32x4.clone(), vec![f32x4.clone(), f32x4.clone()], f32x4.clone()),
+            (
+                "unadmitted_simd",
+                u32x3_unadmitted.clone(),
+                vec![u32x3_unadmitted.clone(), u32x3_unadmitted.clone()],
+                u32x3_unadmitted.clone(),
+            ),
+        ] {
+            assert!(mk(dst, args, op(ty)).is_err(), "lane-wise SIMD op must reject {label}");
+        }
+    }
+    for op in comparisons {
+        assert_eq!(op(u32x4.clone()).simd_lanewise(), Some((&u32x4, true)));
+        // `!0`/`0` masks may be signed (portable SIMD `Mask`) or unsigned.
+        for mask in [i32x4.clone(), u32x4.clone()] {
+            assert!(mk(mask, vec![u32x4.clone(), u32x4.clone()], op(u32x4.clone())).is_ok());
+        }
+        for (label, dst, args, ty) in [
+            ("narrow_mask", i16x4.clone(), vec![u32x4.clone(), u32x4.clone()], u32x4.clone()),
+            ("short_mask", i32x2.clone(), vec![u32x4.clone(), u32x4.clone()], u32x4.clone()),
+            (
+                "float_mask",
+                f32x4.clone(),
+                vec![u32x4.clone(), u32x4.clone()],
+                u32x4.clone(),
+            ),
+            ("float_lanes", i32x4.clone(), vec![f32x4.clone(), f32x4.clone()], f32x4.clone()),
+            ("wrong_lhs", i32x4.clone(), vec![i32x4.clone(), u32x4.clone()], u32x4.clone()),
+        ] {
+            assert!(mk(dst, args, op(ty)).is_err(), "SIMD comparison must reject {label}");
+        }
+    }
+    assert_eq!(CoreCallOp::SimdSplat { ty: u32x4 }.simd_lanewise(), None);
+}

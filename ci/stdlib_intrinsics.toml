@@ -746,6 +746,294 @@ params = [
 ]
 
 [[intrinsics]]
+id = "simd_add"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdAdd"
+rust_variant = "SimdAdd"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_add"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise wrapping integer addition on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_sub"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdSub"
+rust_variant = "SimdSub"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_sub"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise wrapping integer subtraction on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_mul"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdMul"
+rust_variant = "SimdMul"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_mul"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise wrapping integer multiplication on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_div"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdDiv"
+rust_variant = "SimdDiv"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_div"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise integer division with UB on a zero divisor or signed MIN / -1 on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_rem"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdRem"
+rust_variant = "SimdRem"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_rem"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise integer remainder with UB on a zero divisor or signed MIN % -1 on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_shl"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdShl"
+rust_variant = "SimdShl"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_shl"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise left shift with UB on a shift amount outside 0..BITS on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_shr"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdShr"
+rust_variant = "SimdShr"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_shr"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise right shift with UB on a shift amount outside 0..BITS on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_and"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdAnd"
+rust_variant = "SimdAnd"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_and"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise bitwise AND on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_or"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdOr"
+rust_variant = "SimdOr"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_or"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise bitwise OR on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_xor"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdXor"
+rust_variant = "SimdXor"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_xor"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise bitwise XOR on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_eq"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdEq"
+rust_variant = "SimdEq"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_eq"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise == producing a !0/0 integer mask vector on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_ne"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdNe"
+rust_variant = "SimdNe"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_ne"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise != producing a !0/0 integer mask vector on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_lt"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdLt"
+rust_variant = "SimdLt"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_lt"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise < producing a !0/0 integer mask vector on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_le"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdLe"
+rust_variant = "SimdLe"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_le"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise <= producing a !0/0 integer mask vector on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_gt"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdGt"
+rust_variant = "SimdGt"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_gt"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise > producing a !0/0 integer mask vector on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "simd_ge"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "bit_intrinsic"
+lean_ctor = "simdGe"
+rust_variant = "SimdGe"
+rust_style = "struct"
+taxonomy_construct = "ty_simd_packed_v2"
+rust_paths = ["core::intrinsics::simd::simd_ge"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Compiler SIMD intrinsic: lane-wise >= producing a !0/0 integer mask vector on #[repr(simd)] integer lanes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
 id = "mem_size_of_val"
 tier = "tier2_intrinsic"
 status = "implemented"

@@ -1892,7 +1892,23 @@ theorem termE {tg : LocalId → TagV2} {W : PtrVal → Prop}
     | fmtWriteStr
     | simdSplat _
     | simdFromArray _
-    | simdToArray _ =>
+    | simdToArray _
+    | simdAdd _
+    | simdSub _
+    | simdMul _
+    | simdDiv _
+    | simdRem _
+    | simdShl _
+    | simdShr _
+    | simdAnd _
+    | simdOr _
+    | simdXor _
+    | simdEq _
+    | simdNe _
+    | simdLt _
+    | simdLe _
+    | simdGt _
+    | simdGe _ =>
       cases dst with
       | mk k projs => cases projs <;> cases tgt <;> (intro hOk; cases hOk)
     | _ =>

@@ -256,6 +256,108 @@ noncomputable def isTransparentWrapperStructV2 (inner : MirTy)
       | none => false
   | _, _ => false
 
+/-- Apply the lane operation `f` to corresponding lanes of `ls` and `rs` in
+lane order, returning the first lane fault. Lists of different lengths are
+`.unsupported`. -/
+noncomputable def simdZipLanesV2 (f : Val → Val → Except FaultKind Val) :
+    List Val → List Val → Except FaultKind (List Val)
+  | [], [] => .ok []
+  | l :: ls, r :: rs =>
+    match f l r with
+    | .error k => .error k
+    | .ok v =>
+      match simdZipLanesV2 f ls rs with
+      | .error k => .error k
+      | .ok vs => .ok (v :: vs)
+  | _, _ => .error .unsupported
+
+/-- Whether `op` is one of the six comparison operators, whose lane result
+`simd_{eq, ne, lt, le, gt, ge}` widens to an integer mask lane. -/
+noncomputable def simdBinOpIsComparison : BinOp → Bool
+  | .eq | .ne | .lt | .le | .gt | .ge => true
+  | _ => false
+
+/-- One lane of a `core::intrinsics::simd` binary intrinsic on `w`-bit
+integer lanes, matching `Miri.Interpreter.IntrinsicSimd.eval`
+(`vendor/lean-miri/Miri/Interpreter/IntrinsicSimd.lean`): `evalBinOp` on the
+two lanes, where `.shlUnchecked` / `.shrUnchecked` fault with `.undefined`
+when the shift amount is negative or at least the lane width, and `.div` /
+`.rem` fault with `.undefined` on a zero divisor or signed `MIN / -1`. A
+comparison's `bool` result becomes the mask lane `!0` (all ones) or `0` of
+width `w` and signedness `maskSigned`:
+
+> "let value ← liftResult ((← scalar value).toBool ...)
+> writeScalar h choice (← boolElement value (h.placeLayout dest).layout.size)
+> dest"
+> "private def boolElement (value : Bool) (size : Size) ... :=
+> liftResult (Memory.Scalar.fromInt (if value then -1 else 0) size ...)" -/
+noncomputable def simdLaneBinOpV2 (op : BinOp) (w : IntWidth)
+    (maskSigned : Bool) (l r : Val) : Except FaultKind Val :=
+  match evalBinOp op l r with
+  | .error k => .error k
+  | .ok v =>
+    if simdBinOpIsComparison op then
+      match v with
+      | .bool b =>
+        match truncateScalar w maskSigned (if b then Neg.neg 1 else 0) with
+        | .error k => .error k
+        | .ok (sv, _) => .ok (.scalar sv)
+      | _ => .error .unsupported
+    else
+      match v with
+      | .scalar sv => .ok (.scalar sv)
+      | _ => .error .unsupported
+
+/-- Execute a lane-wise `core::intrinsics::simd` binary intrinsic `op` on two
+operands of the admitted integer SIMD vector
+`ty = .simd (.int w s) lanes alignLog2`, matching
+`Miri.Interpreter.IntrinsicSimd.eval`'s `binaryName`
+branch (`vendor/lean-miri/Miri/Interpreter/IntrinsicSimd.lean`):
+
+> "| \"simd_add\" => some .Add | \"simd_sub\" => some .Sub
+> | \"simd_mul\" => some .Mul | \"simd_div\" => some .Div
+> | \"simd_rem\" => some .Rem | \"simd_shl\" => some .ShlUnchecked
+> | \"simd_shr\" => some .ShrUnchecked | \"simd_and\" => some .BitAnd
+> | \"simd_or\" => some .BitOr | \"simd_xor\" => some .BitXor
+> | \"simd_eq\" => some .Eq | \"simd_ne\" => some .Ne | \"simd_lt\" => some .Lt
+> | \"simd_le\" => some .Le | \"simd_gt\" => some .Gt | \"simd_ge\" => some .Ge"
+
+Both operands must have type `ty` and pass `checkValV2`. A non-comparison
+returns a vector of type `ty`. A comparison returns an admitted integer mask
+vector `.simd (.int w maskSigned) lanes maskAlign` with the operand's lane
+width and count, as `core::intrinsics::simd::simd_eq` requires. Float lanes
+are not modeled and fail closed with `.unsupported`. -/
+noncomputable def execSimdLanewiseV2 (op : BinOp) (ty : MirTy)
+    (args : List (MirTy × Val)) (dstTy : MirTy) : Except FaultKind Val :=
+  match ty, args with
+  | .simd (.int w s) lanes alignLog2, [(lTy, .array ls), (rTy, .array rs)] =>
+    let maskSigned? : Option Bool :=
+      if simdBinOpIsComparison op then
+        match dstTy with
+        | .simd (.int dw ds) dLanes dAlign =>
+          if IntWidth.beq dw w && Nat.beq dLanes lanes &&
+              simdAdmitted (.int dw ds) dLanes dAlign then
+            some ds
+          else
+            none
+        | _ => none
+      else if MirTy.beq dstTy ty then
+        some s
+      else
+        none
+    match maskSigned? with
+    | none => .error .unsupported
+    | some maskSigned =>
+      if !MirTy.beq lTy ty || !MirTy.beq rTy ty ||
+          !simdAdmitted (.int w s) lanes alignLog2 ||
+          !checkValV2 (.array ls) ty || !checkValV2 (.array rs) ty then
+        .error .unsupported
+      else
+        match simdZipLanesV2 (simdLaneBinOpV2 op w maskSigned) ls rs with
+        | .error k => .error k
+        | .ok vs => .ok (.array vs)
+  | _, _ => .error .unsupported
+
 /-- Execute a closed-world `CoreCallOp` primitive in Profile v2 against memory
 `m`. Every argument and result is checked against the callee's `core`
 signature, and any mismatch is `.unsupported`.
@@ -1132,6 +1234,25 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
       else
         .ok (.array vs)
     | _ => .error .unsupported
+  -- The lane-wise `core::intrinsics::simd` integer intrinsics `simd_add`
+  -- through `simd_ge` (`library/core/src/intrinsics/simd/mod.rs`, same pin):
+  -- arithmetic, bitwise, shift, and comparison (`execSimdLanewiseV2`).
+  | .simdAdd ty, _ => execSimdLanewiseV2 .add ty args dstTy
+  | .simdSub ty, _ => execSimdLanewiseV2 .sub ty args dstTy
+  | .simdMul ty, _ => execSimdLanewiseV2 .mul ty args dstTy
+  | .simdDiv ty, _ => execSimdLanewiseV2 .div ty args dstTy
+  | .simdRem ty, _ => execSimdLanewiseV2 .rem ty args dstTy
+  | .simdShl ty, _ => execSimdLanewiseV2 .shlUnchecked ty args dstTy
+  | .simdShr ty, _ => execSimdLanewiseV2 .shrUnchecked ty args dstTy
+  | .simdAnd ty, _ => execSimdLanewiseV2 .bitAnd ty args dstTy
+  | .simdOr ty, _ => execSimdLanewiseV2 .bitOr ty args dstTy
+  | .simdXor ty, _ => execSimdLanewiseV2 .bitXor ty args dstTy
+  | .simdEq ty, _ => execSimdLanewiseV2 .eq ty args dstTy
+  | .simdNe ty, _ => execSimdLanewiseV2 .ne ty args dstTy
+  | .simdLt ty, _ => execSimdLanewiseV2 .lt ty args dstTy
+  | .simdLe ty, _ => execSimdLanewiseV2 .le ty args dstTy
+  | .simdGt ty, _ => execSimdLanewiseV2 .gt ty args dstTy
+  | .simdGe ty, _ => execSimdLanewiseV2 .ge ty args dstTy
   | _, _ => .error .unsupported
 
 /-- Execute any `CoreCallOp` in Profile v2, threading updated `MemoryState`
@@ -1168,6 +1289,9 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .manuallyDropNew _
   | .manuallyDropIntoInner _
   | .manuallyDropDeref _ _
+  | .simdAdd _ | .simdSub _ | .simdMul _ | .simdDiv _ | .simdRem _
+  | .simdShl _ | .simdShr _ | .simdAnd _ | .simdOr _ | .simdXor _
+  | .simdEq _ | .simdNe _ | .simdLt _ | .simdLe _ | .simdGt _ | .simdGe _
   | .usizeUncheckedSub | .intToLeBytes _ _ | .intFromLeBytes _ _ | .memSizeOf _
   | .arrayEq _ _
   | .partialEqNe _
@@ -1406,6 +1530,9 @@ noncomputable def isPureValueCoreCallOpTb : CoreCallOp → Bool
   | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memSizeOf _ | .usizeUncheckedSub
   | .intToLeBytes _ _ | .intFromLeBytes _ _ | .optionUnwrap _
   | .simdSplat _ | .simdFromArray _ | .simdToArray _
+  | .simdAdd _ | .simdSub _ | .simdMul _ | .simdDiv _ | .simdRem _
+  | .simdShl _ | .simdShr _ | .simdAnd _ | .simdOr _ | .simdXor _
+  | .simdEq _ | .simdNe _ | .simdLt _ | .simdLe _ | .simdGt _ | .simdGe _
   | .tryBranchResult _ _ | .tryBranchOption _
   | .fromResidualResult _ _ | .fromResidualOption _ | .panicAbort => true
   | _ => false

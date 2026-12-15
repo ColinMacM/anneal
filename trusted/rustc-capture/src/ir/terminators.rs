@@ -283,6 +283,70 @@ pub enum CoreCallOp {
     SimdToArray {
         ty: Ty,
     },
+    /// `core::intrinsics::simd::simd_add` on two `ty` operands.
+    SimdAdd {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_sub` on two `ty` operands.
+    SimdSub {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_mul` on two `ty` operands.
+    SimdMul {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_div` on two `ty` operands.
+    SimdDiv {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_rem` on two `ty` operands.
+    SimdRem {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_shl` on two `ty` operands.
+    SimdShl {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_shr` on two `ty` operands.
+    SimdShr {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_and` on two `ty` operands.
+    SimdAnd {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_or` on two `ty` operands.
+    SimdOr {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_xor` on two `ty` operands.
+    SimdXor {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_eq` on two `ty` operands.
+    SimdEq {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_ne` on two `ty` operands.
+    SimdNe {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_lt` on two `ty` operands.
+    SimdLt {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_le` on two `ty` operands.
+    SimdLe {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_gt` on two `ty` operands.
+    SimdGt {
+        ty: Ty,
+    },
+    /// `core::intrinsics::simd::simd_ge` on two `ty` operands.
+    SimdGe {
+        ty: Ty,
+    },
     PtrCast {
         mutability: Mutability,
     },
@@ -643,6 +707,35 @@ pub enum CoreCallOp {
     },
 }
 
+impl CoreCallOp {
+    /// For a lane-wise `core::intrinsics::simd` binary intrinsic
+    /// (`simd_{add, sub, mul, div, rem, shl, shr, and, or, xor}` and the
+    /// comparisons `simd_{eq, ne, lt, le, gt, ge}`), its operand vector type
+    /// and whether it is a comparison, which returns an integer mask vector
+    /// instead of the operand type.
+    pub fn simd_lanewise(&self) -> Option<(&Ty, bool)> {
+        match self {
+            CoreCallOp::SimdAdd { ty }
+            | CoreCallOp::SimdSub { ty }
+            | CoreCallOp::SimdMul { ty }
+            | CoreCallOp::SimdDiv { ty }
+            | CoreCallOp::SimdRem { ty }
+            | CoreCallOp::SimdShl { ty }
+            | CoreCallOp::SimdShr { ty }
+            | CoreCallOp::SimdAnd { ty }
+            | CoreCallOp::SimdOr { ty }
+            | CoreCallOp::SimdXor { ty } => Some((ty, false)),
+            CoreCallOp::SimdEq { ty }
+            | CoreCallOp::SimdNe { ty }
+            | CoreCallOp::SimdLt { ty }
+            | CoreCallOp::SimdLe { ty }
+            | CoreCallOp::SimdGt { ty }
+            | CoreCallOp::SimdGe { ty } => Some((ty, true)),
+            _ => None,
+        }
+    }
+}
+
 /// A `core::num` arithmetic method that Profile v1 calls through its pinned
 /// sysroot body (`Trusted.MirAst.SysrootNumKind`). Profile v2 instead models
 /// its `core` calls atomically through [`CoreCallOp`].
@@ -993,6 +1086,22 @@ impl Terminator {
                     | CoreCallOp::SimdSplat { ty }
                     | CoreCallOp::SimdFromArray { ty }
                     | CoreCallOp::SimdToArray { ty }
+                    | CoreCallOp::SimdAdd { ty }
+                    | CoreCallOp::SimdSub { ty }
+                    | CoreCallOp::SimdMul { ty }
+                    | CoreCallOp::SimdDiv { ty }
+                    | CoreCallOp::SimdRem { ty }
+                    | CoreCallOp::SimdShl { ty }
+                    | CoreCallOp::SimdShr { ty }
+                    | CoreCallOp::SimdAnd { ty }
+                    | CoreCallOp::SimdOr { ty }
+                    | CoreCallOp::SimdXor { ty }
+                    | CoreCallOp::SimdEq { ty }
+                    | CoreCallOp::SimdNe { ty }
+                    | CoreCallOp::SimdLt { ty }
+                    | CoreCallOp::SimdLe { ty }
+                    | CoreCallOp::SimdGt { ty }
+                    | CoreCallOp::SimdGe { ty }
                     | CoreCallOp::PtrReadUnaligned { ty, .. }
                     | CoreCallOp::PtrWriteUnaligned { ty }
                     | CoreCallOp::PtrRead { ty, .. }

@@ -2372,6 +2372,14 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               match coreOp with
               | .usizeUncheckedSub =>
                 "unchecked arithmetic overflow: Trusted.MirSemantics.FaultKind.undefined"
+              | .simdShl _ | .simdShr _ =>
+                "unchecked shift overflow: Trusted.MirSemantics.FaultKind.undefined"
+              | .simdDiv _ | .simdRem _ =>
+                "division or remainder by zero: Trusted.MirSemantics.FaultKind.undefined"
+              | .simdAdd _ | .simdSub _ | .simdMul _ | .simdAnd _ | .simdOr _
+              | .simdXor _ | .simdEq _ | .simdNe _ | .simdLt _ | .simdLe _
+              | .simdGt _ | .simdGe _ =>
+                "uninitialized or invalid value undefined: Trusted.MirSemantics.FaultKind.undefined"
               | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
               | .sliceGetUncheckedRange | .sliceGetUncheckedIndex
               | .sliceIndexRange _ _ | .sliceIndexRangeFrom _ _

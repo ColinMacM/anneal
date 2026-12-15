@@ -641,6 +641,61 @@ fn core_non_ptr_call_supported<'tcx>(
             classify::is_admitted_packed_simd_ty(tcx, simd_ty, adt, a)
                 .then_some((SC, path == "core::intrinsics::simd::simd_splat"))
         }
+        // Lane-wise integer `core::intrinsics::simd` binary intrinsics
+        // (capture's `CoreCallOp::Simd{Add, ..., Ge}`); the comparisons
+        // return an integer mask vector of the same lane width and count.
+        "core::intrinsics::simd::simd_add"
+        | "core::intrinsics::simd::simd_sub"
+        | "core::intrinsics::simd::simd_mul"
+        | "core::intrinsics::simd::simd_div"
+        | "core::intrinsics::simd::simd_rem"
+        | "core::intrinsics::simd::simd_shl"
+        | "core::intrinsics::simd::simd_shr"
+        | "core::intrinsics::simd::simd_and"
+        | "core::intrinsics::simd::simd_or"
+        | "core::intrinsics::simd::simd_xor"
+        | "core::intrinsics::simd::simd_eq"
+        | "core::intrinsics::simd::simd_ne"
+        | "core::intrinsics::simd::simd_lt"
+        | "core::intrinsics::simd::simd_le"
+        | "core::intrinsics::simd::simd_gt"
+        | "core::intrinsics::simd::simd_ge" => {
+            let sig = tcx
+                .try_normalize_erasing_regions(tenv, tcx.fn_sig(def).instantiate(tcx, gargs))
+                .ok()?;
+            let sig = tcx.instantiate_bound_regions_with_erased(sig);
+            let [lhs, rhs] = sig.inputs() else {
+                return None;
+            };
+            let out = sig.output();
+            let int_simd = |t: Ty<'tcx>| {
+                let ty::Adt(adt, a) = *t.kind() else {
+                    return None;
+                };
+                if !classify::is_admitted_packed_simd_ty(tcx, t, adt, a) {
+                    return None;
+                }
+                let (lanes, lane) = t.simd_size_and_type(tcx);
+                let width = match *lane.kind() {
+                    ty::Int(i) => i.bit_width().unwrap_or(64),
+                    ty::Uint(u) => u.bit_width().unwrap_or(64),
+                    _ => return None,
+                };
+                Some((lanes, width))
+            };
+            let shape = int_simd(*lhs)?;
+            let is_cmp = matches!(
+                path,
+                "core::intrinsics::simd::simd_eq"
+                    | "core::intrinsics::simd::simd_ne"
+                    | "core::intrinsics::simd::simd_lt"
+                    | "core::intrinsics::simd::simd_le"
+                    | "core::intrinsics::simd::simd_gt"
+                    | "core::intrinsics::simd::simd_ge"
+            );
+            let out_ok = if is_cmp { int_simd(out) == Some(shape) } else { out == *lhs };
+            (*rhs == *lhs && out_ok).then_some((SC, true))
+        }
         _ if tcx.item_name(def).as_str() == "write_str"
             && tcx.opt_associated_item(def).is_some_and(|item| {
                 item.trait_item_def_id().is_none()

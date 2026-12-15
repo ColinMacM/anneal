@@ -2920,6 +2920,46 @@ impl Body {
                                                 len: *lanes,
                                             }
                             ) => {}
+                        // Lane-wise `core::intrinsics::simd` binary intrinsics
+                        // over admitted integer-lane vectors
+                        // (`Trusted.MirSemantics.execSimdLanewiseV2`): both
+                        // operands have the vector type `ty`; a comparison
+                        // returns an admitted integer mask vector with the
+                        // same lane width and count, and every other
+                        // intrinsic returns `ty`.
+                        (op, [lhs_ty, rhs_ty])
+                            if op.simd_lanewise().is_some_and(|(ty, is_cmp)| {
+                                let Ty::Simd {
+                                    elem: elem @ super::SimdElemTy::Int(ity),
+                                    lanes,
+                                    align_log2,
+                                } = ty
+                                else {
+                                    return false;
+                                };
+                                let dst_ok = if is_cmp {
+                                    matches!(
+                                        &dst_ty,
+                                        Ty::Simd {
+                                            elem: mask_elem @ super::SimdElemTy::Int(mask_ity),
+                                            lanes: mask_lanes,
+                                            align_log2: mask_align,
+                                        } if mask_ity.width == ity.width
+                                            && mask_lanes == lanes
+                                            && super::simd_admitted(
+                                                *mask_elem,
+                                                *mask_lanes,
+                                                *mask_align,
+                                            )
+                                    )
+                                } else {
+                                    dst_ty == *ty
+                                };
+                                super::simd_admitted(*elem, *lanes, *align_log2)
+                                    && *lhs_ty == *ty
+                                    && *rhs_ty == *ty
+                                    && dst_ok
+                            }) => {}
                         (
                             CoreCallOp::PtrCast { mutability },
                             [Ty::RawPtr { mutability: arg_mut, pointee: arg_pt }],
@@ -4400,6 +4440,22 @@ impl Body {
                         | CoreCallOp::SimdSplat { ty }
                         | CoreCallOp::SimdFromArray { ty }
                         | CoreCallOp::SimdToArray { ty }
+                        | CoreCallOp::SimdAdd { ty }
+                        | CoreCallOp::SimdSub { ty }
+                        | CoreCallOp::SimdMul { ty }
+                        | CoreCallOp::SimdDiv { ty }
+                        | CoreCallOp::SimdRem { ty }
+                        | CoreCallOp::SimdShl { ty }
+                        | CoreCallOp::SimdShr { ty }
+                        | CoreCallOp::SimdAnd { ty }
+                        | CoreCallOp::SimdOr { ty }
+                        | CoreCallOp::SimdXor { ty }
+                        | CoreCallOp::SimdEq { ty }
+                        | CoreCallOp::SimdNe { ty }
+                        | CoreCallOp::SimdLt { ty }
+                        | CoreCallOp::SimdLe { ty }
+                        | CoreCallOp::SimdGt { ty }
+                        | CoreCallOp::SimdGe { ty }
                         | CoreCallOp::MemSizeOfVal { pointee: ty }
                         | CoreCallOp::MemAlignOfVal { pointee: ty }
                         | CoreCallOp::BoxNew { pointee: ty }

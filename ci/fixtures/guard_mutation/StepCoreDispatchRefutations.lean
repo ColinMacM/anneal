@@ -666,4 +666,58 @@ theorem refute_step_v2_simd_core_call_guards :
     execCoreCallOp MemoryState.empty (.simdToArray simdTy)
       [(simdTy, v4)] (.array u32Ty 3) = .error .unsupported :=
   ⟨rfl, rfl, rfl⟩
+
+/-- Guards `step_v2_core_call_simd_lanewise_operand_ty`,
+`step_v2_core_call_simd_cmp_mask_width`, and
+`step_v2_core_call_simd_shl_unchecked`: a lane-wise SIMD intrinsic fails
+closed on a non-vector operand type or a comparison mask of another lane
+width, and `simd_shl` by the lane width is undefined behavior. -/
+theorem refute_step_v2_simd_lanewise_guards :
+    let u32Ty : MirTy := .int .i32 false
+    let simdTy : MirTy := .simd (.int .i32 false) 4 4
+    let v7 : Val := .scalar ⟨.i32, false, BitVec.ofNat 128 7⟩
+    let v32 : Val := .scalar ⟨.i32, false, BitVec.ofNat 128 32⟩
+    let v4 : Val := .array [v7, v7, v7, v7]
+    execCoreCallOp MemoryState.empty (.simdAdd simdTy)
+      [(.array u32Ty 4, v4), (simdTy, v4)] simdTy = .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.simdEq simdTy)
+      [(simdTy, v4), (simdTy, v4)] (.simd (.int .i16 true) 4 3) =
+      .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.simdShl simdTy)
+      [(simdTy, v4), (simdTy, .array [v7, v7, v7, v32])] simdTy =
+      .error .undefined :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Guards `step_v2_core_call_simd_{add, sub, mul, div, rem, shr, and, or,
+xor, eq, ne, lt, le, gt, ge}_binop`: each lane-wise SIMD intrinsic applies
+its own `BinOp` per lane, comparisons return `!0` / `0` masks, and
+`simd_shr` by the lane width is undefined behavior. -/
+theorem refute_step_v2_simd_lanewise_binop_map :
+    let uTy : MirTy := .simd (.int .i32 false) 4 4
+    let mTy : MirTy := .simd (.int .i32 true) 4 4
+    let u (n : Nat) : Val := .scalar ⟨.i32, false, BitVec.ofNat 128 n⟩
+    let i (n : Nat) : Val := .scalar ⟨.i32, true, BitVec.ofNat 128 n⟩
+    let t : Val := i 0xFFFFFFFF
+    let f : Val := i 0
+    let l : Val := .array [u 7, u 1, u 6, u 3]
+    let r : Val := .array [u 2, u 1, u 3, u 5]
+    let run (op : CoreCallOp) (dst : MirTy) : Except FaultKind Val :=
+      execCoreCallOp MemoryState.empty op [(uTy, l), (uTy, r)] dst
+    run (.simdAdd uTy) uTy = .ok (.array [u 9, u 2, u 9, u 8]) ∧
+    run (.simdSub uTy) uTy = .ok (.array [u 5, u 0, u 3, u 0xFFFFFFFE]) ∧
+    run (.simdMul uTy) uTy = .ok (.array [u 14, u 1, u 18, u 15]) ∧
+    run (.simdDiv uTy) uTy = .ok (.array [u 3, u 1, u 2, u 0]) ∧
+    run (.simdRem uTy) uTy = .ok (.array [u 1, u 0, u 0, u 3]) ∧
+    run (.simdAnd uTy) uTy = .ok (.array [u 2, u 1, u 2, u 1]) ∧
+    run (.simdOr uTy) uTy = .ok (.array [u 7, u 1, u 7, u 7]) ∧
+    run (.simdXor uTy) uTy = .ok (.array [u 5, u 0, u 5, u 6]) ∧
+    run (.simdEq uTy) mTy = .ok (.array [f, t, f, f]) ∧
+    run (.simdNe uTy) mTy = .ok (.array [t, f, t, t]) ∧
+    run (.simdLt uTy) mTy = .ok (.array [f, f, f, t]) ∧
+    run (.simdLe uTy) mTy = .ok (.array [f, t, f, t]) ∧
+    run (.simdGt uTy) mTy = .ok (.array [t, f, t, f]) ∧
+    run (.simdGe uTy) mTy = .ok (.array [t, t, t, f]) ∧
+    execCoreCallOp MemoryState.empty (.simdShr uTy)
+      [(uTy, l), (uTy, .array [u 0, u 0, u 0, u 32])] uTy = .error .undefined :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 end GuardMutation

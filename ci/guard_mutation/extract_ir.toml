@@ -613,6 +613,34 @@ replacement = """
 unit_test_name = "ir::tests::core_calls::simd_core_call_ops_validate_signatures"
 
 [[guards]]
+guard_id = "extract_ir_simd_lanewise_cmp_mask_width"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "SIMD comparison CoreCallOps require a mask with the operand lane width"
+anchor = """
+                                        } if mask_ity.width == ity.width
+                                            && mask_lanes == lanes"""
+replacement = """
+                                        } if { let _ = (mask_ity, ity); true }
+                                            && mask_lanes == lanes"""
+unit_test_name = "ir::tests::core_calls::simd_lanewise_core_call_ops_validate_signatures"
+
+[[guards]]
+guard_id = "extract_ir_simd_lanewise_lhs_ty"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "Lane-wise SIMD CoreCallOps require the left operand type to equal ty"
+anchor = """
+                                super::simd_admitted(*elem, *lanes, *align_log2)
+                                    && *lhs_ty == *ty
+                                    && *rhs_ty == *ty"""
+replacement = """
+                                super::simd_admitted(*elem, *lanes, *align_log2)
+                                    && { let _ = lhs_ty; true }
+                                    && *rhs_ty == *ty"""
+unit_test_name = "ir::tests::core_calls::simd_lanewise_core_call_ops_validate_signatures"
+
+[[guards]]
 guard_id = "extract_ir_set_discriminant_variant_bounds"
 target_file = "trusted/rustc-capture/src/ir/body.rs"
 mode = "unit"

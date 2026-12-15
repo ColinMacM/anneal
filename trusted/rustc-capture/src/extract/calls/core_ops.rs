@@ -826,6 +826,94 @@ pub(in crate::extract) fn core_call_op<'tcx>(
             verify_v2_layout_matches(tcx, typing_env, &path, arr_raw, &arr_ir, "array")?;
             Ok(ir::CoreCallOp::SimdToArray { ty: simd_ir })
         }
+        // `core::intrinsics::simd::simd_{add, ..., ge}<T>(T, T) -> T` (the
+        // comparisons return `U`), on integer lanes only: float lanes stay
+        // unsupported (`Trusted.MirSemantics.execSimdLanewiseV2`).
+        "core::intrinsics::simd::simd_add"
+        | "core::intrinsics::simd::simd_sub"
+        | "core::intrinsics::simd::simd_mul"
+        | "core::intrinsics::simd::simd_div"
+        | "core::intrinsics::simd::simd_rem"
+        | "core::intrinsics::simd::simd_shl"
+        | "core::intrinsics::simd::simd_shr"
+        | "core::intrinsics::simd::simd_and"
+        | "core::intrinsics::simd::simd_or"
+        | "core::intrinsics::simd::simd_xor"
+        | "core::intrinsics::simd::simd_eq"
+        | "core::intrinsics::simd::simd_ne"
+        | "core::intrinsics::simd::simd_lt"
+        | "core::intrinsics::simd::simd_le"
+        | "core::intrinsics::simd::simd_gt"
+        | "core::intrinsics::simd::simd_ge" => {
+            let bound_sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args);
+            let sig = tcx
+                .try_normalize_erasing_regions(typing_env, bound_sig)
+                .map_err(|_| format!("failed to normalize `{path}` signature"))?;
+            let sig = tcx.instantiate_bound_regions_with_erased(sig);
+            let [lhs_raw, rhs_raw] = sig.inputs() else {
+                return Err(format!("unexpected arity in {path}"));
+            };
+            let out_raw = sig.output();
+            let simd_ir = ty(tcx, *lhs_raw)?;
+            let rhs_ir = ty(tcx, *rhs_raw)?;
+            let out_ir = ty(tcx, out_raw)?;
+            let ir::Ty::Simd { elem: elem @ ir::SimdElemTy::Int(ity), lanes, align_log2 } =
+                &simd_ir
+            else {
+                return Err(format!("unsupported SIMD operand type {simd_ir:?} in {path}"));
+            };
+            if !ir::simd_admitted(*elem, *lanes, *align_log2) || rhs_ir != simd_ir {
+                return Err(format!(
+                    "mismatched SIMD operand types {simd_ir:?} and {rhs_ir:?} in {path}"
+                ));
+            }
+            let name = path.trim_start_matches("core::intrinsics::simd::");
+            let is_cmp = matches!(
+                name,
+                "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge"
+            );
+            let out_ok = if is_cmp {
+                matches!(
+                    &out_ir,
+                    ir::Ty::Simd {
+                        elem: mask_elem @ ir::SimdElemTy::Int(mask_ity),
+                        lanes: mask_lanes,
+                        align_log2: mask_align,
+                    } if mask_ity.width == ity.width
+                        && mask_lanes == lanes
+                        && ir::simd_admitted(*mask_elem, *mask_lanes, *mask_align)
+                )
+            } else {
+                out_ir == simd_ir
+            };
+            if !out_ok {
+                return Err(format!(
+                    "mismatched SIMD result type {out_ir:?} for {simd_ir:?} in {path}"
+                ));
+            }
+            verify_v2_layout_matches(tcx, typing_env, &path, *lhs_raw, &simd_ir, "simd")?;
+            verify_v2_layout_matches(tcx, typing_env, &path, out_raw, &out_ir, "simd result")?;
+            let ty = simd_ir;
+            Ok(match name {
+                "simd_add" => ir::CoreCallOp::SimdAdd { ty },
+                "simd_sub" => ir::CoreCallOp::SimdSub { ty },
+                "simd_mul" => ir::CoreCallOp::SimdMul { ty },
+                "simd_div" => ir::CoreCallOp::SimdDiv { ty },
+                "simd_rem" => ir::CoreCallOp::SimdRem { ty },
+                "simd_shl" => ir::CoreCallOp::SimdShl { ty },
+                "simd_shr" => ir::CoreCallOp::SimdShr { ty },
+                "simd_and" => ir::CoreCallOp::SimdAnd { ty },
+                "simd_or" => ir::CoreCallOp::SimdOr { ty },
+                "simd_xor" => ir::CoreCallOp::SimdXor { ty },
+                "simd_eq" => ir::CoreCallOp::SimdEq { ty },
+                "simd_ne" => ir::CoreCallOp::SimdNe { ty },
+                "simd_lt" => ir::CoreCallOp::SimdLt { ty },
+                "simd_le" => ir::CoreCallOp::SimdLe { ty },
+                "simd_gt" => ir::CoreCallOp::SimdGt { ty },
+                "simd_ge" => ir::CoreCallOp::SimdGe { ty },
+                _ => return Err(format!("unsupported core call `{path}`")),
+            })
+        }
         "core::ptr::const_ptr::<impl *const T>::cast" => Ok(ir::CoreCallOp::PtrCast {
             mutability: ir::Mutability::Shared,
         }),
