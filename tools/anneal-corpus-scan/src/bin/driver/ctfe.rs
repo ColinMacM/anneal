@@ -186,15 +186,20 @@ fn check_def(tcx: TyCtxt<'_>, did: DefId, sum: &mut BodySummary) {
     check_def_inner(tcx, did, false, sum);
 }
 
+fn is_exempt_core_tracked_helper(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    Some(did.krate) == sysroot_core_crate(tcx)
+        && !is_panic_location(tcx, did)
+        && tcx.intrinsic(did).is_none_or(|i| !is_bad_intr(i.name))
+        && matches!(tcx.def_kind(did), DefKind::Fn | DefKind::AssocFn)
+}
+
 fn check_def_inner(tcx: TyCtxt<'_>, did: DefId, allow_tc: bool, sum: &mut BodySummary) {
     let k = tcx.def_kind(did);
     let tracked = k.has_codegen_attrs()
         && tcx.codegen_fn_attrs(did).flags.contains(CodegenFnAttrFlags::TRACK_CALLER);
-    let exempt =
-        Some(did.krate) == sysroot_core_crate(tcx) && matches!(k, DefKind::Fn | DefKind::AssocFn);
     if is_panic_location(tcx, did)
         || tcx.intrinsic(did).is_some_and(|i| is_bad_intr(i.name))
-        || (!allow_tc && tracked && !exempt)
+        || (!allow_tc && tracked && !is_exempt_core_tracked_helper(tcx, did))
     {
         sum.ambient = true;
     }
@@ -207,9 +212,18 @@ fn scan_allocs(tcx: TyCtxt<'_>, roots: Vec<AllocId>, is_static: bool, sum: &mut 
             continue;
         }
         match tcx.try_get_global_alloc(id) {
-            Some(
-                GlobalAlloc::VTable(..) | GlobalAlloc::TypeId { .. } | GlobalAlloc::Function { .. },
-            ) => sum.ambient = true,
+            Some(GlobalAlloc::VTable(..) | GlobalAlloc::TypeId { .. }) => sum.ambient = true,
+            Some(GlobalAlloc::Function { instance }) => {
+                scan_walk(tcx, instance.args.iter().flat_map(|a| a.walk()), sum);
+                let did = instance.def_id();
+                check_def(tcx, did, sum);
+                if instance.def.requires_caller_location(tcx)
+                    && !is_exempt_core_tracked_helper(tcx, did)
+                {
+                    sum.ambient = true;
+                }
+                sum.callees.push(bkey(did, None));
+            }
             Some(GlobalAlloc::Static(..)) if !is_static => sum.static_ref = true,
             Some(GlobalAlloc::Memory(a)) => {
                 q.extend(a.inner().provenance().ptrs().values().map(|p| p.alloc_id()))
@@ -362,7 +376,7 @@ fn check_cast_rvalue<'tcx>(
 ) -> (bool, bool) {
     use mir::CastKind as K;
     use ty::adjustment::PointerCoercion::*;
-    let is_fn_dyn = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::FnPtr(..) | ty::Dynamic(..));
+    let is_dyn = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Dynamic(..));
     match *rv {
         mir::Rvalue::ThreadLocalRef(_) => (true, false),
         mir::Rvalue::Cast(K::PointerCoercion(Unsize, _), _, d) => {
@@ -371,13 +385,8 @@ fn check_cast_rvalue<'tcx>(
                 Err(()) => (false, true),
             }
         }
-        mir::Rvalue::Cast(
-            K::PointerCoercion(ReifyFnPointer(_) | ClosureFnPointer(_) | UnsafeFnPointer, _),
-            _,
-            _,
-        ) => (true, false),
         mir::Rvalue::Cast(K::Transmute | K::PtrToPtr, _, d) => {
-            if d.walk().any(|a| a.as_type().is_some_and(is_fn_dyn)) {
+            if d.walk().any(|a| a.as_type().is_some_and(is_dyn)) {
                 (true, false)
             } else if !d.has_aliases() {
                 (false, false)
@@ -386,7 +395,7 @@ fn check_cast_rvalue<'tcx>(
             } else {
                 let hit = norm_ty(tcx, did, d)
                     .walk()
-                    .any(|a| a.as_type().is_some_and(|t| is_fn_dyn(norm_ty(tcx, did, t))));
+                    .any(|a| a.as_type().is_some_and(|t| is_dyn(norm_ty(tcx, did, t))));
                 (hit, false)
             }
         }

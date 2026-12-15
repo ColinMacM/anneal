@@ -42,6 +42,7 @@ pub const COMPOSITE_PARENTS: &[&str] = &[
     "term_call_indirect_dyn_closure_generic_external_ffi",
     "ty_fnptr_fndef_closure_dyn_trait_coroutine_foreign",
     "cast_float_fnptr_coercions_subtype",
+    "ty_nested_refs_ptrs_mixed_body",
 ];
 
 /// Synthetic scanner blockers emitted by [`finalize_crate_report`] outside
@@ -307,9 +308,10 @@ pub fn classify_unsafe_site(
                 | "cast_pointer_with_exposed_provenance"
                 | "cast_pointer_expose_provenance",
             ) => UnsafeSupportKind::Modeled,
-            (UnsafeOpClass::FfiExternUnsafeFn, "item_unsafe_fn_entry") => {
-                UnsafeSupportKind::AssumedContract
-            }
+            (
+                UnsafeOpClass::FfiExternUnsafeFn,
+                "item_unsafe_fn_entry" | "term_call_intra_unsafe_fn_callee",
+            ) => UnsafeSupportKind::AssumedContract,
             _ => UnsafeSupportKind::Unsupported,
         }
     };
@@ -330,9 +332,10 @@ pub fn classify_unsafe_site(
 /// classification into a canonical `anneal-crate-scan/v1` report.
 ///
 /// Transitive closure checks reachable intra-crate `callees` (whereas Lean
-/// Profile v1 checks all crate bodies), failing closed on `unsafe fn` callees,
-/// missing `def_index` entries, duplicate `def_index` entries, and post-write
-/// compiler errors.
+/// Profile v1 checks all crate bodies and refuses `unsafe fn` callees; Profile
+/// v2/v3 admits intra-crate `unsafe fn` callees while enforcing call-site
+/// safety contracts), failing closed on callee blockers, missing `def_index`
+/// entries, duplicate `def_index` entries, and post-write compiler errors.
 pub fn finalize_crate_report(
     meta: ScanMetadata,
     raw_fns: &[RawFunctionInput],
@@ -393,11 +396,6 @@ pub fn finalize_crate_report(
                 for &ci in indices {
                     let target = &raw_fns[ci];
                     callee_paths.insert(target.def_path.clone());
-                    // Reject any call to an `unsafe fn` (incl. self-recursion),
-                    // matching Lean `callsAdmitted` / `bodyCallAdmittedV2`.
-                    if target.is_unsafe_fn {
-                        trans.insert(String::from("term_call_intra_unsafe_fn_callee"));
-                    }
                     trans.extend(target.direct_blockers.iter().cloned());
                     for &next in &target.callees {
                         if visited.insert(next) {
@@ -573,22 +571,44 @@ mod tests {
             (mk(3, "demo::self_rec", &[3]), mk(2, "demo::caller", &[2]));
         self_rec.is_unsafe_fn = true;
         self_rec.callees.insert(3);
+        self_rec.unsafe_ops.push(RawUnsafeOp {
+            op_class_id: UnsafeOpClass::FfiExternUnsafeFn,
+            construct_id: "term_call_intra_unsafe_fn_callee".into(),
+            origin: MacroOrigin::DirectSource,
+        });
         caller.callees.insert(1);
+        caller.unsafe_ops.push(RawUnsafeOp {
+            op_class_id: UnsafeOpClass::FfiExternUnsafeFn,
+            construct_id: "term_call_intra_unsafe_fn_callee".into(),
+            origin: MacroOrigin::DirectSource,
+        });
 
         let ok = run(&[helper.clone(), caller.clone(), self_rec], Some(&reg), 0);
-        assert_eq!((ok.taxonomy_version.as_str(), ok.transitive_admitted_loc), ("1.0.0", 1));
-        assert!(!fget(&ok, "demo::caller").transitive_admissible);
-        assert!(
-            fget(&ok, "demo::self_rec")
-                .transitive_blockers
-                .iter()
-                .any(|b| b == "term_call_intra_unsafe_fn_callee")
-        );
+        assert_eq!((ok.taxonomy_version.as_str(), ok.transitive_admitted_loc), ("1.0.0", 3));
+        let c = fget(&ok, "demo::caller");
+        assert!(c.transitive_admissible);
+        assert_eq!(c.unsafe_ops[0].modeled_or_assumed, UnsafeSupportKind::AssumedContract);
+        assert_eq!(c.unsafe_ops[0].oracle_coverage, "ANNEAL_MODEL_ONLY");
+        assert!(fget(&ok, "demo::self_rec").transitive_admissible);
         let h = fget(&ok, "demo::helper");
         assert!(h.transitive_admissible);
         assert_eq!(h.unsafe_ops[0].modeled_or_assumed, UnsafeSupportKind::Modeled);
         assert_eq!(h.unsafe_ops[1].modeled_or_assumed, UnsafeSupportKind::AssumedContract);
         assert_eq!(h.unsafe_ops[1].oracle_coverage, "ANNEAL_MODEL_ONLY");
+
+        let mut blocked_helper = mk(4, "demo::blocked_helper", &[4]);
+        blocked_helper.is_unsafe_fn = true;
+        blocked_helper.direct_blockers.insert("term_inline_asm".into());
+        let mut blocked_caller = mk(5, "demo::blocked_caller", &[5]);
+        blocked_caller.callees.insert(4);
+        let blk_rep = run(&[blocked_helper, blocked_caller], Some(&reg), 0);
+        assert!(!fget(&blk_rep, "demo::blocked_caller").transitive_admissible);
+        assert!(
+            fget(&blk_rep, "demo::blocked_caller")
+                .transitive_blockers
+                .iter()
+                .any(|b| b == "term_inline_asm")
+        );
 
         let unres = classify_unsafe_site(
             &RawUnsafeOp {

@@ -4,15 +4,15 @@
   "anneal_repo": "google/anneal",
   "rust_toolchain": "1.98.0-nightly (f8a08b688 2026-05-30) [rustc commit f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1]",
   "lean_toolchain": "leanprover/lean4:v4.35.0",
-  "total_constructs": 112,
+  "total_constructs": 113,
   "status_counts": {
-    "SUPPORTED_END_TO_END": 70,
-    "FAIL_CLOSED_REFUSED": 37,
-    "CAPTURED_ONLY_NO_SEMANTICS": 2,
+    "SUPPORTED_END_TO_END": 71,
+    "FAIL_CLOSED_REFUSED": 38,
+    "CAPTURED_ONLY_NO_SEMANTICS": 1,
     "UNMODELED_OUT_OF_SCOPE": 3
   },
   "oracle_coverage_counts": {
-    "RUSTC_AND_MIRI": 80,
+    "RUSTC_AND_MIRI": 81,
     "RUSTC_ONLY": 10,
     "ANNEAL_MODEL_ONLY": 18,
     "NONE": 4
@@ -20,7 +20,7 @@
   "correspondence_tier_counts": {
     "PROFILE_V1_UNIVERSAL_LOCKED": 20,
     "PROFILE_V2_CANARY_ONLY": 18,
-    "NO_CORRESPONDENCE_PROOF": 32,
+    "NO_CORRESPONDENCE_PROOF": 33,
     "NOT_APPLICABLE": 42
   },
   "categories": {
@@ -383,17 +383,17 @@
     {
       "id": "term_call_intra_unsafe_fn_callee",
       "mir_family": "TerminatorKind",
-      "variant": "Call(intra-crate unsafe fn callee)",
+      "variant": "Call(intra-crate unsafe fn callee; admitted in Profile v2/v3, refused in Profile v1)",
       "primary_category": "unsafe_ops",
       "secondary_categories": [],
-      "status": "CAPTURED_ONLY_NO_SEMANTICS",
-      "admissible_for_coverage": false,
-      "capture_lean_mismatch": true,
+      "status": "SUPPORTED_END_TO_END",
+      "admissible_for_coverage": true,
+      "capture_lean_mismatch": false,
       "unsafe_class": "ffi_extern_unsafe_fn",
       "oracle_coverage": "ANNEAL_MODEL_ONLY",
-      "correspondence_tier": "NOT_APPLICABLE",
+      "correspondence_tier": "NO_CORRESPONDENCE_PROOF",
       "rustc_capture_ref": "trusted/rustc-capture/src/extract/calls.rs#terminator; trusted/rustc-capture/src/ir/body.rs#Body",
-      "lean_semantics_ref": "trusted/lean/Trusted/MirSemantics/State.lean#callTargetAdmitted,callsAdmitted; trusted/lean/Trusted/MirSemantics/Step/CallsTermV2.lean#bodyCallAdmittedV2",
+      "lean_semantics_ref": "trusted/lean/Trusted/MirSemantics/State.lean#callTargetAdmitted,callsAdmitted; trusted/lean/Trusted/MirSemantics/Step/CallsTermV2.lean#bodyCallAdmittedV2,bodyCallAdmittedTb",
       "atomic_subcodes": [],
       "source_variants": []
     },
@@ -2097,7 +2097,7 @@
     {
       "id": "ty_nested_refs_ptrs_mixed_body",
       "mir_family": "TyKind",
-      "variant": "signature &&T | &mut &T | &mut &mut str | &&&T | *const &T | &[&T] | [&T; N] | Box<&T> | Box<str> | bare unsized [T]/str | Mixed(Vec/Box heap handles + *const/*mut T locals; Profile v2 also refuses &T + *const T)",
+      "variant": "Composite: Mixed(Vec/Box heap handles + raw ptrs) | ref/raw-ptr to non-TB raw-ptr struct | nested ref or ref in pointee (&mut &mut T, &mut StructWithRef, Option<&mut T> in pointee, signature &&T, [&T; N], Box<&T>) | ptr-to-ptr (&*const T, &mut *const T, *mut *const T, *const &T)",
       "primary_category": "memory_refs_slices",
       "secondary_categories": [
         "unsafe_ops"
@@ -2108,9 +2108,38 @@
       "unsafe_class": "raw_ptr_deref",
       "oracle_coverage": "RUSTC_AND_MIRI",
       "correspondence_tier": "NOT_APPLICABLE",
-      "rustc_capture_ref": "trusted/rustc-capture/src/extract/mod.rs#body_inner; trusted/rustc-capture/src/ir/body.rs#validate_local_tys_for_mode",
-      "lean_semantics_ref": "trusted/lean/Trusted/MirSemantics/Boundary.lean#BodyStaticAdmittedTb",
-      "atomic_subcodes": [],
+      "rustc_capture_ref": "trusted/rustc-capture/src/extract/mod.rs#body_inner; trusted/rustc-capture/src/ir/body.rs#validate_local_tys_for_mode; trusted/rustc-capture/src/ir/types.rs#is_supported_tb_struct,is_supported_tb_local",
+      "lean_semantics_ref": "trusted/lean/Trusted/MirSemantics/Boundary.lean#BodyStaticAdmittedTb; trusted/lean/Trusted/MirSemantics/State.lean#isSupportedTbStructTy,isSupportedTbLocalTy",
+      "atomic_subcodes": [
+        {
+          "sub_id": "tb_mixed_heap_handle_raw_ptr",
+          "category": "memory_refs_slices",
+          "unsafe_class": "raw_ptr_deref",
+          "oracle_coverage": "RUSTC_AND_MIRI",
+          "desc": "Body mixes Vec/Box heap handles with raw pointers, or places Vec/Box behind a raw pointer or data-only context"
+        },
+        {
+          "sub_id": "ty_ref_to_raw_ptr_struct",
+          "category": "memory_refs_slices",
+          "unsafe_class": "raw_ptr_deref",
+          "oracle_coverage": "RUSTC_AND_MIRI",
+          "desc": "Reference, raw pointer, or slice element to a raw-pointer struct outside Tree Borrows isSupportedTbStructTy (flat isSupportedTbStructTy behind &/&mut/*const/*mut is admitted)"
+        },
+        {
+          "sub_id": "ty_nested_ref_or_ref_in_pointee",
+          "category": "memory_refs_slices",
+          "unsafe_class": "none",
+          "oracle_coverage": "RUSTC_AND_MIRI",
+          "desc": "Unmodeled nested reference or reference inside a pointee/aggregate/Option (&mut &T, &mut &mut T, signature &&T, &mut StructWithRef, Option<&mut T> in pointee, [&T; N], Box<&T>)"
+        },
+        {
+          "sub_id": "ty_ptr_to_ptr",
+          "category": "memory_refs_slices",
+          "unsafe_class": "raw_ptr_deref",
+          "oracle_coverage": "RUSTC_AND_MIRI",
+          "desc": "Pointer-to-pointer or reference-to-raw-pointer type (&*const T, &mut *const T, *mut *const T, *const &T, Option<*const T> in pointee)"
+        }
+      ],
       "source_variants": []
     },
     {
@@ -2577,7 +2606,7 @@
     {
       "id": "core_ptr_ops_unmodeled",
       "mir_family": "CoreIntrinsic_StdApi",
-      "variant": "core::ptr::{read, write, copy, swap, slice_from_raw_parts, null, null_mut, non_null::NonNull}",
+      "variant": "Unmodeled core::ptr operations (read_volatile, write_volatile, write_bytes, dangling, drop_in_place, eq, NonNull, raw-ptr comparisons, etc.)",
       "primary_category": "unsafe_ops",
       "secondary_categories": [],
       "status": "FAIL_CLOSED_REFUSED",
@@ -2587,7 +2616,26 @@
       "oracle_coverage": "RUSTC_AND_MIRI",
       "correspondence_tier": "NOT_APPLICABLE",
       "rustc_capture_ref": "trusted/rustc-capture/src/extract/types.rs#ty_in; trusted/rustc-capture/src/extract/calls.rs#terminator",
-      "lean_semantics_ref": "none (pointer ops other than CoreCallOp::{PtrAdd,PtrIsNull,PtrIsAligned,PtrReadUnaligned,PtrWriteUnaligned,PtrCopyNonoverlapping,PtrCopyFromNonoverlapping} and BinOp::Offset)",
+      "lean_semantics_ref": "none (pointer ops outside modeled CoreCallOp::Ptr* and BinOp::Offset)",
+      "atomic_subcodes": [],
+      "source_variants": []
+    },
+    {
+      "id": "core_ptr_unsupported_pointee",
+      "mir_family": "CoreIntrinsic_StdApi",
+      "variant": "Already-modeled core::ptr operation (add/offset/sub/byte_*/read/write/copy/swap/is_null/is_aligned/cast/null/slice_from_raw_parts/len) invoked with an unsupported pointee or target type",
+      "primary_category": "unsafe_ops",
+      "secondary_categories": [
+        "memory_refs_slices"
+      ],
+      "status": "FAIL_CLOSED_REFUSED",
+      "admissible_for_coverage": false,
+      "capture_lean_mismatch": false,
+      "unsafe_class": "raw_ptr_deref",
+      "oracle_coverage": "RUSTC_AND_MIRI",
+      "correspondence_tier": "NOT_APPLICABLE",
+      "rustc_capture_ref": "trusted/rustc-capture/src/extract/calls/core_ops.rs#verify_pointee_v2_layout",
+      "lean_semantics_ref": "trusted/lean/Trusted/MirSemantics/Enum.lean#isSupportedV2PointeeTy",
       "atomic_subcodes": [],
       "source_variants": []
     },

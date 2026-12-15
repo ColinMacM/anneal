@@ -16,7 +16,7 @@ diagnostics never enter Anneal's trusted computing base.
 
 ## Taxonomy and status vocabularies
 
-[`canonical_taxonomy_v1.json`](canonical_taxonomy_v1.json) catalogs 99 MIR
+[`canonical_taxonomy_v1.json`](canonical_taxonomy_v1.json) catalogs the MIR
 constructs and keeps every variant of the gated IR enums in
 `trusted/rustc-capture/src/ir/` and Lean AST inductives under
 `trusted/lean/Trusted/MirAst/` aligned through CI lockstep checks:
@@ -54,9 +54,10 @@ with explicit separation between local, unit, and whole-crate gates:
   nonzero compiler exits still fail closed).
 - **`transitive_admissible`** propagates `unit_level_blockers`, taxonomy version
   mismatches, compiler exit failures, missing or duplicate function indices, and
-  blockers or `unsafe fn` flags along reachable intra-crate callees. Note that
-  Lean Profile v1 checks all bodies in the captured crate, whereas
-  `finalize_crate_report` walks reachable callees per selected function.
+  blockers along reachable intra-crate callees (Profile v2/v3 admits intra-crate
+  `unsafe fn` callees while enforcing call-site safety contracts, whereas Lean
+  Profile v1 checks all bodies in the captured crate and refuses `unsafe fn`
+  callees).
 - **`crate_level_blockers`** records whole-crate gates (such as whole-crate
   `union` items or `unsafe trait` / `unsafe impl` declarations) as crate
   metadata without marking unrelated clean functions inadmissible.
@@ -100,14 +101,14 @@ nightly. Unless `ANNEAL_CORPUS_SCAN_NO_PINNED_FLAGS=1` is set, target crate
 invocations strip `-Cincremental` (so disk-cached incremental queries cannot
 skip dynamic CTFE hooks) and append `-Copt-level=0`, `-Cdebug-assertions=no`,
 `-Coverflow-checks=no`, `-Zmir-preserve-ub`, `-Zmir-opt-level=0`, and
-`-Zthreads=1`. Constants that create or evaluate function pointers or `dyn`
-values (or call `core` APIs whose preconditions invoke `ptr_guaranteed_cmp`) map
-to `ctfe_ambient_location_and_intrinsics`; direct CTFE calls to crate-local
-`#[track_caller] const fn` items and promoted constants inside runtime
-`#[track_caller]` functions are transitively audited rather than refused on
-the attribute alone, while `Location::caller()`, reified `#[track_caller]`
-function pointers, and external non-`core` `#[track_caller]` items remain
-refused.
+`-Zthreads=1`. Constants that evaluate `dyn` values, `VTable`/`TypeId`
+allocations, or `core` APIs whose preconditions invoke `ptr_guaranteed_cmp` map
+to `ctfe_ambient_location_and_intrinsics`; non-`#[track_caller]` function
+pointers, direct CTFE calls to crate-local `#[track_caller] const fn` items, and
+promoted constants inside runtime `#[track_caller]` functions are transitively
+audited rather than refused on the attribute alone, while `Location::caller()`,
+reified `#[track_caller]` function pointers, and external non-`core`
+`#[track_caller]` items remain refused.
 
 - **`ANNEAL_CORPUS_SCAN_OUT`**: output JSON file path or directory (directory
   mode writes `<crate>.<crate_type>[.test]-<hash>.json` keyed by compilation

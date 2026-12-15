@@ -120,7 +120,11 @@ fn taxonomy_and_unsafe_classifier_constants_stay_in_lockstep() {
         InlineAsm,
         TransmutePtrIntCast,
     ];
-    let (mut visited_modeled, mut visited_assumed) = (BTreeSet::new(), false);
+    let expected_assumed: BTreeSet<(UnsafeOpClass, &str)> = BTreeSet::from([
+        (UnsafeOpClass::FfiExternUnsafeFn, "item_unsafe_fn_entry"),
+        (UnsafeOpClass::FfiExternUnsafeFn, "term_call_intra_unsafe_fn_callee"),
+    ]);
+    let (mut visited_modeled, mut visited_assumed) = (BTreeSet::new(), BTreeSet::new());
     for &id in &all_tax {
         for class in all_classes {
             let raw = RawUnsafeOp {
@@ -134,8 +138,10 @@ fn taxonomy_and_unsafe_classifier_constants_stay_in_lockstep() {
                 assert!(c.admissible_for_coverage, "{id} must be admissible");
                 visited_modeled.insert((class, id));
                 UnsafeSupportKind::Modeled
-            } else if (class, id) == (UnsafeOpClass::FfiExternUnsafeFn, "item_unsafe_fn_entry") {
-                visited_assumed = true;
+            } else if expected_assumed.contains(&(class, id)) {
+                let c = reg.constructs.iter().find(|c| c.id == id).unwrap();
+                assert!(c.admissible_for_coverage, "{id} must be admissible");
+                visited_assumed.insert((class, id));
                 UnsafeSupportKind::AssumedContract
             } else {
                 UnsafeSupportKind::Unsupported
@@ -148,7 +154,7 @@ fn taxonomy_and_unsafe_classifier_constants_stay_in_lockstep() {
         }
     }
     assert_eq!(visited_modeled, expected_modeled);
-    assert!(visited_assumed);
+    assert_eq!(visited_assumed, expected_assumed);
 }
 
 #[test]
