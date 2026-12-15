@@ -27,8 +27,8 @@ MIR_AST_UMBRELLA = MIR_AST_DIR.with_suffix(".lean")
 # Explicitly documented benign or fail-closed field defaults in
 # `Trusted/MirAst/Body.lean` and `Trusted/MirAst/Places.lean`. Every other
 # field (including `Program.scope`, `Program.mirProfileVersion`,
-# `Program.pointerWidthBits`, and all `EnumTy.*` fields) must remain
-# default-free.
+# `Program.pointerWidthBits`, `MiriFreezeSpan.*`, `VTableDesc.*`, and all
+# `EnumTy.*` fields) must remain default-free.
 ALLOWED_DEFAULT_FIELDS: dict[tuple[str, str], str] = {
     ("BasicBlock", "cleanup"): "false",
     ("Body", "isUnsafe"): "false",
@@ -36,6 +36,17 @@ ALLOWED_DEFAULT_FIELDS: dict[tuple[str, str], str] = {
     ("Body", "isExternal"): "false",
     ("Body", "abi"): ".rust",
     ("Body", "vtables"): "[]",
+    ("Body", "tbMeta"): "{ localFacts := [] }",
+    ("MiriTypeFacts", "isFreeze"): "true",
+    ("MiriTypeFacts", "isUnpin"): "true",
+    ("MiriTypeFacts", "isUnsafeUnpin"): "true",
+    ("MiriTypeFacts", "freezeSpans"): "[]",
+    ("MiriTypeFacts", "isDynTrait"): "false",
+    ("TbTypeMeta", "localFacts"): "[]",
+    ("TbTypeMeta", "pointeeSizes"): "[]",
+    ("TbTypeMeta", "structFieldFacts"): "[]",
+    ("TbTypeMeta", "implicitWrites"): "true",
+    ("TbTypeMeta", "retagSafeUse"): "true",
     ("Program", "entryDefId"): "0",
     ("Program", "overflowChecks"): "false",
     ("Program", "panicStrategy"): ".unwind",

@@ -189,7 +189,7 @@ impl<'tcx> ExtractedBody<'tcx> {
             if !self.blocks.is_empty() {
                 return Err("external stub body must not contain basic blocks".into());
             }
-            return ir::Body::try_new_external_stub_with_abi_mode_and_vtables(
+            let body = ir::Body::try_new_external_stub_with_abi_mode_and_vtables(
                 self.arg_count,
                 self.is_unsafe,
                 self.local_tys,
@@ -197,8 +197,10 @@ impl<'tcx> ExtractedBody<'tcx> {
                 self.abi,
                 self.aliasing_mode,
                 vtables,
-            )
-            .map(|body| (body, None));
+            )?
+            .with_tb_local_facts(self.tb_local_facts)?
+            .with_tb_struct_field_facts(self.tb_struct_field_facts)?;
+            return Ok((body, None));
         }
         let fn_ptr_body_indices = self
             .fn_ptr_refs
@@ -493,6 +495,14 @@ pub(crate) fn extract_stub_body_with_aliasing<'tcx>(
         Ok::<_, String>((ret_ty, local_tys))
     })?;
     let _ = ret_ty;
+    let (tb_local_facts, tb_struct_field_facts) = tb_meta::extract_stub_tb_local_facts(
+        tcx,
+        TypingEnv::fully_monomorphized(),
+        signature.output(),
+        signature.inputs(),
+        &local_tys,
+        aliasing_mode,
+    )?;
     let arg_count = signature.inputs().len();
     let identity = item_identity(tcx, def.to_def_id());
     let extracted = ExtractedBody {
@@ -509,8 +519,8 @@ pub(crate) fn extract_stub_body_with_aliasing<'tcx>(
         callees: BTreeSet::new(),
         ffi_export: None,
         aliasing_mode,
-        tb_local_facts: Vec::new(),
-        tb_struct_field_facts: Vec::new(),
+        tb_local_facts,
+        tb_struct_field_facts,
     };
     let _ = extracted.clone().resolve(&BTreeMap::new(), &[])?;
     let mut dyn_info = BodyDynInfo::default();

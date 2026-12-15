@@ -1597,6 +1597,30 @@ fn vtable_desc_at(tys: &TyDefs, vt: &ir::VTableDesc, indent: usize) -> String {
     )
 }
 
+fn render_tb_facts(f: &ir::TbLocalFacts) -> String {
+    let spans_lit = list(&f.freeze_spans, |sp| {
+        format!("{{ offset := {}, size := {}, frozen := {} }}", sp.offset, sp.size, sp.frozen)
+    });
+    format!(
+        "{{ isFreeze := {}, isUnpin := {}, isUnsafeUnpin := {}, \
+         freezeSpans := {spans_lit}, isDynTrait := {} }}",
+        f.is_freeze, f.is_unpin, f.is_unsafe_unpin, f.is_dyn_trait
+    )
+}
+
+fn render_tb_type_meta(body: &ir::Body) -> String {
+    let facts_list =
+        list(body.tb_local_facts(), |(lid, f)| format!("({lid}, {})", render_tb_facts(f)));
+    if body.tb_struct_field_facts().is_empty() {
+        format!("{{ localFacts := {facts_list} }}")
+    } else {
+        let sff_list = list(body.tb_struct_field_facts(), |((sid, fi), f)| {
+            format!("(({sid}, {fi}), {})", render_tb_facts(f))
+        });
+        format!("{{ localFacts := {facts_list}, structFieldFacts := {sff_list} }}")
+    }
+}
+
 fn body_record(tys: &TyDefs, body: &ir::Body, indent: usize, basic_blocks: &str) -> String {
     let field_col = indent + 2;
     let field_pad = " ".repeat(field_col);
@@ -1609,6 +1633,12 @@ fn body_record(tys: &TyDefs, body: &ir::Body, indent: usize, basic_blocks: &str)
             list_pretty(body.vtables(), field_col, |vt, i| vtable_desc_at(tys, vt, i))
         )
     };
+    let tb_meta_field =
+        if body.tb_local_facts().is_empty() && body.tb_struct_field_facts().is_empty() {
+            String::new()
+        } else {
+            format!(",\n{field_pad}tbMeta := {}", render_tb_type_meta(body))
+        };
     format!(
         "{{\n\
          {field_pad}argumentCount := {},\n\
@@ -1617,7 +1647,7 @@ fn body_record(tys: &TyDefs, body: &ir::Body, indent: usize, basic_blocks: &str)
          {field_pad}basicBlocks := {basic_blocks},\n\
          {field_pad}identity := {},\n\
          {field_pad}isExternal := {},\n\
-         {field_pad}abi := {}{vtables_field}\n\
+         {field_pad}abi := {}{vtables_field}{tb_meta_field}\n\
          {close_pad}}}",
         body.arg_count(),
         body.is_unsafe(),
@@ -1698,36 +1728,12 @@ const ENTRY_DEF_ID: u32 = 0;
 /// `Captured.bodies_chunk_<k>` slices combined with a balanced
 /// `_root_.List.append` tree so elaboration recursion depth stays bounded on
 /// multi-hundred- and multi-thousand-function crates.
-fn render_tb_facts(f: &ir::TbLocalFacts) -> String {
-    let spans_lit = list(&f.freeze_spans, |sp| {
-        format!("{{ offset := {}, size := {}, frozen := {} }}", sp.offset, sp.size, sp.frozen)
-    });
-    format!(
-        "{{ isFreeze := {}, isUnpin := {}, isUnsafeUnpin := {}, \
-         freezeSpans := {spans_lit}, isDynTrait := {} }}",
-        f.is_freeze, f.is_unpin, f.is_unsafe_unpin, f.is_dyn_trait
-    )
-}
-
 fn render_tb_program_meta_def(bodies: &[ir::Body]) -> String {
     let entries: Vec<String> = bodies
         .iter()
         .enumerate()
         .filter(|(_, b)| !b.tb_local_facts().is_empty() || !b.tb_struct_field_facts().is_empty())
-        .map(|(def_id, b)| {
-            let facts_list =
-                list(b.tb_local_facts(), |(lid, f)| format!("({lid}, {})", render_tb_facts(f)));
-            if b.tb_struct_field_facts().is_empty() {
-                format!("({def_id}, {{ localFacts := {facts_list} }})")
-            } else {
-                let sff_list = list(b.tb_struct_field_facts(), |((sid, fi), f)| {
-                    format!("(({sid}, {fi}), {})", render_tb_facts(f))
-                });
-                format!(
-                    "({def_id}, {{ localFacts := {facts_list}, structFieldFacts := {sff_list} }})"
-                )
-            }
-        })
+        .map(|(def_id, b)| format!("({def_id}, {})", render_tb_type_meta(b)))
         .collect();
     let body_meta_expr = list(&entries, Clone::clone);
     format!(

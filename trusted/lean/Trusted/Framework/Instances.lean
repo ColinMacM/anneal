@@ -353,10 +353,11 @@ noncomputable def ValidMirReturnValTbWith (retMeta : TbTypeMeta) (body : Body)
       true
   | none => False
 
-/-- Zero-meta return value validity predicate used by `MirProfileV3Tb`. -/
+/-- Return value validity predicate used by `MirProfileV3Tb`, reading
+per-body Tree Borrows type metadata directly from `body.tbMeta`. -/
 noncomputable def ValidMirReturnValTb (body : Body) (ret : Val)
     (mem : CallerMemory) : Prop :=
-  ValidMirReturnValTbWith { localFacts := [] } body ret mem
+  ValidMirReturnValTbWith body.tbMeta body ret mem
 
 /-- Per-body semantic gaps required by Profile v3 Tree Borrows
 (`mir_profile_v3_tb`): assumes single-threaded caller/callee memory isolation
@@ -398,15 +399,17 @@ def mirProfileV3ClaimShapeGaps : ClaimShape → List DisclosedGap
   | .termination => [.panicRuntimeAbstraction "mir_profile_v3_tb"]
   | _ => []
 
-/-- Default zero-meta Profile v3 Tree Borrows `ExecutionModel` used by
-`mirEnvelopeModel` when `p.mirProfileVersion = 3`. Uses zero-meta
-`ValidEntryArgsTb`, `ValidMirReturnValTb`, and `{ bodyMeta := [] }`
-consistently across entry, step, and return semantics under
+/-- Profile v3 Tree Borrows `ExecutionModel` used by `mirEnvelopeModel` when
+`p.mirProfileVersion = 3`. Reads per-body Tree Borrows type metadata directly
+from `Body.tbMeta` consistently across entry (`ValidEntryArgsTb`), small-step
+execution (`lookupBodyTbMeta` falling back to `body.tbMeta` when
+`progMeta = { bodyMeta := [] }`), and return (`ValidMirReturnValTb`) under
 `OracleGrade.unbridged "mir_profile_v3_tb"` until async Pass-2 `lean-miri`
-Tree Borrows correspondence and per-body `ExecutionModel` metadata land.
-Callers with non-empty `TbProgramMeta` / `TbTypeMeta` use
-`ValidEntryArgsTbWith`, `ValidMirReturnValTbWith`, `WellFormedTbWith`,
-`BehaviorTbWith`, `DivergesTbWith`, and `ReachesResultTbWith` directly. -/
+Tree Borrows correspondence lands. Callers needing ad-hoc metadata overrides
+without rewriting `Body.tbMeta` can still use `ValidEntryArgsTbWith`,
+`ValidMirReturnValTbWith`, `WellFormedTbWith`, `BehaviorTbWith`,
+`DivergesTbWith`, `ReachesResultTbWith`, and `CallSiteSafetyTbWith`
+directly. -/
 @[reducible] noncomputable def MirProfileV3Tb :
     ExecutionModel Program Body MirSignature Query Val CallerMemory :=
   mkMirExecutionModel

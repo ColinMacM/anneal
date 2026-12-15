@@ -2407,11 +2407,20 @@ fn tree_borrows_v3_unsafecell_ops_and_tb_local_facts() {
     .unwrap();
     let rendered_v3 = crate::lean::render(&prog_v3);
     assert!(rendered_v3.contains("public import Trusted.MirSemantics.State"), "{rendered_v3}");
+    let body0_section = rendered_v3
+        .split("def program :")
+        .next()
+        .expect("body_0 section before program");
+    assert!(
+        body0_section.contains("tbMeta := { localFacts := [(1, { isFreeze := false,"),
+        "{body0_section}"
+    );
     assert!(rendered_v3.contains("def tbProgramMeta : Trusted.MirSemantics.TbProgramMeta :="), "{rendered_v3}");
     assert!(rendered_v3.contains("isFreeze := false"), "{rendered_v3}");
     assert!(rendered_v3.contains("CoreCallOp.unsafeCellGet"), "{rendered_v3}");
 
-    // Profile v2 rendering stays free of State import and tbProgramMeta.
+    // Profile v2 rendering stays free of State import, Body.tbMeta, and
+    // tbProgramMeta.
     let prog_v2 = Program::try_new_with_aliasing_mode(
         Scope::SelectedUnit {
             roots: BTreeSet::from(["test::v2_plain".into()]),
@@ -2426,6 +2435,7 @@ fn tree_borrows_v3_unsafecell_ops_and_tb_local_facts() {
     .unwrap();
     let rendered_v2 = crate::lean::render(&prog_v2);
     assert!(!rendered_v2.contains("Trusted.MirSemantics.State"), "{rendered_v2}");
+    assert!(!rendered_v2.contains("tbMeta :="), "{rendered_v2}");
     assert!(!rendered_v2.contains("tbProgramMeta"), "{rendered_v2}");
 
     // Cell::get also requires TreeBorrowsV3.
@@ -2842,4 +2852,142 @@ fn profile_v2_reify_fn_ptr_unsafe_cast_const_and_call_indirect_validation() {
         .unwrap_err();
         assert!(err.contains("unwinding foreign ABI"), "{err}");
     }
+}
+
+#[test]
+fn tree_borrows_v3_body_tb_meta_emission_positive_and_negative() {
+    let u32_ty = Ty::Int(IntTy { width: IntWidth::I32, signed: false });
+    let pair_ty = Ty::Struct(
+        StructTy::try_new_synthetic(
+            "anneal:adt:v1:test::MixedPair".into(),
+            8,
+            2,
+            vec![0, 4],
+            vec![u32_ty.clone(), u32_ty.clone()],
+        )
+        .unwrap(),
+    );
+    let ref_pair = Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(pair_ty) };
+    let ref_u32 = Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(u32_ty.clone()) };
+    let span_facts = crate::ir::TbLocalFacts {
+        is_freeze: false,
+        is_unpin: true,
+        is_unsafe_unpin: true,
+        freeze_spans: vec![
+            crate::ir::TbFreezeSpan { offset: 0, size: 4, frozen: true },
+            crate::ir::TbFreezeSpan { offset: 4, size: 4, frozen: false },
+        ],
+        is_dyn_trait: false,
+    };
+    let cell_facts = crate::ir::TbLocalFacts {
+        is_freeze: false,
+        is_unpin: true,
+        is_unsafe_unpin: true,
+        freeze_spans: Vec::new(),
+        is_dyn_trait: false,
+    };
+    let non_freeze_body = Body::try_new_with_mode(
+        1,
+        false,
+        vec![u32_ty.clone(), ref_pair],
+        vec![Block {
+            statements: vec![Statement::Assign {
+                local: 0,
+                value: Rvalue::Use {
+                    operand: Operand::CopyPlace {
+                        place: Place {
+                            local: 1,
+                            projection: vec![
+                                PlaceElem::Deref,
+                                PlaceElem::Field { index: 0, ty: u32_ty.clone() },
+                            ],
+                        },
+                    },
+                    with_retag: false,
+                },
+            }],
+            terminator: Terminator::Ret,
+            cleanup: false,
+        }],
+        "test::tb_meta_non_freeze".into(),
+        BTreeSet::new(),
+        AbiKind::Rust,
+        AliasingMode::TreeBorrowsV3,
+    )
+    .unwrap()
+    .with_tb_local_facts(vec![(1, span_facts)])
+    .unwrap()
+    .with_tb_struct_field_facts(vec![((7, 1), cell_facts)])
+    .unwrap();
+
+    let freeze_body = Body::try_new_with_mode(
+        1,
+        false,
+        vec![u32_ty.clone(), ref_u32],
+        vec![Block {
+            statements: vec![Statement::Assign {
+                local: 0,
+                value: Rvalue::Use {
+                    operand: Operand::CopyPlace {
+                        place: Place {
+                            local: 1,
+                            projection: vec![PlaceElem::Deref],
+                        },
+                    },
+                    with_retag: false,
+                },
+            }],
+            terminator: Terminator::Ret,
+            cleanup: false,
+        }],
+        "test::tb_meta_freeze".into(),
+        BTreeSet::new(),
+        AbiKind::Rust,
+        AliasingMode::TreeBorrowsV3,
+    )
+    .unwrap();
+
+    let prog = Program::try_new_with_aliasing_mode(
+        Scope::SelectedUnit {
+            roots: BTreeSet::from(["test::tb_meta_non_freeze".into(), "test::tb_meta_freeze".into()]),
+            instantiations: BTreeSet::new(),
+        },
+        false,
+        PanicStrategy::Abort,
+        false,
+        AliasingMode::TreeBorrowsV3,
+        vec![non_freeze_body, freeze_body],
+    )
+    .unwrap();
+
+    let rendered = crate::lean::render(&prog);
+    let body0_start = rendered.find("def body_0 : Trusted.MirAst.Body :=").expect("body_0");
+    let body1_start = rendered.find("def body_1 : Trusted.MirAst.Body :=").expect("body_1");
+    let prog_start = rendered.find("def program : Trusted.MirAst.Program :=").expect("program");
+    let body0 = &rendered[body0_start..body1_start];
+    let body1 = &rendered[body1_start..prog_start];
+
+    // Positive: `!Freeze` body embeds `tbMeta` directly on `Body` with both
+    // `localFacts` (including per-byte `freezeSpans`) and `structFieldFacts`.
+    assert!(body0.contains("tbMeta := { localFacts := [(1, { isFreeze := false,"), "{body0}");
+    assert!(
+        body0.contains(
+            "freezeSpans := [{ offset := 0, size := 4, frozen := true }, \
+             { offset := 4, size := 4, frozen := false }]"
+        ),
+        "{body0}"
+    );
+    assert!(body0.contains("structFieldFacts := [((7, 1), { isFreeze := false,"), "{body0}");
+
+    // Negative: ordinary `Freeze` body omits `tbMeta` (using default
+    // `{ localFacts := [] }`).
+    assert!(!body1.contains("tbMeta :="), "{body1}");
+
+    // Sharded capture emits `Body.tbMeta` inside `Captured.Shard_000` while
+    // importing only `Trusted.MirAst`.
+    let shard = crate::lean::render_shard_module(0, prog.bodies());
+    assert!(shard.contains("public import Trusted.MirAst\n"), "{shard}");
+    assert!(!shard.contains("Trusted.MirSemantics.State"), "{shard}");
+    assert!(shard.contains("tbMeta := { localFacts := [(1, { isFreeze := false,"), "{shard}");
+    assert!(shard.contains("structFieldFacts := [((7, 1), { isFreeze := false,"), "{shard}");
 }

@@ -423,7 +423,7 @@ noncomputable def evalStepTbWith (p : Program) (progMeta : TbProgramMeta)
       match getElem? body.basicBlocks f.frame.blockIdx with
       | Option.none => .fault .unsupported
       | Option.some bb =>
-        let bMeta := lookupBodyTbMeta f.frame.defId progMeta.bodyMeta
+        let bMeta := lookupBodyTbMeta f.frame.defId body.tbMeta progMeta.bodyMeta
         match getElem? bb.statements f.frame.stmtIdx with
         | Option.some stmt => evalStatementTb bMeta body f rest s stmt
         | Option.none =>

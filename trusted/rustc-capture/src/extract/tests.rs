@@ -2955,3 +2955,148 @@ pub fn match_single_zst<'a>(e: SingleZstLt<'a>) -> u8 {
         },
     );
 }
+
+#[test]
+fn tree_borrows_v3_body_tb_meta_extract_and_render_positive_and_negative() {
+    let src = r#"
+use std::cell::UnsafeCell;
+
+pub fn uc_write(c: &UnsafeCell<u32>, v: u32) -> u32 {
+    unsafe {
+        *c.get() = v;
+        *c.get()
+    }
+}
+
+pub fn mixed_write(p: &(u32, UnsafeCell<u32>), v: u32) -> u32 {
+    unsafe {
+        *p.1.get() = v;
+        p.0.wrapping_add(*p.1.get())
+    }
+}
+
+pub fn freeze_read(x: &u32) -> u32 {
+    *x
+}
+
+pub fn uc_stub(c: &UnsafeCell<u32>) -> u32 {
+    unsafe { *c.get() }
+}
+"#;
+    crate::family::lower::tests::run_unit_tcx_with(
+        "tb_meta_body_emit",
+        src,
+        |opts| {
+            opts.cg.panic = Some(rustc_target::spec::PanicStrategy::Abort);
+            opts.unstable_opts.mir_preserve_ub = true;
+            opts.unstable_opts.mir_opt_level = Some(0);
+        },
+        |tcx| {
+            let find_def = |name: &str| {
+                tcx.hir_crate_items(())
+                    .definitions()
+                    .find(|d| tcx.def_path_str(d.to_def_id()) == name)
+                    .unwrap_or_else(|| panic!("missing fn {name}"))
+            };
+
+            let mut bodies = Vec::new();
+            for name in ["uc_write", "mixed_write", "freeze_read"] {
+                let def = find_def(name);
+                let mir_body = tcx.mir_drops_elaborated_and_const_checked(def).borrow();
+                let (extracted, _) = super::extract_body_with_aliasing(
+                    tcx,
+                    def,
+                    &mir_body,
+                    crate::capture::FeaturePolicy::Normal(&[]),
+                    false,
+                    crate::ir::AliasingMode::TreeBorrowsV3,
+                )
+                .unwrap_or_else(|err| panic!("{name} v3 extract failed: {err}"));
+                let (body, _) = extracted.resolve(&std::collections::BTreeMap::new(), &[]).unwrap();
+                bodies.push(body);
+            }
+
+            let (stub_extracted, _) = super::extract_stub_body_with_aliasing(
+                tcx,
+                find_def("uc_stub"),
+                crate::capture::FeaturePolicy::Normal(&[]),
+                crate::ir::AliasingMode::TreeBorrowsV3,
+            )
+            .expect("uc_stub extract");
+            let (stub_body, _) =
+                stub_extracted.resolve(&std::collections::BTreeMap::new(), &[]).unwrap();
+            bodies.push(stub_body);
+
+            let roots = bodies.iter().map(|b| b.identity().to_owned()).collect();
+            let prog = crate::ir::Program::try_new_with_aliasing_mode(
+                crate::ir::Scope::SelectedUnit {
+                    roots,
+                    instantiations: std::collections::BTreeSet::new(),
+                },
+                false,
+                crate::ir::PanicStrategy::Abort,
+                false,
+                crate::ir::AliasingMode::TreeBorrowsV3,
+                bodies,
+            )
+            .unwrap();
+            let lean = crate::lean::render(&prog);
+            let b0 = lean.find("def body_0 : Trusted.MirAst.Body :=").unwrap();
+            let b1 = lean.find("def body_1 : Trusted.MirAst.Body :=").unwrap();
+            let b2 = lean.find("def body_2 : Trusted.MirAst.Body :=").unwrap();
+            let b3 = lean.find("def body_3 : Trusted.MirAst.Body :=").unwrap();
+            let prog_pos = lean.find("def program : Trusted.MirAst.Program :=").unwrap();
+
+            // Positive: `&UnsafeCell<u32>` body emits `Body.tbMeta` with
+            // `isFreeze := false`.
+            let uc_body = &lean[b0..b1];
+            assert!(
+                uc_body.contains("tbMeta := { localFacts := [(1, { isFreeze := false,"),
+                "{uc_body}"
+            );
+
+            // Positive: `&(u32, UnsafeCell<u32>)` body emits exact per-byte
+            // `freezeSpans`.
+            let mixed_body = &lean[b1..b2];
+            assert!(
+                mixed_body.contains("tbMeta := { localFacts := [(1, { isFreeze := false,"),
+                "{mixed_body}"
+            );
+            assert!(
+                mixed_body.contains(
+                    "freezeSpans := [{ offset := 0, size := 4, frozen := true }, \
+                     { offset := 4, size := 4, frozen := false }]"
+                ),
+                "{mixed_body}"
+            );
+
+            // Negative: ordinary `Freeze` `&u32` body omits `tbMeta`.
+            let freeze_body = &lean[b2..b3];
+            assert!(!freeze_body.contains("tbMeta :="), "{freeze_body}");
+
+            // Positive: external stub taking `&UnsafeCell<u32>` also emits
+            // `Body.tbMeta`.
+            let stub_rendered = &lean[b3..prog_pos];
+            assert!(
+                stub_rendered.contains("tbMeta := { localFacts := [(1, { isFreeze := false,"),
+                "{stub_rendered}"
+            );
+
+            // Negative: Profile v2 (`NoAliasingV2`) refuses `uc_write`.
+            let uc_def = find_def("uc_write");
+            let uc_mir = tcx.mir_drops_elaborated_and_const_checked(uc_def).borrow();
+            assert!(
+                super::extract_body_with_aliasing(
+                    tcx,
+                    uc_def,
+                    &uc_mir,
+                    crate::capture::FeaturePolicy::Normal(&[]),
+                    false,
+                    crate::ir::AliasingMode::NoAliasingV2,
+                )
+                .is_err(),
+                "expected Profile v2 to refuse UnsafeCell"
+            );
+        },
+    );
+}

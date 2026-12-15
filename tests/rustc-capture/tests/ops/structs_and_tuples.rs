@@ -925,6 +925,10 @@ pub fn zc_wrap_write(w: &ZcCellWrap, v: u32) -> u32 {
         *w.0.get()
     }
 }
+
+pub fn freeze_read_only(x: &u32) -> u32 {
+    *x
+}
 "#;
     let good = Capture::new(src);
     let mut cmd = good.command();
@@ -938,6 +942,7 @@ pub fn zc_wrap_write(w: &ZcCellWrap, v: u32) -> u32 {
         "slice_cells_write",
         "cell_roundtrip",
         "zc_wrap_write",
+        "freeze_read_only",
     ] {
         cmd.arg(format!("--select={name}"));
     }
@@ -1009,6 +1014,44 @@ pub fn zc_wrap_write(w: &ZcCellWrap, v: u32) -> u32 {
     assert!(lean_text.contains("def tbProgramMeta : Trusted.MirSemantics.TbProgramMeta :="));
     assert!(lean_text.contains("CoreCallOp.unsafeCellGet"));
     assert!(lean_text.contains("CoreCallOp.cellReplace"));
+
+    // Verify `Body.tbMeta` is emitted directly on `!Freeze` captured bodies
+    // (and omitted on ordinary `Freeze` bodies).
+    let body_idx_of = |name: &str| {
+        bodies
+            .iter()
+            .position(|b| b["identity"].as_str().unwrap_or("").ends_with(&format!("::{name}")))
+            .unwrap_or_else(|| panic!("missing body index for {name}"))
+    };
+    let body_lean_slice = |idx: usize| -> &str {
+        let header = format!("def body_{idx} : Trusted.MirAst.Body :=");
+        let start = lean_text.find(&header).unwrap_or_else(|| panic!("missing {header}"));
+        let rest = &lean_text[start + header.len()..];
+        let end_rel = rest
+            .find("\ndef body_")
+            .or_else(|| rest.find("\ndef program :"))
+            .unwrap_or(rest.len());
+        &lean_text[start..start + header.len() + end_rel]
+    };
+    let uc_body_lean = body_lean_slice(body_idx_of("uc_write_shared"));
+    assert!(
+        uc_body_lean.contains("tbMeta := { localFacts := [(1, { isFreeze := false,"),
+        "expected Body.tbMeta on uc_write_shared:\n{uc_body_lean}"
+    );
+    let mixed_body_lean = body_lean_slice(body_idx_of("mixed_write"));
+    assert!(
+        mixed_body_lean.contains("tbMeta := { localFacts := [(1, { isFreeze := false,")
+            && mixed_body_lean.contains(
+                "freezeSpans := [{ offset := 0, size := 4, frozen := true }, \
+                 { offset := 4, size := 4, frozen := false }]"
+            ),
+        "expected Body.tbMeta with freezeSpans on mixed_write:\n{mixed_body_lean}"
+    );
+    let freeze_body_lean = body_lean_slice(body_idx_of("freeze_read_only"));
+    assert!(
+        !freeze_body_lean.contains("tbMeta :="),
+        "expected Freeze body to omit Body.tbMeta:\n{freeze_body_lean}"
+    );
 
     // Fail-closed negative capture checks under `--experimental-tree-borrows`:
     // 1. Composite local holding `&UnsafeCell<u32>` is refused until per-field

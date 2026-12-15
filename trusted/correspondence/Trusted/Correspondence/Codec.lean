@@ -158,6 +158,7 @@ structure RefBody where
   isExternal : Bool := false
   abi : AbiKind := .rust
   vtables : List RefVTableDesc := []
+  tbMeta : TbTypeMeta := { localFacts := [] }
 
 /-- Reference program with a single-source deduplicated `types : List MirTy`
 table indexed by `TyId`.
@@ -522,7 +523,8 @@ noncomputable def encodeBody (ts : List MirTy) (b : Body) : RefBody :=
    b.identity,
    b.isExternal,
    b.abi,
-   b.vtables.map (encodeVTableDesc ts)⟩
+   b.vtables.map (encodeVTableDesc ts),
+   b.tbMeta⟩
 
 /-- Total encoder from `Program` to `RefProg`. -/
 noncomputable def encodeProg (p : Program) : RefProg :=
@@ -703,7 +705,7 @@ noncomputable def decodeBody (ts : List MirTy) (b : RefBody) : Option Body :=
       mapOption (decodeVTableDesc ts) b.vtables with
   | some locals, some bbs, some vts =>
     some ⟨b.argumentCount, locals, bbs, b.isUnsafe, b.identity,
-      b.isExternal, b.abi, vts⟩
+      b.isExternal, b.abi, vts, b.tbMeta⟩
   | _, _, _ => none
 
 /-- Total decoder inverting `encodeProg` (`∀ p, decodeProg (encodeProg p) =

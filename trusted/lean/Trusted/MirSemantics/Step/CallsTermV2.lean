@@ -2188,7 +2188,7 @@ noncomputable def evalCallTb (progMeta : TbProgramMeta) (p : Program)
                 | Option.some .dead => .fault .undefined
                 | Option.some _ =>
                   let argVals := argValues typedArgs
-                  let calleeMeta := lookupBodyTbMeta callee progMeta.bodyMeta
+                  let calleeMeta := lookupBodyTbMeta callee calleeBody.tbMeta progMeta.bodyMeta
                   if !typedArgsMatchV2 typedArgs paramTys ||
                       !checkArgsMatchV2 argVals paramTys then .fault .unsupported
                   else if !entryRefsValidTb calleeMeta st1.mem 1 paramTys argVals p.vtables ||
@@ -2307,7 +2307,7 @@ noncomputable def evalVtableCallTb (progMeta : TbProgramMeta) (p : Program)
                                     let calleeTypedArgs := (calleeRecvTy, .ptr recvPtr) :: restTypedArgs
                                     let calleeArgVals := .ptr recvPtr :: restArgVals
                                     let calleeArgTags := recvTag :: restArgTags
-                                    let calleeMeta := lookupBodyTbMeta entry.callee progMeta.bodyMeta
+                                    let calleeMeta := lookupBodyTbMeta entry.callee calleeBody.tbMeta progMeta.bodyMeta
                                     if !Nat.beq calleeBody.argumentCount (restArgVals.length + 1) ||
                                         !typedArgsMatchV2 calleeTypedArgs calleeParamTys ||
                                         !checkArgsMatchV2 calleeArgVals calleeParamTys then
@@ -2425,7 +2425,7 @@ noncomputable def evalCallIndirectTb (progMeta : TbProgramMeta) (p : Program)
                             | .error k => .fault k
                             | .ok () =>
                               let argVals := argValues typedArgs
-                              let calleeMeta := lookupBodyTbMeta callee progMeta.bodyMeta
+                              let calleeMeta := lookupBodyTbMeta callee calleeBody.tbMeta progMeta.bodyMeta
                               if !checkArgsMatchV2 argVals paramTys then
                                 .fault .unsupported
                               else if !entryRefsValidTb calleeMeta st1.mem 1 paramTys argVals p.vtables ||
@@ -2495,7 +2495,7 @@ noncomputable def evalReturnToCallerTb (progMeta : TbProgramMeta) (p : Program)
       match tbExitFrameAndClean st1 f.frameId f.frame.locals with
       | .error k => .fault k
       | .ok st2 =>
-        let retMeta := lookupBodyTbMeta f.frame.defId progMeta.bodyMeta
+        let retMeta := lookupBodyTbMeta f.frame.defId body.tbMeta progMeta.bodyMeta
         if !entryRefsValidTb retMeta st2.mem 0 [retTy] [retVal] p.vtables ||
             !spansPairwiseDisjoint (tbEntryValueSpans retMeta st2.mem 0 [retTy] [retVal] p.vtables) then
           .fault .undefined

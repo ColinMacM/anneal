@@ -3246,7 +3246,7 @@ noncomputable def nonAtomicCoreOpAccessesTb (vtables : List VTableDesc)
 noncomputable def stepAccessesV3Tb (p : Program) (progMeta : TbProgramMeta)
     (body : Body) (f : FrameTb) (rest : List FrameTb) (st : StateTb) :
     Except FaultKind (List MemAccess × List TbMemAccess) :=
-  let bMeta := lookupBodyTbMeta f.frame.defId progMeta.bodyMeta
+  let bMeta := lookupBodyTbMeta f.frame.defId body.tbMeta progMeta.bodyMeta
   match Trusted.MirSemantics.getElem? body.basicBlocks f.frame.blockIdx with
   | none => .error .unsupported
   | some bb =>
@@ -3390,7 +3390,7 @@ noncomputable def stepAccessesV3Tb (p : Program) (progMeta : TbProgramMeta)
             | some calleeBody, .ok (typedArgs, _, _, _, _) =>
               let paramTys :=
                 (calleeBody.locals.drop 1).take calleeBody.argumentCount
-              let calleeMeta := lookupBodyTbMeta callee progMeta.bodyMeta
+              let calleeMeta := lookupBodyTbMeta callee calleeBody.tbMeta progMeta.bodyMeta
               tbRetagParamsAccesses p.vtables calleeMeta 1 paramTys
                 (argValues typedArgs)
             | _, _ => []
@@ -3420,7 +3420,7 @@ noncomputable def stepAccessesV3Tb (p : Program) (progMeta : TbProgramMeta)
                       (calleeBody.locals.drop 1).take
                         calleeBody.argumentCount
                     let calleeMeta :=
-                      lookupBodyTbMeta entry.callee progMeta.bodyMeta
+                      lookupBodyTbMeta entry.callee calleeBody.tbMeta progMeta.bodyMeta
                     let calleeArgs := .ptr recvPtr :: argValues restT
                     tbRetagParamsAccesses p.vtables calleeMeta 1 paramTys
                       calleeArgs
@@ -3452,7 +3452,7 @@ noncomputable def stepAccessesV3Tb (p : Program) (progMeta : TbProgramMeta)
                   let paramTys :=
                     (calleeBody.locals.drop 1).take calleeBody.argumentCount
                   let calleeMeta :=
-                    lookupBodyTbMeta callee progMeta.bodyMeta
+                    lookupBodyTbMeta callee calleeBody.tbMeta progMeta.bodyMeta
                   tbRetagParamsAccesses p.vtables calleeMeta 1 paramTys
                     (argValues typedArgs)
                 | _, _ => []

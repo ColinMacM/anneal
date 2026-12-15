@@ -101,22 +101,10 @@ inductive MiriRetagMode where
   | fnEntry
   | raw
 
-/-- Per-range freeze interval relative to a reborrowed pointee base `[0, size)`
-for precise `UnsafeCell` / `&dyn Tr` layout maps (`RetagPipeline.lean:185-197`).
--/
-structure MiriFreezeSpan where
-  offset : Nat
-  size : Nat
-  frozen : Bool
-
-/-- Pointee type facts governing Tree Borrows retagging
-(`RetagPolicy.lean:28-38`, `RetagPipeline.lean:146-153`). -/
-structure MiriTypeFacts where
-  isFreeze : Bool := true
-  isUnpin : Bool := true
-  isUnsafeUnpin : Bool := true
-  freezeSpans : List MiriFreezeSpan := []
-  isDynTrait : Bool := false
+-- Re-export `MiriFreezeSpan` and `MiriTypeFacts` (defined in
+-- `Trusted.MirAst.Body` so `Body.tbMeta` carries Tree Borrows type metadata
+-- directly inside `Trusted.MirAst`) under `Trusted.MirSemantics`.
+export Trusted.MirAst (MiriFreezeSpan MiriTypeFacts)
 
 /-- Miri `ChildrenVisitMode` (`Traversal.lean:17-20`). -/
 inductive MiriVisitMode where

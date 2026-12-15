@@ -1229,9 +1229,10 @@ noncomputable def ValidEntryArgsTbWith (entryMeta : TbTypeMeta)
   else
     ownedTreeOkWithVTablesV2 body.vtables tbEntryMem paramTys q.args = true
 
-/-- Zero-meta entry domain predicate used by `MirProfileV3Tb`. -/
+/-- Entry domain predicate used by `MirProfileV3Tb`, reading per-body Tree
+Borrows type metadata directly from `body.tbMeta`. -/
 noncomputable def ValidEntryArgsTb (body : Body) (q : Query) : Prop :=
-  ValidEntryArgsTbWith { localFacts := [] } body q
+  ValidEntryArgsTbWith body.tbMeta body q
 
 /-- Call-site safety-precondition discharge obligation for Profile v3 Tree
 Borrows (`MirProfileV3Tb`): whenever a reachable step `s → s'` from `(p, q)`

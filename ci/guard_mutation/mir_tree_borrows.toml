@@ -101,11 +101,11 @@ target_file = "trusted/lean/Trusted/MirSemantics/State.lean"
 target_module = "Trusted/MirSemantics/State"
 description = "initStateTbWith rejects invalid entry references as UB"
 anchor = """
-          let entryMeta := lookupBodyTbMeta p.entryDefId progMeta.bodyMeta
+          let entryMeta := lookupBodyTbMeta p.entryDefId body.tbMeta progMeta.bodyMeta
           if !entryRefsValidTb entryMeta tbEntryMem 1 paramTys q.args p.vtables then
             .error .undefined"""
 replacement = """
-          let entryMeta := lookupBodyTbMeta p.entryDefId progMeta.bodyMeta
+          let entryMeta := lookupBodyTbMeta p.entryDefId body.tbMeta progMeta.bodyMeta
           if false then
             .error .undefined"""
 fixture_module = "TreeBorrowsExecRefutations"

@@ -58,7 +58,10 @@ private def isZeroBody (b : Body) : Bool :=
     , isUnsafe := false
     , identity := _
     , isExternal := false
-    , abi := .rust, vtables := [] } => k == BitVec.ofNat 128 0
+    , abi := .rust, vtables := []
+    , tbMeta := { localFacts := [], pointeeSizes := [], structFieldFacts := []
+                , implicitWrites := true, retagSafeUse := true } } =>
+      k == BitVec.ofNat 128 0
   | _ => false
 
 private noncomputable def allZeroBodiesAdm (p : Program) (bs : List Body) : Bool :=

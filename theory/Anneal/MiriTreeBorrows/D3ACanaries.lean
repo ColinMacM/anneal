@@ -781,9 +781,30 @@ slice to `*mut u8` and writing through it traps `.fault .undefined`. -/
       ]
     }] }
 
+/-- Runs a program from an explicit initial state `s0`. Elaborator-side `rfl`
+re-evaluates the unnormalized output of `initStateTbWith` at every later step,
+so resuming from a normalized literal `s0` keeps runs that cross a call or a
+slice split cheap to check. -/
+private theorem runProgramTbWith_of_init (p : Program)
+    (progMeta : TbProgramMeta) (q : Query) (fuel : Nat) (s0 : StateTb)
+    (r : StepResult StateTb TerminalOut)
+    (hInit : initStateTbWith p progMeta q = .ok s0)
+    (hRun : runStepsLoopTb p progMeta fuel s0 = r) :
+    runProgramTbWith p progMeta q fuel = r := by
+  unfold runProgramTbWith
+  rw [hInit]
+  exact hRun
+
+/-- Normalized initial `StateTb` of `splitMutAsSharedNegProg` on
+`splitAtQuery .mut`. -/
+private noncomputable def smasS0 : StateTb :=
+  (Trusted.MirSemantics.StateTb.mk [(Trusted.MirSemantics.FrameTb.mk 1 (Trusted.MirSemantics.FrameState.mk 0 0 0 [(Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.some _ (Trusted.MirSemantics.Val.slicePtr (Trusted.MirSemantics.PtrVal.mk (@Option.some _ 1) (UInt64.ofNat 0) Trusted.MirAst.IntWidth.isize) (UInt64.ofNat 4)))), (Trusted.MirSemantics.LocalSlot.immediate (@Option.some _ (Trusted.MirSemantics.Val.scalar (Trusted.MirSemantics.ScalarVal.mk Trusted.MirAst.IntWidth.isize Bool.false (BitVec.ofNat 128 2))))), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _))] (@Option.none _) (@Option.none _) (@Option.none _)) [Trusted.MirSemantics.TbTagVal.none, (Trusted.MirSemantics.TbTagVal.ptrTag (@Option.some _ 2)), Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none])] 2 3 (Trusted.MirSemantics.MiriTbState.mk [(Trusted.MirSemantics.MiriFrameProtectors.mk 1 [(1, 2)])] [(Trusted.MirSemantics.MiriAllocTree.mk 1 [(Trusted.MirSemantics.MiriTopoNode.mk 1 (@Option.none _) [2]), (Trusted.MirSemantics.MiriTopoNode.mk 2 (@Option.some _ 1) [])] [(Trusted.MirSemantics.MiriSegment.mk 0 4 [(Trusted.MirSemantics.MiriTagEntry.mk 1 (Trusted.MirSemantics.MiriLocState.mk Trusted.MirSemantics.MiriPerm.unique Bool.true Trusted.MirSemantics.MiriSifa.none)), (Trusted.MirSemantics.MiriTagEntry.mk 2 (Trusted.MirSemantics.MiriLocState.mk Trusted.MirSemantics.MiriPerm.unique Bool.true Trusted.MirSemantics.MiriSifa.none))])])]) [] [(1, 1)] (Trusted.MirSemantics.CallerMemory.mk [(Trusted.MirSemantics.Allocation.mk 1 0 Trusted.MirAst.Mutability.mut [(Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 10) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 20) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 30) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 40) (@Option.none _))] Bool.true)]) (Trusted.MirSemantics.MemoryState.mk 2 [(Trusted.MirSemantics.Allocation.mk 1 0 Trusted.MirAst.Mutability.mut [(Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 10) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 20) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 30) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 40) (@Option.none _))] Bool.true)] []) [])
+
 private theorem splitMutAsShared_neg :
     runProgramTbWith splitMutAsSharedNegProg { bodyMeta := [] } (splitAtQuery .mut) 20 =
-      .fault .undefined := rfl
+      .fault .undefined :=
+  runProgramTbWith_of_init splitMutAsSharedNegProg { bodyMeta := [] }
+    (splitAtQuery .mut) 20 smasS0 (.fault .undefined) rfl rfl
 
 theorem canary_d3a_split_at_unchecked_positive_and_negative :
     BehaviorTbWith splitAtSharedProg { bodyMeta := [] } (splitAtQuery .shared)
@@ -1325,6 +1346,329 @@ theorem canary_d3a_discriminant_preserves_sibling_borrow :
         | .error _ => false)
      | _ => false) = true :=
   rfl
+
+-- ============================================================================
+-- 5. `Body.tbMeta` Live-Wiring Canaries Under `MirProfileV3Tb`
+-- ============================================================================
+
+private theorem runStepsLoopTb_done_execOutcome (p : Program)
+    (progMeta : TbProgramMeta) :
+    ∀ (fuel : Nat) (s : StateTb) (out : TerminalOut),
+      runStepsLoopTb p progMeta fuel s = .done out →
+      execOutcomeStateTb p progMeta (fun _ => True) (fun _ => False) fuel s
+  | 0, _, _, h => by cases h
+  | fuel + 1, s, out, h => by
+    unfold runStepsLoopTb at h
+    unfold execOutcomeStateTb
+    cases hStep : evalStepTbWith p progMeta 0 s with
+    | fault _ => rw [hStep] at h; cases h
+    | done _ => exact True.intro
+    | step sNext =>
+      rw [hStep] at h
+      exact runStepsLoopTb_done_execOutcome p progMeta fuel sNext out h
+
+/-- `MirProfileV3Tb` well-formedness and behavior from a terminating
+fuel-bounded run. -/
+private theorem mirProfileV3Tb_of_run_done (p : Program) (q : Query)
+    (fuel : Nat) (out : TerminalOut) (res : TerminalOutcome Val CallerMemory)
+    (hRun : runProgramTbWith p { bodyMeta := [] } q fuel = .done out)
+    (hRes : mapMirTerminalOut out = res) :
+    MirProfileV3Tb.wellFormed p q ∧ MirProfileV3Tb.produces p q res := by
+  unfold runProgramTbWith at hRun
+  cases hInit : initStateTbWith p { bodyMeta := [] } q with
+  | error _ => rw [hInit] at hRun; cases hRun
+  | ok s0 =>
+    rw [hInit] at hRun
+    exact ⟨(wellFormed_and_post_of_execOutcomeStateTb p { bodyMeta := [] } q
+        fuel (fun _ => True) s0 hInit
+        (runStepsLoopTb_done_execOutcome p { bodyMeta := [] } fuel s0 out
+          hRun)).1,
+      out,
+      runProgramTbWith_done_implies_behavior p { bodyMeta := [] } q fuel out
+        s0 hInit hRun,
+      hRes⟩
+
+/-- `MirProfileV3Tb` UB and ill-formedness from a fuel-bounded run that
+faults with `.undefined`. -/
+private theorem mirProfileV3Tb_of_run_ub (p : Program) (q : Query)
+    (fuel : Nat)
+    (hRun : runProgramTbWith p { bodyMeta := [] } q fuel = .fault .undefined) :
+    MirProfileV3Tb.faultsUB p q ∧ ¬ MirProfileV3Tb.wellFormed p q := by
+  unfold runProgramTbWith at hRun
+  cases hInit : initStateTbWith p { bodyMeta := [] } q with
+  | error k =>
+    rw [hInit] at hRun
+    cases hRun
+    have hReach : ReachesResultTbWith p { bodyMeta := [] } q
+        (.fault .undefined) := by
+      unfold ReachesResultTbWith; rw [hInit]
+    exact ⟨hReach, fun hWf => (show WellFormedTbWith p { bodyMeta := [] } q
+      from hWf).2 .undefined hReach⟩
+  | ok s0 =>
+    rw [hInit] at hRun
+    exact runProgramTbWith_fault_implies_ub p { bodyMeta := [] } q fuel
+      .undefined s0 (fun h => FaultKind.noConfusion h) hInit hRun
+
+/-- A reachable `.fault .unsupported` step refutes
+`MirProfileV3Tb.wellFormed`. -/
+private theorem mirProfileV3Tb_not_wellFormed_of_unsupported_step
+    (p : Program) (q : Query) (n : Nat)
+    (hFault : (match initStateTbWith p { bodyMeta := [] } q with
+      | .error _ => false
+      | .ok s0 =>
+        match runNStepsTb p { bodyMeta := [] } n s0 with
+        | none => false
+        | some sn =>
+          match evalStepTbWith p { bodyMeta := [] } 0 sn with
+          | .fault .unsupported => true
+          | _ => false) = true) :
+    ¬ MirProfileV3Tb.wellFormed p q := by
+  intro hWf
+  have hWf' : WellFormedTbWith p { bodyMeta := [] } q := hWf
+  cases hInit : initStateTbWith p { bodyMeta := [] } q with
+  | error _ => rw [hInit] at hFault; cases hFault
+  | ok s0 =>
+    rw [hInit] at hFault
+    dsimp only at hFault
+    cases hN : runNStepsTb p { bodyMeta := [] } n s0 with
+    | none => rw [hN] at hFault; cases hFault
+    | some sn =>
+      rw [hN] at hFault
+      dsimp only at hFault
+      cases hStep : evalStepTbWith p { bodyMeta := [] } 0 sn with
+      | step _ => rw [hStep] at hFault; cases hFault
+      | done _ => rw [hStep] at hFault; cases hFault
+      | fault k =>
+        have hReach : ReachesResultTbWith p { bodyMeta := [] } q
+            (.fault k) := by
+          unfold ReachesResultTbWith
+          rw [hInit]
+          exact ⟨sn, runNStepsTb_reaches p { bodyMeta := [] } n s0 sn hN, 0,
+            rfl, hStep⟩
+        exact hWf'.2 k hReach
+
+@[expose] noncomputable def ucCellStructTy : MirTy :=
+  .struct_ { id := 9901, size := 4, alignLog2 := 2, fieldOffsets := [0] } [u32Ty]
+
+@[expose] noncomputable def ucGetWriteBody (withMeta : Bool) : Body :=
+  { argumentCount := 1
+    isUnsafe := true
+    identity := "anneal::d3a::body_tbmeta_unsafecell_write"
+    locals := [u32Ty, .ref .shared ucCellStructTy, .rawPtr .mut u32Ty]
+    basicBlocks := [
+      { statements := []
+        terminator := .coreCall (.unsafeCellGet u32Ty) [.copy ⟨1, []⟩] ⟨2, []⟩
+          (some 1) .continue_ },
+      { statements := [
+          .assign ⟨2, [.deref]⟩ (.use (.constant ⟨u32Ty, .scalar 77⟩)),
+          .assign ⟨0, []⟩ (.use (.copy ⟨2, [.deref]⟩))
+        ]
+        terminator := .return_ }
+    ]
+    tbMeta := if withMeta then { localFacts := [(1, { isFreeze := false })] }
+      else { localFacts := [] } }
+
+@[expose] noncomputable def ucGetWriteProg (withMeta : Bool) : Program :=
+  { scope := .unit
+    pointerWidthBits := 64
+    mirProfileVersion := 3
+    entryDefId := 0
+    bodies := [ucGetWriteBody withMeta] }
+
+@[expose] noncomputable def ucGetQuery : Query :=
+  { args := [.ptr ⟨some 1, 0, .isize⟩]
+    callerMem := ⟨[{
+      allocId := 1
+      alignLog2 := 2
+      mutability := .mut
+      bytes := [
+        AllocByte.init 11 none, AllocByte.init 0 none,
+        AllocByte.init 0 none, AllocByte.init 0 none]
+      live := true }]⟩ }
+
+@[expose] noncomputable def ucGetUpdatedMem : CallerMemory :=
+  ⟨[{
+    allocId := 1
+    alignLog2 := 2
+    mutability := .mut
+    bytes := [
+      AllocByte.init 77 none, AllocByte.init 0 none,
+      AllocByte.init 0 none, AllocByte.init 0 none]
+    live := true }]⟩
+
+/-- Positive & negative `UnsafeCell::get` + interior write canary directly
+through `MirProfileV3Tb` (zero external `TbProgramMeta`):
+- Positive (`withMeta = true`): `Body.tbMeta` marks local `1` unfrozen
+  (`isFreeze := false`), so `MirProfileV3Tb.wellFormed`, `produces`,
+  `entryDom`, and `returnValid` all hold.
+- Negative (`withMeta = false`): omitting `Body.tbMeta` defaults local `1` to
+  `isFreeze := true`, so `CoreCallOp.unsafeCellGet` fails closed with
+  `.fault .unsupported`, refuting `MirProfileV3Tb.wellFormed`. -/
+theorem canary_d3a_body_tbmeta_unsafecell_get_live_under_mir_profile_v3_tb :
+    MirProfileV3Tb.programAdmitted (ucGetWriteProg true) = true ∧
+    MirProfileV3Tb.bodyAdmitted (ucGetWriteProg true) (ucGetWriteBody true) = true ∧
+    MirProfileV3Tb.entryDom (ucGetWriteBody true) ucGetQuery ∧
+    MirProfileV3Tb.wellFormed (ucGetWriteProg true) ucGetQuery ∧
+    MirProfileV3Tb.produces (ucGetWriteProg true) ucGetQuery
+      (.returned (u32Val 77) ucGetUpdatedMem) ∧
+    MirProfileV3Tb.returnValid (ucGetWriteBody true) (u32Val 77) ucGetUpdatedMem ∧
+    ¬ MirProfileV3Tb.wellFormed (ucGetWriteProg false) ucGetQuery := by
+  have hPos := mirProfileV3Tb_of_run_done (ucGetWriteProg true) ucGetQuery 12
+    (.returned ⟨u32Val 77, ucGetUpdatedMem⟩)
+    (.returned (u32Val 77) ucGetUpdatedMem) rfl rfl
+  have hNeg := mirProfileV3Tb_not_wellFormed_of_unsupported_step
+    (ucGetWriteProg false) ucGetQuery 0 rfl
+  exact ⟨rfl, rfl, ⟨rfl, rfl, rfl, fun _ => rfl, rfl⟩, hPos.1, hPos.2,
+    ⟨rfl, rfl, rfl, rfl, rfl⟩, hNeg⟩
+
+@[expose] noncomputable def pairFreezeEmbeddedBody (targetField : FieldIdx)
+    (withMeta : Bool) : Body :=
+  { argumentCount := 1
+    isUnsafe := true
+    identity := "anneal::d3a::body_tbmeta_mixed_pair"
+    locals := [u32Ty, .ref .shared cellPairTy, .rawPtr .shared u32Ty, .rawPtr .mut u32Ty]
+    basicBlocks := [{
+      statements := [
+        .assign ⟨2, []⟩ (.addressOf .shared ⟨1, [.deref, .field targetField u32Ty]⟩),
+        .assign ⟨3, []⟩ (.cast .ptrToPtr (.copy ⟨2, []⟩) (.rawPtr .mut u32Ty)),
+        .assign ⟨3, [.deref]⟩ (.use (.constant ⟨u32Ty, .scalar 77⟩)),
+        .assign ⟨0, []⟩ (.use (.copy ⟨1, [.deref, .field 0 u32Ty]⟩))
+      ]
+      terminator := .return_
+    }]
+    tbMeta := if withMeta then {
+      localFacts := [(1, {
+        isUnpin := true
+        isUnsafeUnpin := true
+        isFreeze := false
+        freezeSpans := [
+          { offset := 0, size := 4, frozen := true },
+          { offset := 4, size := 4, frozen := false }
+        ]
+      })]
+    } else { localFacts := [] } }
+
+@[expose] noncomputable def pairFreezeEmbeddedProg (targetField : FieldIdx)
+    (withMeta : Bool) : Program :=
+  { scope := .unit
+    pointerWidthBits := 64
+    mirProfileVersion := 3
+    entryDefId := 0
+    bodies := [pairFreezeEmbeddedBody targetField withMeta] }
+
+@[expose] noncomputable def pairFreezeUpdatedMem : CallerMemory :=
+  ⟨[{
+    allocId := 1
+    alignLog2 := 2
+    mutability := .mut
+    bytes := [
+      AllocByte.init 11 none, AllocByte.init 0 none, AllocByte.init 0 none, AllocByte.init 0 none,
+      AllocByte.init 77 none, AllocByte.init 0 none, AllocByte.init 0 none, AllocByte.init 0 none]
+    live := true }]⟩
+
+/-- Positive & negative per-byte `freezeSpans` canary directly through
+`MirProfileV3Tb` (zero external `TbProgramMeta`):
+- Positive (`targetField = 1, withMeta = true`): writing unfrozen offset
+  `[4..8)` succeeds under `MirProfileV3Tb.wellFormed` and
+  `MirProfileV3Tb.produces`.
+- Negative A (`targetField = 0, withMeta = true`): writing frozen offset
+  `[0..4)` traps UB (`MirProfileV3Tb.faultsUB` and
+  `¬ MirProfileV3Tb.wellFormed`).
+- Negative B (`targetField = 1, withMeta = false`): dropping `Body.tbMeta`
+  defaults offset `[4..8)` to `isFreeze := true` and traps UB. -/
+theorem canary_d3a_body_tbmeta_freeze_spans_live_under_mir_profile_v3_tb :
+    MirProfileV3Tb.wellFormed (pairFreezeEmbeddedProg 1 true) pairFreezeQuery ∧
+    MirProfileV3Tb.produces (pairFreezeEmbeddedProg 1 true) pairFreezeQuery
+      (.returned (u32Val 11) pairFreezeUpdatedMem) ∧
+    MirProfileV3Tb.faultsUB (pairFreezeEmbeddedProg 0 true) pairFreezeQuery ∧
+    ¬ MirProfileV3Tb.wellFormed (pairFreezeEmbeddedProg 0 true) pairFreezeQuery ∧
+    MirProfileV3Tb.faultsUB (pairFreezeEmbeddedProg 1 false) pairFreezeQuery ∧
+    ¬ MirProfileV3Tb.wellFormed (pairFreezeEmbeddedProg 1 false) pairFreezeQuery := by
+  have hPos := mirProfileV3Tb_of_run_done (pairFreezeEmbeddedProg 1 true)
+    pairFreezeQuery 20 (.returned ⟨u32Val 11, pairFreezeUpdatedMem⟩)
+    (.returned (u32Val 11) pairFreezeUpdatedMem) rfl rfl
+  have hNegFrozen := mirProfileV3Tb_of_run_ub (pairFreezeEmbeddedProg 0 true)
+    pairFreezeQuery 20 rfl
+  have hNegNoMeta := mirProfileV3Tb_of_run_ub (pairFreezeEmbeddedProg 1 false)
+    pairFreezeQuery 20 rfl
+  exact ⟨hPos.1, hPos.2, hNegFrozen.1, hNegFrozen.2, hNegNoMeta.1, hNegNoMeta.2⟩
+
+@[expose] noncomputable def ucCallerBody : Body :=
+  { argumentCount := 1
+    isUnsafe := true
+    identity := "anneal::d3a::body_tbmeta_uc_caller"
+    locals := [u32Ty, .ref .shared ucCellStructTy]
+    basicBlocks := [
+      { statements := []
+        terminator := .call 1 [.copy ⟨1, []⟩] ⟨0, []⟩ (some 1) .continue_ },
+      { statements := []
+        terminator := .return_ }
+    ]
+    tbMeta := { localFacts := [(1, { isFreeze := false })] } }
+
+@[expose] noncomputable def ucCallerCalleeProg (calleeWithMeta : Bool) : Program :=
+  { scope := .unit
+    pointerWidthBits := 64
+    mirProfileVersion := 3
+    entryDefId := 0
+    bodies := [ucCallerBody, ucGetWriteBody calleeWithMeta] }
+
+/-- Normalized initial `StateTb` of `ucCallerCalleeProg true` on
+`ucGetQuery`. -/
+private noncomputable def calleeS0 : StateTb :=
+  (Trusted.MirSemantics.StateTb.mk [(Trusted.MirSemantics.FrameTb.mk 1 (Trusted.MirSemantics.FrameState.mk 0 0 0 [(Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.some _ (Trusted.MirSemantics.Val.ptr (Trusted.MirSemantics.PtrVal.mk (@Option.some _ 1) (UInt64.ofNat 0) Trusted.MirAst.IntWidth.isize))))] (@Option.none _) (@Option.none _) (@Option.none _)) [Trusted.MirSemantics.TbTagVal.none, (Trusted.MirSemantics.TbTagVal.ptrTag (@Option.some _ 2))])] 2 3 (Trusted.MirSemantics.MiriTbState.mk [(Trusted.MirSemantics.MiriFrameProtectors.mk 1 [(1, 2)])] [(Trusted.MirSemantics.MiriAllocTree.mk 1 [(Trusted.MirSemantics.MiriTopoNode.mk 1 (@Option.none _) [2]), (Trusted.MirSemantics.MiriTopoNode.mk 2 (@Option.some _ 1) [])] [(Trusted.MirSemantics.MiriSegment.mk 0 4 [(Trusted.MirSemantics.MiriTagEntry.mk 1 (Trusted.MirSemantics.MiriLocState.mk Trusted.MirSemantics.MiriPerm.unique Bool.true Trusted.MirSemantics.MiriSifa.none)), (Trusted.MirSemantics.MiriTagEntry.mk 2 (Trusted.MirSemantics.MiriLocState.mk Trusted.MirSemantics.MiriPerm.cell Bool.false Trusted.MirSemantics.MiriSifa.write))])])]) [] [(1, 1)] (Trusted.MirSemantics.CallerMemory.mk [(Trusted.MirSemantics.Allocation.mk 1 2 Trusted.MirAst.Mutability.mut [(Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 11) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _))] Bool.true)]) (Trusted.MirSemantics.MemoryState.mk 2 [(Trusted.MirSemantics.Allocation.mk 1 2 Trusted.MirAst.Mutability.mut [(Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 11) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _))] Bool.true)] []) [])
+
+/-- Interprocedural callee `Body.tbMeta` canary under `MirProfileV3Tb`:
+caller (body 0, `isFreeze := false`) calls callee (body 1). Succeeds when
+callee carries `Body.tbMeta` (`isFreeze := false`); fails closed when callee
+omits `Body.tbMeta`, proving `evalCallTb` / `evalStepTbWith` look up the
+callee's own `Body.tbMeta`. -/
+theorem canary_d3a_body_tbmeta_callee_live_under_mir_profile_v3_tb :
+    MirProfileV3Tb.wellFormed (ucCallerCalleeProg true) ucGetQuery ∧
+    MirProfileV3Tb.produces (ucCallerCalleeProg true) ucGetQuery
+      (.returned (u32Val 77) ucGetUpdatedMem) ∧
+    ¬ MirProfileV3Tb.wellFormed (ucCallerCalleeProg false) ucGetQuery := by
+  have hPos := mirProfileV3Tb_of_run_done (ucCallerCalleeProg true) ucGetQuery 6
+    (.returned ⟨u32Val 77, ucGetUpdatedMem⟩)
+    (.returned (u32Val 77) ucGetUpdatedMem)
+    (runProgramTbWith_of_init (ucCallerCalleeProg true) { bodyMeta := [] }
+      ucGetQuery 6 calleeS0 _ rfl rfl)
+    rfl
+  have hNeg := mirProfileV3Tb_not_wellFormed_of_unsupported_step
+    (ucCallerCalleeProg false) ucGetQuery 1 rfl
+  exact ⟨hPos.1, hPos.2, hNeg⟩
+
+@[expose] noncomputable def retRefBody (withBigPointeeSize : Bool) : Body :=
+  { argumentCount := 0
+    isUnsafe := false
+    identity := "anneal::d3a::body_tbmeta_ret_ref"
+    locals := [.ref .shared u32Ty]
+    basicBlocks := [{ statements := [], terminator := .return_ }]
+    tbMeta := if withBigPointeeSize then
+        { localFacts := [(0, { isDynTrait := true })], pointeeSizes := [(0, 8)] }
+      else { localFacts := [] } }
+
+/-- Direct `MirProfileV3Tb.entryDom` (`ValidEntryArgsTb`) and
+`MirProfileV3Tb.returnValid` (`ValidMirReturnValTb`) liveness canary:
+- `ValidEntryArgsTb` reads `body.tbMeta`: setting `implicitWrites := false`
+  admits `twoRefOverlapQuery` where default `tbMeta` rejects it.
+- `ValidMirReturnValTb` reads `body.tbMeta`: marking the return slot as a
+  dynamically sized pointee (`isDynTrait := true`) of
+  `pointeeSizes := [(0, 8)]` bytes rejects a returned pointer into a 4-byte
+  allocation, which default `tbMeta` admits as a `&u32`.
+-/
+theorem canary_d3a_body_tbmeta_entry_return_valid_live :
+    MirProfileV3Tb.entryDom { twoRefParamBody with tbMeta := { implicitWrites := false } }
+      twoRefOverlapQuery ∧
+    ¬ MirProfileV3Tb.entryDom twoRefParamBody twoRefOverlapQuery ∧
+    MirProfileV3Tb.returnValid (retRefBody false) (.ptr ⟨some 1, 0, .isize⟩) ucGetUpdatedMem ∧
+    ¬ MirProfileV3Tb.returnValid (retRefBody true) (.ptr ⟨some 1, 0, .isize⟩) ucGetUpdatedMem := by
+  refine ⟨⟨rfl, rfl, rfl, fun h => Bool.noConfusion h, rfl⟩, ?_,
+    ⟨rfl, rfl, rfl, rfl, rfl⟩, ?_⟩
+  · intro h
+    exact Bool.noConfusion (h.2.2.2.1 rfl)
+  · intro h
+    exact Bool.noConfusion (Eq.trans h.2.2.2.1.symm rfl : true = false)
 
 end Anneal.MiriTreeBorrows.D3A
 

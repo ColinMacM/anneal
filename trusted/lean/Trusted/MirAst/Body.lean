@@ -98,6 +98,45 @@ structure BasicBlock where
   terminator : TerminatorKind
   cleanup : Bool := false
 
+/-- Per-range freeze interval relative to a reborrowed pointee base `[0, size)`
+for precise `UnsafeCell` / `&dyn Tr` layout maps (`vendor/lean-miri`
+`Miri/TreeBorrows/RetagPipeline.lean:185-197`, commit
+`c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a`). All three fields are required
+explicitly with no defaults. -/
+structure MiriFreezeSpan where
+  offset : Nat
+  size : Nat
+  frozen : Bool
+
+/-- Pointee type facts governing Tree Borrows retagging (`vendor/lean-miri`
+`Miri/TreeBorrows/RetagPolicy.lean:28-38`, `RetagPipeline.lean:146-153`, commit
+`c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a`). Defaults represent the strictest
+ordinary `Freeze + Unpin` sized pointee (`isFreeze := true`, `isUnpin := true`,
+`isUnsafeUnpin := true`, `freezeSpans := []`, `isDynTrait := false`), so an
+omitted entry never weakens Tree Borrows aliasing checks. -/
+structure MiriTypeFacts where
+  isFreeze : Bool := true
+  isUnpin : Bool := true
+  isUnsafeUnpin : Bool := true
+  freezeSpans : List MiriFreezeSpan := []
+  isDynTrait : Bool := false
+
+/-- Per-body type facts and policy configuration for Profile v3 Tree Borrows
+execution (`MirProfileV3Tb`). Carried directly on `Body.tbMeta` so every
+captured body binds its `!Freeze` / `UnsafeCell` local and struct-field freeze
+maps inside `Trusted.MirAst.Program` rather than an external side table.
+Defaults match the strictest ordinary `Freeze + Unpin` configuration
+(`localFacts := []`, `pointeeSizes := []`, `structFieldFacts := []`,
+`implicitWrites := true`, `retagSafeUse := true`), failing closed on any
+`UnsafeCell`/`Cell` core operation unless explicit unfrozen facts are supplied.
+-/
+structure TbTypeMeta where
+  localFacts : List (LocalId × MiriTypeFacts) := []
+  pointeeSizes : List (LocalId × Nat) := []
+  structFieldFacts : List ((Nat × Nat) × MiriTypeFacts) := []
+  implicitWrites : Bool := true
+  retagSafeUse : Bool := true
+
 /-- A MIR function body (`rustc_middle::mir::Body` in
 `compiler/rustc_middle/src/mir/mod.rs`, `rust-lang/rust`
 `8144389c895da997dbdecaa635e41d6a50be6ffd`):
@@ -169,6 +208,17 @@ Local slot layout (`compiler/rustc_middle/src/mir/mod.rs`):
   compared against the call-site ABI by `evalCallIndirectV2` /
   `evalCallIndirectTb` (faulting `.undefined` on Rust vs `C`/`system` ABI
   mismatch).
+- `tbMeta` records per-body Tree Borrows type metadata (`TbTypeMeta`: local and
+  struct-field `!Freeze` / `UnsafeCell` freeze maps, optional unsized pointee
+  sizes, and retagging flags) consumed by Profile v3 Tree Borrows
+  (`MirProfileV3Tb`) across `ValidEntryArgsTb`, `ValidMirReturnValTb`,
+  `initStateTbWith`, `evalStepTbWith`, call/return transitions, and
+  `stepAccessesV3Tb`. Single-body fixtures default
+  `tbMeta := { localFacts := [] }` (treating all omitted locals as strictest
+  `Freeze + Unpin`, failing closed on `UnsafeCell`/`Cell` core operations);
+  MIR producers under Profile v3 (`anneal-rustc-capture`) MUST emit `tbMeta`
+  explicitly whenever a body carries non-default `!Freeze` / `UnsafeCell` local
+  or struct-field facts.
 -/
 structure Body where
   argumentCount : Nat
@@ -179,6 +229,7 @@ structure Body where
   isExternal : Bool := false
   abi : AbiKind := .rust
   vtables : List VTableDesc := []
+  tbMeta : TbTypeMeta := { localFacts := [] }
 
 namespace Utf8CompatV435
 /-- `List.utf8Encode` byte-list equality for Lean versions where
@@ -381,9 +432,13 @@ explicitly rather than silently inheriting accepted or `.unit` values.
 The remaining Lean field defaults across `Trusted.MirAst` exist solely for
 concise hand-written canary literals. Defaults equal to empty, unprojected,
 or non-cleanup values (`BasicBlock.cleanup := false`, `Place.projection := []`,
-`Body.vtables := []`, and `Program.vtables := []`) fail closed on any missing
-vtable descriptor (`[]` rejects all `dyn Trait` operations unless coherent
-non-empty vtable descriptors are explicitly supplied),
+`Body.vtables := []`, `Body.tbMeta := { localFacts := [] }`, and
+`Program.vtables := []`) fail closed on any missing vtable descriptor (`[]`
+rejects all `dyn Trait` operations unless coherent non-empty vtable descriptors
+are explicitly supplied) and default omitted Tree Borrows locals to strictest
+`Freeze + Unpin` (`MiriTypeFacts` / `TbTypeMeta` defaults reject interior
+mutation through shared references and `UnsafeCell`/`Cell` core ops unless
+explicit unfrozen facts are supplied),
 `Program.entryDefId := 0` selects body `0` as the entry point, and
 `Program.overflowChecks := false` matches the default capture configuration.
 The remaining defaults fail closed: `Body.isUnsafe := false` withholds
@@ -399,7 +454,8 @@ fields—`pointerWidthBits` (from the compiled target's data layout),
 `mirProfileVersion` (from the capture profile contract), `scope`, `entryDefId`,
 `overflowChecks` (from the compiler session), `panicStrategy`,
 `hasLocalPanicHandler`, `Body.isUnsafe`, `Body.identity`, `Body.isExternal`,
-`Body.abi`, `BasicBlock.cleanup` (from `BasicBlockData::is_cleanup`), and
+`Body.abi`, `Body.tbMeta` (under Profile v3 when any local or struct field is
+`!Freeze`), `BasicBlock.cleanup` (from `BasicBlockData::is_cleanup`), and
 `Place.projection` (from `Place::projection`). Likewise, when `scope = .crate`,
 completeness of `bodies` (ensuring every executable body and reachable callee
 in the crate is included, apart from the `--exclude-trait` impls described on

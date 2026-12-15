@@ -1142,28 +1142,25 @@ entries, and per-allocation root tags) onto `FrameState` and `MemoryState`
 without altering `State` or `FrameState`, keeping Profile v1 and Profile v2
 proofs definitionally intact. -/
 
-/-- Per-body type facts and policy configuration for Tree Borrows execution.
-`pointeeSizes` is an explicit temporary seam supplying dynamic byte sizes for
-unsized `&dyn Trait` pointees until the Join PR wires `VTableDesc.size`. -/
-structure TbTypeMeta where
-  localFacts : List (LocalId × MiriTypeFacts) := []
-  pointeeSizes : List (LocalId × Nat) := []
-  structFieldFacts : List ((Nat × Nat) × MiriTypeFacts) := []
-  implicitWrites : Bool := true
-  retagSafeUse : Bool := true
+-- Re-export `TbTypeMeta` (defined in `Trusted.MirAst.Body` for `Body.tbMeta`)
+-- under `Trusted.MirSemantics`.
+export Trusted.MirAst (TbTypeMeta)
 
-/-- Program-level Tree Borrows metadata indexed by `DefId` (defaults to `{}`:
-all types `Freeze` + `Unpin`, `implicitWrites = true`, `retagSafeUse = true`).
--/
+/-- Program-level Tree Borrows metadata overrides indexed by `DefId`. Entries
+in `bodyMeta` override the corresponding body's embedded `Body.tbMeta` (used by
+differential and negative-control canaries); when `bodyMeta` omits a `DefId`
+(including `MirProfileV3Tb`'s `{ bodyMeta := [] }`), execution reads
+`Body.tbMeta` directly. -/
 structure TbProgramMeta where
   bodyMeta : List (DefId × TbTypeMeta) := []
 
-/-- Lookup `TbTypeMeta` for `defId`, defaulting to `{}`. -/
-noncomputable def lookupBodyTbMeta (defId : DefId) :
+/-- Lookup `TbTypeMeta` for `defId` in an explicit `progMeta.bodyMeta`
+override list, falling back to `fallback` (typically `body.tbMeta`). -/
+noncomputable def lookupBodyTbMeta (defId : DefId) (fallback : TbTypeMeta) :
     List (DefId × TbTypeMeta) → TbTypeMeta
-  | [] => { localFacts := [] }
+  | [] => fallback
   | (d, m) :: rest =>
-    if Nat.beq d defId then m else lookupBodyTbMeta defId rest
+    if Nat.beq d defId then m else lookupBodyTbMeta defId fallback rest
 
 /-- Lookup `MiriTypeFacts` for `lid`, defaulting to `Freeze + Unpin`. -/
 noncomputable def lookupLocalFacts (lid : LocalId) :
@@ -2139,7 +2136,7 @@ noncomputable def initStateTbWith (p : Program) (progMeta : TbProgramMeta)
         if !checkArgsMatchV2 q.args paramTys then .error .unsupported
         else
           let tbEntryMem := entryMemoryForArgsV2 q.callerMem paramTys q.args
-          let entryMeta := lookupBodyTbMeta p.entryDefId progMeta.bodyMeta
+          let entryMeta := lookupBodyTbMeta p.entryDefId body.tbMeta progMeta.bodyMeta
           if !entryRefsValidTb entryMeta tbEntryMem 1 paramTys q.args p.vtables then
             .error .undefined
           else if (entryMeta.implicitWrites ||
