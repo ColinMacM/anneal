@@ -157,7 +157,11 @@ const ALLOWED_QUOT_SOUND_ENTRIES: &[(&str, &str)] = &[
 ///   splitters net vs `main` while adding `MirTy.unsafeCell`/`MirTy.atomic`
 ///   and ORC11 concurrency support (observed by
 ///   `bundled_theory_kernel_physics_ratchet`).
-const MAX_SPARSE_CASES_ON: usize = 496;
+/// - `496 -> 498`: bundling `Anneal.MirWp.CallSafety`, the modular
+///   call-site safety theory for intra-crate `unsafe fn` callees, adds 2
+///   `_sparseCasesOn` splitters across the bundled theory (observed by
+///   `bundled_theory_kernel_physics_ratchet`).
+const MAX_SPARSE_CASES_ON: usize = 498;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()

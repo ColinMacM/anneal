@@ -245,6 +245,9 @@
       "path": "theory/Anneal/MirWp.lean"
     },
     {
+      "path": "theory/Anneal/MirWp/CallSafety.lean"
+    },
+    {
       "path": "theory/Anneal/MirWp/Core.lean"
     },
     {

@@ -20,8 +20,9 @@
 //! admitted as trusted claim components, referenced in any trusted theorem
 //! statement (`ConstantInfo.type`), or placed directly into trusted
 //! `Trusted.MirAst.Program` bodies. Every trusted claim remains
-//! `Trusted.MirSemantics.BodyVerifiedV2` over concrete monomorphized bodies
-//! from the trusted concrete capture pipeline;
+//! `Trusted.MirSemantics.BodyVerifiedV2` (and `BodyVerifiedWithCallSafetyV2` /
+//! `CallSiteSafetyV2` when calling intra-crate `unsafe fn` callees) over
+//! concrete monomorphized bodies from the trusted concrete capture pipeline;
 //! `Anneal.Generics.universal_instantiate` discharges `hyp_<slug>` at concrete
 //! instances and transfers to concrete captured bodies solely inside the proof
 //! term via theory-side equivalence proofs.
@@ -2099,5 +2100,89 @@ mod tests {
         assert!(out.contains("public import Anneal.Generics.ConstSkel"));
         assert!(out.contains("Anneal.Generics.ConstSkel.ConstOk 16"));
         assert!(out.contains("Anneal.Generics.ConstSkel.SkelExpr.sizeOf"));
+    }
+
+    #[test]
+    fn emit_unsafe_family_with_local_callee_preserves_is_unsafe_and_call_admitted() {
+        use std::collections::BTreeMap;
+
+        use super::super::{
+            hypotheses::HypSpec,
+            ir::{CalleeSlot, FamilySchema, TyParamSlot},
+        };
+        use crate::ir::IntTy;
+
+        let usize_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
+        let body = FamilyBody {
+            schema: FamilySchema {
+                def_path: "WeakSliceMut::from_raw_parts_mut".to_owned(),
+                declared_env: BTreeMap::new(),
+                tys: vec![TyParamSlot { slot: 0, rust_index: 0, name: "T".to_owned() }],
+                consts: Vec::new(),
+                layouts: Vec::new(),
+                callees: vec![CalleeSlot {
+                    slot: 0,
+                    def_path: "local_unsafe_len_check".to_owned(),
+                    expected_identity: "rust-path-v1::local_unsafe_len_check".to_owned(),
+                }],
+                dropped_tys: Vec::new(),
+                size_of_tys: Vec::new(),
+                slice_is_empty_elems: Vec::new(),
+                slice_split_at_elems: Vec::new(),
+                mem_replace_tys: Vec::new(),
+                mem_zeroed_tys: Vec::new(),
+                size_of_val_tys: Vec::new(),
+                pointee_layout_tys: Vec::new(),
+                raw_ptr_pointee_tys: Vec::new(),
+                ptr_cast_src_tys: Vec::new(),
+                ptr_cast_dst_tys: Vec::new(),
+                address_of_base_tys: Vec::new(),
+            },
+            arg_count: 2,
+            is_unsafe: true,
+            abi: AbiKind::Rust,
+            local_tys: vec![
+                FamilyTy::Concrete(usize_ty.clone()),
+                FamilyTy::RawPtr {
+                    mutability: Mutability::Mut,
+                    pointee: Box::new(FamilyTy::Param(0)),
+                },
+                FamilyTy::Concrete(usize_ty),
+            ],
+            blocks: vec![
+                FamilyBlock {
+                    statements: Vec::new(),
+                    terminator: FamilyTerminator::Call {
+                        callee_slot: 0,
+                        args: vec![FamilyOperand::Copy { local: 2 }],
+                        dst: 0,
+                        target: Some(1),
+                        unwind: UnwindAction::Continue,
+                    },
+                },
+                FamilyBlock { statements: Vec::new(), terminator: FamilyTerminator::Ret },
+            ],
+            hypotheses: HypSpec::default(),
+        };
+
+        let mut out = String::new();
+        try_emit_lean_family(&mut out, "weak_slice_from_raw_parts_mut", &body)
+            .expect("emit unsafe family with intra-crate callee");
+        assert!(out.contains("isUnsafe := true"), "must preserve isUnsafe := true:\n{out}");
+        assert!(
+            out.contains("Trusted.MirAst.TerminatorKind.call (a.callees[0]?.getD (0 : Trusted.MirAst.DefId))"),
+            "must emit call targeting callee slot 0:\n{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "calleeBody.identity = {}",
+                escape_lean_string("rust-path-v1::local_unsafe_len_check")
+            )),
+            "must bind callee identity:\n{out}"
+        );
+        assert!(
+            out.contains("Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true"),
+            "must require bodyCallAdmittedV2 (admitting intra-crate unsafe while rejecting external):\n{out}"
+        );
     }
 }

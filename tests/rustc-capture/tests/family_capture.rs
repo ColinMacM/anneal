@@ -1818,6 +1818,10 @@ extern "C" fn local_c_helper() -> u32 {
     7
 }
 
+unsafe extern "C" fn local_unsafe_c_helper() -> u32 {
+    8
+}
+
 #[unsafe(no_mangle)]
 pub fn local_no_mangle_helper() -> u32 {
     9
@@ -1835,11 +1839,19 @@ pub fn call_local_c<T>(_x: &T) -> u32 {
     local_c_helper()
 }
 
+pub unsafe fn call_local_unsafe_c<T>(_x: &T) -> u32 {
+    unsafe { local_unsafe_c_helper() }
+}
+
 pub fn call_local_no_mangle<T>(_x: &T) -> u32 {
     local_no_mangle_helper()
 }
 
 pub fn call_local_unsafe<T>(_x: &T) -> u32 {
+    unsafe { local_unsafe_helper() }
+}
+
+pub unsafe fn unsafe_family_call_local_unsafe<T>(_p: *mut T) -> u32 {
     unsafe { local_unsafe_helper() }
 }
 
@@ -1914,13 +1926,44 @@ pub fn size_of_option_arr_3() -> usize {
             .expect_err("local extern \"C\" fn callee must fail closed");
         assert!(err.contains("extern \"Rust\""), "unexpected extern C callee error: {err}");
 
+        let err = lower_family(tcx, find_local_fn(tcx, "call_local_unsafe_c"))
+            .expect_err("local unsafe extern \"C\" fn callee must fail closed");
+        assert!(err.contains("extern \"Rust\""), "unexpected unsafe extern C callee error: {err}");
+
         let err = lower_family(tcx, find_local_fn(tcx, "call_local_no_mangle"))
             .expect_err("local #[no_mangle] callee must fail closed");
         assert!(err.contains("NO_MANGLE"), "unexpected codegen_attrs callee error: {err}");
 
-        let err = lower_family(tcx, find_local_fn(tcx, "call_local_unsafe"))
-            .expect_err("local unsafe fn callee must fail closed");
-        assert!(err.contains("unsafe fn"), "unexpected unsafe callee error: {err}");
+        let call_unsafe_fn = find_local_fn(tcx, "call_local_unsafe");
+        let call_unsafe_fam = lower_family(tcx, call_unsafe_fn)
+            .expect("intra-crate extern \"Rust\" unsafe fn callee is admitted in Profile v2");
+        assert!(!call_unsafe_fam.is_unsafe);
+        assert_eq!(call_unsafe_fam.schema.callees.len(), 1);
+        let mut unsafe_callee_map = BTreeMap::new();
+        unsafe_callee_map.insert(
+            call_unsafe_fam.schema.callees[0].expected_identity.clone(),
+            4usize,
+        );
+        let _ = check_instance_parity(
+            tcx,
+            call_unsafe_fn,
+            &call_unsafe_fam,
+            tcx.mk_args(&[tcx.types.u32.into()]),
+            &unsafe_callee_map,
+        );
+
+        let unsafe_fam_fn = find_local_fn(tcx, "unsafe_family_call_local_unsafe");
+        let unsafe_fam = lower_family(tcx, unsafe_fam_fn)
+            .expect("generic unsafe fn calling intra-crate unsafe fn lowers cleanly");
+        assert!(unsafe_fam.is_unsafe);
+        assert_eq!(unsafe_fam.schema.callees.len(), 1);
+        let _ = check_instance_parity(
+            tcx,
+            unsafe_fam_fn,
+            &unsafe_fam,
+            tcx.mk_args(&[tcx.types.u32.into()]),
+            &unsafe_callee_map,
+        );
 
         let err = lower_family(tcx, find_local_fn(tcx, "slice_is_empty_closed_array"))
             .expect_err("closed SliceIsEmpty on &[[u8; 4]] must fail closed");
@@ -2576,9 +2619,9 @@ theorem check_size_of_oversize_array_rejected :
 
 -- Counterexample check: callee hypothesis requires
 -- `bodyCallAdmittedV2 calleeBody = true`, rejecting `isExternal := true`
--- callees. An `isUnsafe := true` callee passes `bodyCallAdmittedV2` (with
--- call-site `SpecsV2.safety` discharge enforced at the program/envelope
--- boundary); family lowering still refuses `unsafe fn` callees itself.
+-- callees. An intra-crate `isUnsafe := true` callee passes
+-- `bodyCallAdmittedV2`, with call-site `SpecsV2.safety` discharge enforced
+-- via `CallSiteSafetyV2` at the program/envelope boundary.
 theorem check_external_callee_rejected :
     let externalCallee : Trusted.MirAst.Body := {
       argumentCount := 0,

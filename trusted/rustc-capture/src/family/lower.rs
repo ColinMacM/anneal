@@ -1314,12 +1314,14 @@ impl<'tcx> LoweringCtx<'tcx> {
                         callee_sig.c_variadic()
                     ));
                 }
-                if callee_sig.safety().is_unsafe() {
-                    return Err(format!(
-                        "intra-crate calls to `unsafe fn` `{path}` are unsupported in family \
-                         capture (bodyCallAdmittedV2 requires !isUnsafe)"
-                    ));
-                }
+                // Intra-crate `extern "Rust"` `unsafe fn` callees with
+                // available MIR are admitted in Profile v2
+                // (`bodyCallAdmittedV2` allows `isUnsafe = true` while
+                // `ProgramVerifiedV2` / `BodyVerifiedWithCallSafetyV2`
+                // enforces `CallSiteSafetyV2` at every reachable call site).
+                // Foreign, external, intrinsic, non-`extern "Rust"`, variadic,
+                // unavailable-MIR, and custom-linkage callees stay fail-closed
+                // above and via `codegen_attrs` below.
                 codegen_attrs(self.tcx, callee_local)?;
                 if ctfe::def_requires_caller_location(self.tcx, callee_did) {
                     return Err(format!(
@@ -5403,5 +5405,185 @@ pub fn require_non_zst<T>() -> usize {
             });
         });
         assert!(checked_unit_err, "unit_inst check must execute before fatal error abort");
+    }
+
+    #[test]
+    fn intra_crate_unsafe_fn_callee_admitted_and_foreign_unsafe_refused() {
+        let _guard = TEST_COMPILER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static USING_INTERNAL_FEATURES: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let src = r#"
+#![allow(dead_code)]
+
+unsafe extern "C" {
+    fn foreign_unsafe_helper() -> usize;
+}
+
+unsafe extern "C" fn local_unsafe_c_helper() -> usize {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn local_unsafe_no_mangle_helper() -> usize {
+    2
+}
+
+unsafe fn local_unsafe_len_check(len: usize) -> usize {
+    len
+}
+
+unsafe fn generic_unsafe_helper<T>(_p: *mut T) -> usize {
+    core::mem::size_of::<T>()
+}
+
+pub struct WeakSliceMut<T> {
+    _marker: core::marker::PhantomData<T>,
+}
+
+impl<T> WeakSliceMut<T> {
+    pub unsafe fn from_raw_parts_mut(data: *mut T, len: usize) -> (*mut T, usize) {
+        let checked = unsafe { local_unsafe_len_check(len) };
+        (data, checked)
+    }
+}
+
+pub fn safe_wrapper_calling_local_unsafe<T>(_x: &T, len: usize) -> usize {
+    unsafe { local_unsafe_len_check(len) }
+}
+
+pub unsafe fn call_foreign_unsafe<T>(_p: *mut T) -> usize {
+    unsafe { foreign_unsafe_helper() }
+}
+
+pub unsafe fn call_local_unsafe_c<T>(_p: *mut T) -> usize {
+    unsafe { local_unsafe_c_helper() }
+}
+
+pub unsafe fn call_local_unsafe_no_mangle<T>(_p: *mut T) -> usize {
+    unsafe { local_unsafe_no_mangle_helper() }
+}
+
+pub unsafe fn call_generic_unsafe<T>(p: *mut T) -> usize {
+    unsafe { generic_unsafe_helper::<T>(p) }
+}
+"#;
+        let sysroot = test_explicit_sysroot();
+        let mut opts = rustc_session::config::Options::default();
+        opts.sysroot.explicit = Some(sysroot.clone());
+        opts.sysroot.default = sysroot;
+        opts.crate_types = vec![rustc_session::config::CrateType::Rlib];
+        opts.cg.opt_level = "0".to_owned();
+        opts.debug_assertions = false;
+        opts.cg.debug_assertions = Some(false);
+        opts.cg.overflow_checks = Some(false);
+        opts.cg.panic = Some(PanicStrategy::Abort);
+        opts.unstable_opts.mir_preserve_ub = true;
+        opts.unstable_opts.mir_opt_level = Some(0);
+        opts.unstable_opts.allow_features = Some(Vec::new());
+        crate::ctfe::clear_staged_session_declared_env();
+        let config = rustc_interface::Config {
+            opts,
+            crate_cfg: Vec::new(),
+            crate_check_cfg: Vec::new(),
+            input: rustc_session::config::Input::Str {
+                name: rustc_span::FileName::Custom("unsafe_callee_family_test".into()),
+                input: src.to_owned(),
+            },
+            output_dir: None,
+            output_file: None,
+            ice_file: None,
+            file_loader: None,
+            lint_caps: Default::default(),
+            psess_created: None,
+            track_state: None,
+            register_lints: None,
+            override_queries: Some(crate::family::override_session_queries),
+            extra_symbols: Vec::new(),
+            make_codegen_backend: None,
+            using_internal_features: &USING_INTERNAL_FEATURES,
+        };
+        rustc_interface::run_compiler(config, |compiler| {
+            let krate = rustc_interface::passes::parse(&compiler.sess);
+            rustc_interface::passes::create_and_enter_global_ctxt(compiler, krate, |tcx| {
+                let find_def = |suffix: &str| {
+                    tcx.hir_crate_items(())
+                        .definitions()
+                        .find(|d| tcx.def_path_str(d.to_def_id()).ends_with(suffix))
+                        .unwrap_or_else(|| panic!("find {suffix}"))
+                };
+
+                // 1. Generic `unsafe fn` family calling an intra-crate
+                //    `unsafe fn` helper lowers cleanly, preserves `is_unsafe`,
+                //    and matches concrete capture via parity.
+                let from_raw = find_def("WeakSliceMut::<T>::from_raw_parts_mut");
+                let from_raw_fam =
+                    lower_family(tcx, from_raw).expect("lower WeakSliceMut::from_raw_parts_mut");
+                assert!(from_raw_fam.is_unsafe, "family must preserve is_unsafe = true");
+                assert_eq!(from_raw_fam.schema.callees.len(), 1);
+                assert_eq!(
+                    from_raw_fam.schema.callees[0].expected_identity,
+                    "rust-path-v1::local_unsafe_len_check"
+                );
+                let mono_env = TypingEnv::fully_monomorphized();
+                let u32_inst = ty::Instance::try_resolve(
+                    tcx,
+                    mono_env,
+                    from_raw.to_def_id(),
+                    tcx.mk_args(&[tcx.types.u32.into()]),
+                )
+                .unwrap()
+                .unwrap();
+                let lookup = |id: &str| (id == "rust-path-v1::local_unsafe_len_check").then_some(3);
+                let ga = extract_closed_gen_args(tcx, &from_raw_fam, u32_inst, &lookup)
+                    .expect("extract GenArgs for WeakSliceMut::<u32>::from_raw_parts_mut");
+                assert_eq!(ga.callees, vec![3]);
+                let concrete = crate::family::parity::extract_concrete_body(tcx, u32_inst, &lookup)
+                    .expect("extract concrete WeakSliceMut::<u32>::from_raw_parts_mut");
+                assert!(concrete.is_unsafe());
+                crate::family::parity::check_parity(&from_raw_fam, &ga, &concrete)
+                    .expect("generic unsafe fn family must match concrete capture");
+
+                // 2. Safe generic wrapper calling an intra-crate `unsafe fn`
+                //    preserves `is_unsafe = false` and passes parity.
+                let safe_wrap = find_def("safe_wrapper_calling_local_unsafe");
+                let safe_fam =
+                    lower_family(tcx, safe_wrap).expect("lower safe_wrapper_calling_local_unsafe");
+                assert!(!safe_fam.is_unsafe, "safe wrapper must keep is_unsafe = false");
+                assert_eq!(safe_fam.schema.callees.len(), 1);
+                let safe_inst = ty::Instance::try_resolve(
+                    tcx,
+                    mono_env,
+                    safe_wrap.to_def_id(),
+                    tcx.mk_args(&[tcx.types.u32.into()]),
+                )
+                .unwrap()
+                .unwrap();
+                let safe_ga = extract_closed_gen_args(tcx, &safe_fam, safe_inst, &lookup)
+                    .expect("extract GenArgs for safe_wrapper_calling_local_unsafe::<u32>");
+                let safe_con =
+                    crate::family::parity::extract_concrete_body(tcx, safe_inst, &lookup)
+                        .expect("extract concrete safe_wrapper_calling_local_unsafe::<u32>");
+                crate::family::parity::check_parity(&safe_fam, &safe_ga, &safe_con)
+                    .expect("safe wrapper family must match concrete capture");
+
+                // 3. Unverified/foreign/non-Rust-ABI/no_mangle/generic unsafe
+                //    callees must remain rejected fail-closed.
+                let err = lower_family(tcx, find_def("call_foreign_unsafe"))
+                    .expect_err("foreign unsafe extern \"C\" callee must fail closed");
+                assert!(err.contains("foreign"), "unexpected foreign error: {err}");
+
+                let err = lower_family(tcx, find_def("call_local_unsafe_c"))
+                    .expect_err("local unsafe extern \"C\" callee must fail closed");
+                assert!(err.contains("extern \"Rust\""), "unexpected extern C error: {err}");
+
+                let err = lower_family(tcx, find_def("call_local_unsafe_no_mangle"))
+                    .expect_err("local #[no_mangle] unsafe callee must fail closed");
+                assert!(err.contains("NO_MANGLE"), "unexpected no_mangle error: {err}");
+
+                let err = lower_family(tcx, find_def("call_generic_unsafe"))
+                    .expect_err("generic intra-crate unsafe callee must fail closed");
+                assert!(err.contains("generic or bounded"), "unexpected generic error: {err}");
+            });
+        });
     }
 }
