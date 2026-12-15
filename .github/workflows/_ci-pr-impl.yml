@@ -160,6 +160,15 @@ jobs:
           if not build_envs_inc:
               build_envs_inc.append({"arch": "x86_64", "include_blobs": "true", "runner": "ubuntu-24.04"})
 
+          def needed_eph_arches(env_id, blob_ids):
+              arches = set()
+              if env_id in missing_envs:
+                  arches.add(str(envs_tbl.get(env_id, {}).get("arch", "x86_64")))
+              for b in blob_ids:
+                  if b in missing_blobs:
+                      arches.add(str(blobs_tbl.get(b, {}).get("arch", "x86_64")))
+              return arches
+
           preflight_cached = False
           preflight_needs_eph = False
           ind_inc, ws_inc, bundle_inc = [], [], []
@@ -169,7 +178,9 @@ jobs:
               needs_b = bool(c.get("needs_ws_bundle", False))
               c_env = str(c.get("env_id", ""))
               c_blobs = list((c.get("data_blobs") or {}).keys())
-              eph = needs_envs and (not cached) and (c_env in missing_envs or any(b in missing_blobs for b in c_blobs))
+              eph_arches = needed_eph_arches(c_env, c_blobs) if (needs_envs and not cached) else set()
+              eph_x86 = "x86_64" in eph_arches
+              eph_arm = "aarch64" in eph_arches
               match = shard_re.match(label)
               if match and match.group(1) in checks_tbl:
                   base_id, shard = match.group(1), match.group(2)
@@ -181,19 +192,19 @@ jobs:
               runner = resolve_runner(rsize, arch, cached)
               if base_id == "preflight":
                   preflight_cached = cached
-                  preflight_needs_eph = eph
+                  preflight_needs_eph = eph_x86
               elif base_id == "ws-test":
-                  ws_inc.append({"shard": shard, "label": label, "runner": runner, "cached": cached, "eph": eph})
+                  ws_inc.append({"shard": shard, "label": label, "runner": runner, "cached": cached, "eph": eph_x86})
               elif needs_b:
-                  bundle_inc.append({"check": base_id, "label": label, "shard": shard, "runner": runner, "cached": cached, "eph": eph})
+                  bundle_inc.append({"check": base_id, "label": label, "shard": shard, "runner": runner, "cached": cached, "eph": eph_x86})
               else:
-                  ind_inc.append({"check": base_id, "label": label, "shard": shard, "runner": runner, "arch": arch, "cached": cached, "eph": eph})
+                  ind_inc.append({"check": base_id, "label": label, "shard": shard, "runner": runner, "arch": arch, "cached": cached, "eph_x86": eph_x86, "eph_arm": eph_arm})
 
           ws_cfg = m.get("stage1", {}).get("ws_bundle", {})
           ws_size = str(ws_cfg.get("runner_size", "heavy"))
           ws_env = str(ws_cfg.get("env", ""))
           ws_blobs = list(ws_cfg.get("data_blobs") or [])
-          build_ws_needs_eph = needs_envs and needs_ws and (ws_env in missing_envs or any(b in missing_blobs for b in ws_blobs))
+          build_ws_needs_eph = needs_envs and needs_ws and ("x86_64" in needed_eph_arches(ws_env, ws_blobs))
           build_ws_runner = resolve_runner(ws_size, "x86_64", not needs_ws)
           dump = lambda obj: json.dumps(obj, separators=(",", ":"), sort_keys=True)
           build_envs_json = dump({"include": build_envs_inc})
@@ -466,12 +477,18 @@ jobs:
         with:
           name: ci-plan
           path: ${{ runner.temp }}/plan-bundle
-      - name: Download ephemeral environment artifacts
-        if: ${{ matrix.eph }}
+      - name: Download ephemeral x86_64 environment artifacts
+        if: ${{ matrix.eph_x86 }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: env-artifacts-${{ matrix.arch }}
-          path: ${{ runner.temp }}/ephemeral-envs
+          name: env-artifacts-x86_64
+          path: ${{ runner.temp }}/ephemeral-envs-x86_64
+      - name: Download ephemeral aarch64 environment artifacts
+        if: ${{ matrix.eph_arm }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: env-artifacts-aarch64
+          path: ${{ runner.temp }}/ephemeral-envs-aarch64
       - name: Bootstrap and run Stage-2 independent check
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -519,6 +536,11 @@ jobs:
             SHARD_ARGS=(--shard "${SHARD}")
           fi
           mkdir -p "${RUNNER_TEMP}/ephemeral-envs"
+          for eph_dir in "${RUNNER_TEMP}/ephemeral-envs-x86_64" "${RUNNER_TEMP}/ephemeral-envs-aarch64"; do
+            if [ -d "${eph_dir}" ]; then
+              find "${eph_dir}" -mindepth 1 -maxdepth 1 -exec mv -t "${RUNNER_TEMP}/ephemeral-envs" {} +
+            fi
+          done
           "${RUNNER_TEMP}/anneal-ci" run-check "${CHECK_ID}" \
             "${SHARD_ARGS[@]}" \
             --manifest "${RUNNER_TEMP}/plan-bundle/checks.v2.toml" \
