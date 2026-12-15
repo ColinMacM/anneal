@@ -1716,6 +1716,8 @@ bytes with `Anneal.ElfX86.decodeStream` and executing `evalAsmStream`. -/
     ∃ r, evalAsmProg ep q = some r ∧ out = .returned r q.savedState
   diverges         := fun _ _ => False
   faultsUB         := fun ep q => evalAsmProg ep q = none
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 /-- Constructive `ModelTotal` proof for `asmLeafModel` (`0` axioms). -/
 theorem asmLeafModel_modelTotal : ExtensibleLink.ModelTotal asmLeafModel := by

@@ -166,9 +166,11 @@ namespace Proof
 open Trusted.MirAst Trusted.MirSemantics Anneal.MirWp
 
 -- `Expected.claim` is `UnitTheoremV2` or `CrateTheoremV2`. Replace the
--- placeholder hole below with a `BodyVerifiedV2` proof (static admission
--- and `WellFormedV2` for every valid `Query`) for each captured body in
--- `Captured.program.bodies`, for example by evaluating `execProgV2`.
+-- placeholder hole below with a `BodyVerifiedWithCallSafetyV2` proof for
+-- each captured body in `Captured.program.bodies`: a `BodyVerifiedV2` proof
+-- (static admission and `WellFormedV2` for every valid `Query`, for example
+-- by evaluating `execProgV2`) and, when the program calls an intra-crate
+-- `unsafe fn`, `CallSiteSafetyV2` for every valid `Query`.
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, True.intro⟩
   exact ?_
@@ -940,6 +942,13 @@ mod tests {
         assert!(proof.starts_with("module\nprelude\npublic import Expected\n"));
         assert!(proof.contains("public theorem verify : Expected.claim := by\n"), "{proof}");
         assert!(proof.contains("UnitTheoremV2") && proof.contains("BodyVerifiedV2"), "{proof}");
+        // The scaffold names the complete per-body obligation, which includes
+        // call-site safety, not only the `BodyVerifiedV2` building block.
+        assert!(
+            proof.contains("`BodyVerifiedWithCallSafetyV2` proof")
+                && proof.contains("`CallSiteSafetyV2`"),
+            "{proof}"
+        );
     }
 
     #[test]

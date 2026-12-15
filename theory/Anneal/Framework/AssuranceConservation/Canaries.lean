@@ -139,6 +139,8 @@ theorem not_mem_cons {α : Type} {x y : α} {ys : List α}
   produces         := fun _ _ _ => False
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 @[expose] def stuckImpossibleEntry : VerifiedEntry Unit Nat Nat Unit where
   identity         := "c_checked_mul_add"
@@ -268,6 +270,8 @@ theorem canary_admittedTotalBody_rejects_all_vacuous_callees :
   produces         := fun _ q out => demoGuestEval q = out
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 theorem bridgedGuestModel_admittedTotal :
     AdmittedTotalBody bridgedGuestModel () 0 () where
@@ -1084,6 +1088,8 @@ callee stub) over `(Nat × Nat × Nat)` queries. -/
     out = .returned (addScaledMetadataSpec q) ()
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 theorem mkCallerWithStubModel_total (pid localId stubId : String) :
     ModelTotal (mkCallerWithStubModel pid localId stubId) :=
@@ -1119,6 +1125,8 @@ theorem mkCallerWithStubModel_total (pid localId stubId : String) :
     out = .returned (addScaledMetadataSpec q) ()
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 theorem mkLeafModel_total (pid localId : String) :
     ModelTotal (mkLeafModel pid localId) :=

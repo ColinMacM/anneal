@@ -1838,7 +1838,10 @@ fn resolve_canonical_root_contract(canonical_root: &str) -> Result<(String, &'st
             Ok((format!("BodyVerified ({canonical_root})"), "Specs.safety"))
         }
         "Trusted.MirSemantics.CrateTheoremV2" | "Trusted.MirSemantics.UnitTheoremV2" => {
-            Ok((format!("BodyVerifiedV2 ({canonical_root})"), "SpecsV2.safety"))
+            // Profile v2 roots quantify over `BodyVerifiedWithCallSafetyV2`,
+            // which also discharges `SpecsV2.safety` at intra-crate calls to
+            // callees declared `unsafe`; `BodyVerifiedV2` alone does not.
+            Ok((format!("BodyVerifiedWithCallSafetyV2 ({canonical_root})"), "SpecsV2.safety"))
         }
         "Trusted.Framework.CrateMirEnvelopeTheorem"
         | "Trusted.Framework.UnitMirEnvelopeTheorem" => Err(format!(
@@ -3834,7 +3837,10 @@ mod tests {
             &sample_hash('c'),
         )
         .unwrap();
-        assert_eq!(v2[0].theorem, "BodyVerifiedV2 (Trusted.MirSemantics.UnitTheoremV2)");
+        assert_eq!(
+            v2[0].theorem,
+            "BodyVerifiedWithCallSafetyV2 (Trusted.MirSemantics.UnitTheoremV2)"
+        );
         assert!(
             v2[0]
                 .clauses

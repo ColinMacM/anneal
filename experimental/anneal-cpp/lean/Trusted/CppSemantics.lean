@@ -171,7 +171,13 @@ noncomputable def cppExecForBody (p : CppProgram) (defId : Nat) : CppProgram :=
 /-- Rung-0 C11 `ExecutionModel` parameterized by `policy` and the `records`
 layout table, which admission requires to equal the program's own. Unbridged
 until a Pass-2 correspondence to a reference C semantics lands
-(`OracleGrade.unbridged "cpp_rung0_c11"`). -/
+(`OracleGrade.unbridged "cpp_rung0_c11"`).
+
+Rung 0 states no call-site safety obligation
+(`hasUnsafeCall := fun _ => false`, `callSafetyAt := fun _ _ _ => True`),
+although every body has `bodyIsUnsafe = true` and the step relation admits
+intra-program `.call`: a callee's `safetyPre` is not discharged at its call
+sites. -/
 @[reducible] noncomputable def CppProfileRung0 (policy : CppLangPolicy)
     (records : List CppRecordDef) :
     ExecutionModel CppProgram CppBody CppSignature CppQuery CppVal CppMemory :=
@@ -196,7 +202,9 @@ until a Pass-2 correspondence to a reference C semantics lands
     wellFormed := CppWellFormed
     produces := CppProduces
     diverges := CppDiverges
-    faultsUB := CppFaultsUB }
+    faultsUB := CppFaultsUB
+    hasUnsafeCall := fun _ => false
+    callSafetyAt := fun _ _ _ => True }
 
 /-- C11 verified contract entry alias. -/
 abbrev CppVerifiedEntry :=

@@ -81,7 +81,9 @@ def canaryCallerModel : ExecutionModel Unit Bool Unit Unit Unit Unit :=
     wellFormed       := fun _ _ => True
     produces         := fun _ _ out => out = .returned () ()
     diverges         := fun _ _ => False
-    faultsUB         := fun _ _ => False }
+    faultsUB         := fun _ _ => False
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 /-- Concrete callee `ExecutionModel` for `canary_cross_lang_link_inhabited`,
 implementing `"ext_callee"` as a verified local entry under an unbridged
@@ -111,7 +113,9 @@ def canaryCalleeModel : ExecutionModel Unit Unit Unit Unit Unit Unit :=
     wellFormed       := fun _ _ => True
     produces         := fun _ _ out => out = .returned () ()
     diverges         := fun _ _ => False
-    faultsUB         := fun _ _ => False }
+    faultsUB         := fun _ _ => False
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 /-- Concrete unbridged ABI `SimConv` for `canary_cross_lang_link_inhabited`. -/
 def canarySimConv : SimConv Unit Unit Unit Unit Unit Unit Unit Unit Unit :=

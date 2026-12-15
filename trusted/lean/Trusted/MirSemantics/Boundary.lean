@@ -874,6 +874,19 @@ noncomputable def MirBodyAdmittedV2 (p : Program) (body : Body) : Bool :=
 in `p`, quantifying over both `q.args` and caller-supplied heap/stack memory
 `q.callerMem`.
 
+`BodyVerifiedV2` is an internal building block, not a complete per-body
+obligation. It establishes that `body` executes without undefined behavior
+under its own `safetyPre`, but it does not discharge the safety precondition
+of any intra-crate `unsafe fn` that `body` calls: `bodyCallAdmittedV2` admits
+such callees, and their bodies run inside the caller's execution without
+checking the callee's `specs.safety`. The complete per-body obligation is
+`BodyVerifiedWithCallSafetyV2`, which adds `CallSiteSafetyV2` whenever
+`programHasUnsafeCallV2 p = true`. `ProgramVerifiedV2` (and through it
+`CrateTheoremV2` and `UnitTheoremV2`) quantifies over
+`BodyVerifiedWithCallSafetyV2`, never over `BodyVerifiedV2` directly, and the
+target audit rejects a canonical root that does otherwise
+(`TrustedBoundary.verifyCallSafetyWiring`).
+
 Profile v2 does not model Rust's aliasing rules (Stacked Borrows or Tree
 Borrows). Reference validity and mutable-reference disjointness are checked
 only for entry arguments (`ValidEntryArgsV2`), for the arguments of

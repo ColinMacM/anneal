@@ -133,7 +133,10 @@ Pass-1 post-cleanup MIR proof. -/
 `MirProfileV2` instantiate this builder below, and additional MIR profiles plug
 in their per-profile static admission, entry-domain, well-formedness, behavior,
 divergence, and required-gap predicates without duplicating contract or
-envelope definitions. -/
+envelope definitions. `hasUnsafeCallFn` and `callSafetyAtFn` have no defaults,
+so every profile states explicitly whether its step relation admits calls to
+intra-crate `unsafe fn` callees and how their safety preconditions are
+discharged at the call site. -/
 @[reducible] noncomputable def mkMirExecutionModel
     (profileId : String)
     (profileVersion : Nat)
@@ -150,9 +153,8 @@ envelope definitions. -/
     (behaviorFn : Program → Query → TerminalOut → Prop)
     (divergesFn : Program → Query → Prop)
     (faultsUBFn : Program → Query → Prop)
-    (hasUnsafeCallFn : Program → Bool := fun _ => false)
-    (callSafetyAtFn : Program → (String → Query → Prop) → Query → Prop :=
-      fun _ _ _ => True) :
+    (hasUnsafeCallFn : Program → Bool)
+    (callSafetyAtFn : Program → (String → Query → Prop) → Query → Prop) :
     ExecutionModel Program Body MirSignature Query Val CallerMemory :=
   { profileId := profileId
     oracleGrade := oracleGrade
@@ -200,7 +202,12 @@ against the `deinitMovedPlace := true` `lean-miri` configuration
 (`OracleGrade.biFaultEquiv "lean_miri_v1_deinit_moved_place"`, requiring
 `defaultMirDownstreamGaps` unconditionally and
 `DisclosedGap.configuredReferenceScope` whenever `existsWitness` is claimed).
--/
+
+Profile v1 has no call-site safety obligation
+(`hasUnsafeCall := fun _ => false`, `callSafetyAt := fun _ _ _ => True`)
+because `callsAdmitted` rejects every `.call` whose callee has
+`isUnsafe = true`, so a program that calls an intra-crate `unsafe fn` fails
+closed at `initState`. -/
 @[reducible] noncomputable def MirProfileV1 :
     ExecutionModel Program Body MirSignature Query Val CallerMemory :=
   mkMirExecutionModel
@@ -219,6 +226,8 @@ against the `deinitMovedPlace := true` `lean-miri` configuration
     Behavior
     Diverges
     (fun p q => ReachesResult p q (.fault .undefined))
+    (fun _ => false)
+    (fun _ _ _ => True)
 
 /-- Check that a returned Profile v2 `(ret, mem)` satisfies `checkValV2` on
 `body.locals[0]`, `validCallerMemory`, caller-memory reference confinement

@@ -73,6 +73,8 @@ open Anneal.Framework.BoundaryKit
   produces         := fun _ q out => demoGuestEval q = out
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 /-- Abort-free guest fixture (`q = 0` returns, `q ≥ 1` returns) for positive
 literal-termination (`{terminates := true, noAbort := true}`) envelope

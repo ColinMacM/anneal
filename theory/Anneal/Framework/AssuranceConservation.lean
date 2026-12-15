@@ -1369,7 +1369,10 @@ mandatory proof witness `hValid : BoundaryBridgeValid isPinnedRef M tr kind`:
    can ever be erased; and
 5. Gates `ClaimShape.termination` via `boundaryClaimShapeGaps` so `.forwardSim`
    guests or `.forwardSim` boundary bridges disclose their unreflected
-   termination assumptions when composed with an `.unbridged` partner. -/
+   termination assumptions when composed with an `.unbridged` partner.
+
+The wrapped model states no call-site safety obligation: it does not forward
+`M.hasUnsafeCall` or `M.callSafetyAt`. -/
 @[expose] def withAttributedBoundary
     {Prog Body Sig Query Ret Ret' Mem : Type}
     (isPinnedRef : BoundaryRefOracle Prog Query Ret' Mem → Prop)
@@ -1409,7 +1412,9 @@ mandatory proof witness `hValid : BoundaryBridgeValid isPinnedRef M tr kind`:
     wellFormed       := boundaryWellFormed M kind
     produces         := boundaryProduces M tr kind
     diverges         := boundaryDiverges M tr kind
-    faultsUB         := boundaryFaultsUB M kind }
+    faultsUB         := boundaryFaultsUB M kind
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 /-- Standard unbridged outcome-boundary wrapper
 (`isPinnedRef := noPinnedBoundaryRef`, `kind := .unbridged`). -/

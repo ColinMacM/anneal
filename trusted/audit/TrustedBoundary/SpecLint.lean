@@ -2572,6 +2572,90 @@ def canonicalRootInfo? : Name → Option (Name × Bool)
     some (`Trusted.Concurrency.ConcurrentClient.mk, false)
   | _ => none
 
+/-- MIR `ExecutionModel` constants allowed to answer `hasUnsafeCall` with the
+constant `false`. A model belongs here only if its step relation refuses every
+call to an `unsafe fn` callee, as Profile v1 does through `callsAdmitted`. -/
+def noUnsafeCallModels : List Name := [`Trusted.Framework.MirProfileV1]
+
+/-- Search the `Trusted.*` definitions reachable from `root` for one whose body
+references `forbidden`, without looking inside `barrier`. Returns the
+referencing declaration, or `none` if there is none. Fails if more than
+`maxDecls` declarations are reachable. -/
+def findRefOutsideBarrier? (env : Environment) (inScope : Name → Bool)
+    (root barrier forbidden : Name) (maxDecls : Nat := 4096) :
+    IO (Option Name) := do
+  let mut seen : NameSet := {}
+  seen := seen.insert root
+  let mut queue : Array Name := #[root]
+  for idx in [0:maxDecls] do
+    let some n := queue[idx]? | return none
+    let some val := (findInScope? env inScope n).bind (·.value? true)
+      | continue
+    for c in val.getUsedConstants do
+      if c == forbidden then
+        return some n
+      if c != barrier && c.getRoot == `Trusted && !seen.contains c then
+        seen := seen.insert c
+        queue := queue.push c
+  if queue.size > maxDecls then
+    fail (s!"call-site safety guard: more than {maxDecls} declarations " ++
+      s!"reachable from {root}")
+  return none
+
+/-- Reject a canonical target theorem root that skips callee safety discharge
+at intra-crate calls to `unsafe fn` callees. Profile v2 and envelope models
+admit such calls and run the callee's body without checking its safety
+precondition, so the root must discharge that precondition at each call site.
+
+1. A Profile v2 root (`CrateTheoremV2`, `UnitTheoremV2`) must reach
+   `BodyVerifiedV2` only through `BodyVerifiedWithCallSafetyV2`, which adds
+   `CallSiteSafetyV2`. Any other `Trusted.*` definition between the root and
+   `BodyVerifiedV2` would state the per-body obligation without call-site
+   safety.
+2. For an envelope root, every `ExecutionModel` constant that
+   `mirEnvelopeModel` can select must demand call-site safety on some program:
+   if `hasUnsafeCall` reduces to `false` on an opaque program, the model must
+   be listed in `noUnsafeCallModels`. A model added to `mirEnvelopeModel`
+   therefore cannot disable call-site safety without an edit to that list.
+
+Both checks reject only what they find. They pass when the declarations they
+inspect are absent from `env`, as in reduced models that define a canonical
+root without these declarations. Profile v1 roots need neither check because
+`callsAdmitted` rejects calls to `unsafe fn` callees. -/
+def verifyCallSafetyWiring (env : Environment) (canonicalRoot : Name)
+    (inScope : Name → Bool := fun _ => true) : IO Unit := do
+  if canonicalRoot == `Trusted.MirSemantics.CrateTheoremV2 ||
+      canonicalRoot == `Trusted.MirSemantics.UnitTheoremV2 then
+    if let some decl ← findRefOutsideBarrier? env inScope canonicalRoot
+        `Trusted.MirSemantics.BodyVerifiedWithCallSafetyV2
+        `Trusted.MirSemantics.BodyVerifiedV2 then
+      fail (s!"call-site safety guard: {decl} references " ++
+        "Trusted.MirSemantics.BodyVerifiedV2 outside " ++
+        "Trusted.MirSemantics.BodyVerifiedWithCallSafetyV2")
+  if canonicalRootInfo? canonicalRoot matches some (_, true) then
+    let selector := `Trusted.Framework.mirEnvelopeModel
+    let some selVal := (findInScope? env inScope selector).bind (·.value? true)
+      | return
+    let progFVar : FVarId := { name := `_anneal_call_safety_prog }
+    for m in selVal.getUsedConstants do
+      let some mCi := findInScope? env inScope m | continue
+      let ty := peelMData mCi.type
+      unless ty.getAppFn.constName? == some `Trusted.Framework.ExecutionModel &&
+          ty.getAppNumArgs == 6 && mCi.levelParams.isEmpty do
+        continue
+      let tyArgs := ty.getAppArgs
+      let lctx := ({} : LocalContext)
+        |>.mkLocalDecl progFVar `p tyArgs[0]! .default .default
+      let hasUnsafeCall := mkApp
+        (mkAppN (mkConst `Trusted.Framework.ExecutionModel.hasUnsafeCall)
+          (tyArgs.push (mkConst m)))
+        (.fvar progFVar)
+      if extractBoolLit? env lctx hasUnsafeCall == some false &&
+          !noUnsafeCallModels.contains m then
+        fail (s!"call-site safety guard: ExecutionModel {m} answers " ++
+          "hasUnsafeCall with constant false but is not listed in " ++
+          "noUnsafeCallModels")
+
 /-- Return `true` when peeling leading `.forallE` binders (instantiating each
 binder into a fresh `LocalContext` free variable before `kernelWhnfSafe`) from
 `ty` produces an application of a typeclass in `classNames`. -/

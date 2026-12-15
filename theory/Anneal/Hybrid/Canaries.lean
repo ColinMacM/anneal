@@ -506,7 +506,9 @@ theorem canary_rung15_preserving :
     wellFormed := fun _ _ => True
     produces := fun _ q o => o = .returned (impl q) ()
     diverges := fun _ _ => False
-    faultsUB := fun _ _ => False }
+    faultsUB := fun _ _ => False
+    hasUnsafeCall := fun _ => false
+    callSafetyAt := fun _ _ _ => True }
 
 @[expose] def toyContract : FnContract Nat (Option Nat) Unit :=
   { effects := totalMask }

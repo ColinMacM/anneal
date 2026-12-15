@@ -107,6 +107,8 @@ private theorem not_mem_cons {α : Type} {x y : α} {ys : List α}
   produces         := fun _ _ _ => False
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 @[expose] def silentStuckExecModel :
     ExecutionModel Unit Unit Unit Nat Nat Unit :=
@@ -273,6 +275,8 @@ theorem dagEffectiveGaps_preserves_homonym_and_rejects_cycle :
   produces         := fun _ q out => out = .returned (fn q) ()
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 theorem mkTwoBodyDetModel_modelTotal (pid localName stubName : String)
     (fn : Nat → Nat) :
@@ -307,6 +311,8 @@ theorem mkTwoBodyDetModel_modelTotal (pid localName stubName : String)
   produces         := fun _ q out => out = .returned (fn q) ()
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 theorem mkOneBodyDetModel_modelTotal (pid localName : String)
     (fn : Nat → Nat) :
@@ -1760,6 +1766,8 @@ exact sum or nondeterministically aborts when `usizeMax64 < base + m * k`. -/
       (usizeMax64 < addScaledMetadataSpec t ∧ out = .aborted ())
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 /-- Narrower core model refining `addScaledExtModel` (`produces` is a strict
 subset of `addScaledExtModel.produces`). -/
@@ -1791,6 +1799,8 @@ subset of `addScaledExtModel.produces`). -/
     out = .returned (addScaledMetadataSpec t) ()
   diverges         := fun _ _ => False
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 @[expose] def addScaledVerifiedEntry :
     VerifiedEntry Unit (Nat × Nat × Nat) Nat Unit where

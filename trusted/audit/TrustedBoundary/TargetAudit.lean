@@ -1303,6 +1303,7 @@ def targetAuditObligation (sess : SessionState) (j : Json)
     return out
   let displayName (n : Name) : String := n.toStringWithSep "." false
   let inScope := inReachScope reachBaseKenv reached
+  verifyCallSafetyWiring checkedEnv canonicalRoot inScope
   let authoredSpecDefs ← resolveAuthoredSpecDefs j checkedEnv env arts specMods
     expectedIsMod specAllConsts expectedReached specName inScope
   let specWarnings :=

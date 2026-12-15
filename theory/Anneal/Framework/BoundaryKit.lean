@@ -301,7 +301,9 @@ entries). -/
   (∀ oid, M.oracleGrade = .forwardSim oid → pol.boundaryId ≠ oid)
 
 /-- Wrap `M` with outcome-boundary trampoline policy `pol` by projecting every
-boundary-transformed field from `pol.deriveBoundaryFields M`. -/
+boundary-transformed field from `pol.deriveBoundaryFields M`. The wrapped
+model states no call-site safety obligation: it does not forward
+`M.hasUnsafeCall` or `M.callSafetyAt`. -/
 @[expose] def withOutcomeBoundary {Prog Body Sig Query Ret Ret' Mem : Type}
     (pol : BoundaryOutcomePolicy Ret Ret')
     (M : ExecutionModel Prog Body Sig Query Ret Mem) :
@@ -328,7 +330,9 @@ boundary-transformed field from `pol.deriveBoundaryFields M`. -/
     wellFormed       := M.wellFormed
     produces         := b.produces
     diverges         := b.diverges
-    faultsUB         := M.faultsUB }
+    faultsUB         := M.faultsUB
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 /-- Sandbox trap-catching policy: `.aborted m ↦ .returned none m`. Because
 `remapsAbort = true`, both `withOutcomeBoundary` (`diverges`) and `liftEffects`
@@ -721,6 +725,8 @@ private def witnessGuestModel (Ret : Type) (pid : String)
   produces         := fun _ _ out => prod out
   diverges         := fun _ _ => div
   faultsUB         := fun _ _ => False
+  hasUnsafeCall    := fun _ => false
+  callSafetyAt     := fun _ _ _ => True
 
 /-- Exactness (soundness and maximality) of `BoundaryOutcomePolicy.liftEffects`
 against `withOutcomeBoundary`: each bit of `pol.liftEffects eff` is `true` if

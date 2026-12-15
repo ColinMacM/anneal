@@ -287,7 +287,9 @@ private theorem ne_str_len {a b : String}
     wellFormed       := fun _ _ => True
     produces         := fun _ _ out => out = .returned () ()
     diverges         := fun _ _ => False
-    faultsUB         := fun _ _ => False }
+    faultsUB         := fun _ _ => False
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 @[expose] def dagCalleeModel : ExecutionModel Unit Unit Unit Unit Unit Unit :=
   { profileId        := "dag_leaf_v1"
@@ -314,7 +316,9 @@ private theorem ne_str_len {a b : String}
     wellFormed       := fun _ _ => True
     produces         := fun _ _ out => out = .returned () ()
     diverges         := fun _ _ => False
-    faultsUB         := fun _ _ => False }
+    faultsUB         := fun _ _ => False
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 @[expose] def dagSim : SimConv Unit Unit Unit Unit Unit Unit Unit Unit Unit :=
   { convId    := "dag_abi_v1"
@@ -772,7 +776,9 @@ theorem canary_stubDischarged_withUnwindCatch :
     wellFormed       := fun _ _ => True
     produces         := fun _ _ out => out = .returned 0 () ∨ out = .unwound ()
     diverges         := fun _ _ => False
-    faultsUB         := fun _ _ => False }
+    faultsUB         := fun _ _ => False
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 @[expose] def unwindCatchCallerModel :
     ExecutionModel Unit Unit Unit Unit Nat Unit :=
@@ -800,7 +806,9 @@ theorem canary_stubDischarged_withUnwindCatch :
     wellFormed       := fun _ _ => True
     produces         := fun _ _ out => out = .returned 0 ()
     diverges         := fun _ _ => False
-    faultsUB         := fun _ _ => False }
+    faultsUB         := fun _ _ => False
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 private theorem not_mem_singleton_of_ne {α : Type} {a b : α} (hNe : a ≠ b) :
     ¬ (a ∈ [b]) := by
@@ -953,7 +961,9 @@ theorem canary_unwindCatch_unbridged_base_gaps_survive :
     wellFormed       := fun _ _ => True
     produces         := fun _ _ out => out = .returned 0 ()
     diverges         := fun _ _ => False
-    faultsUB         := fun _ _ => False }
+    faultsUB         := fun _ _ => False
+    hasUnsafeCall    := fun _ => false
+    callSafetyAt     := fun _ _ _ => True }
 
 @[expose] def unwindCatchRootEntry : VerifiedEntry Unit Unit Nat Unit :=
   { identity := "caller_root"

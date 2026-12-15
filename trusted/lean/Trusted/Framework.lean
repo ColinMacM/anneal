@@ -133,15 +133,17 @@ structure ExecutionModel (Prog Body Sig Query Ret Mem : Type) where
   diverges         : Prog → Query → Prop
   faultsUB         : Prog → Query → Prop
   /-- Whether `prog` contains any call site targeting an intra-crate `unsafe fn`
-  whose safety precondition must be discharged at the call site. Defaults to
-  `false` for models that refuse calls to `unsafe fn` callees at step time. -/
-  hasUnsafeCall    : Prog → Bool := fun _ => false
+  whose safety precondition must be discharged at the call site. This field
+  has no default: every model states its call-site safety policy explicitly,
+  and only a model whose step relation refuses calls to `unsafe fn` callees
+  may answer `fun _ => false`. -/
+  hasUnsafeCall    : Prog → Bool
   /-- Call-site safety-precondition discharge obligation for an execution
   starting at `(prog, q)`: every reachable intra-crate call to an `unsafe fn`
-  callee must satisfy `safetyFn calleeIdentity callQuery`. Defaults to `True`
-  for models that refuse calls to `unsafe fn` callees at step time. -/
-  callSafetyAt     : Prog → (String → Query → Prop) → Query → Prop :=
-    fun _ _ _ => True
+  callee must satisfy `safetyFn calleeIdentity callQuery`. This field has no
+  default: only a model whose step relation refuses calls to `unsafe fn`
+  callees may answer `fun _ _ _ => True`. -/
+  callSafetyAt     : Prog → (String → Query → Prop) → Query → Prop
 
 /-- Constructive parameter-domain non-vacuity: either a valid entry `q`
 satisfies `pre q`, or `entryDom` is structurally uninhabited (such as `!`).
