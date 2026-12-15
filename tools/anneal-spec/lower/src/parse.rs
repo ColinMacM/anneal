@@ -13,7 +13,7 @@
 //! operators, and several Rust spellings that `syn` accepts silently (eager
 //! `&`, `!a == b`, chained comparisons) must be rejected with a diagnostic.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -25,8 +25,9 @@ use syn::{
 
 use crate::{
     ast::{
-        Arm, BinOp, Clause, DocItem, Effect, Expr, ExprKind, HintBody, HintVerb, IntConst, IntTy,
-        LetBinding, Param, ParsedHint, Pat, PatKind, PureFn, SpannedClause, SpecFn, Ty, UnOp,
+        Arm, BinOp, Clause, DocItem, Effect, Expr, ExprKind, FieldDef, HintBody, HintVerb,
+        IntConst, IntTy, LetBinding, Param, ParsedHint, Pat, PatKind, PureFn, SpannedClause,
+        SpecFn, StructDef, StructId, StructKind, StructTable, Ty, UnOp,
     },
     diag::{Diagnostic, SourceMap},
 };
@@ -191,7 +192,29 @@ const INT_CONST_HELP: &str =
     "the only paths a specification may name are the integer constants `T::MIN`, `T::MAX`, \
      and `T::BITS`, where `T` is a fixed-width integer type such as `usize`";
 
-struct ExprParser {
+/// Context for resolving type annotations in `let x: T = ...;` against
+/// file-local struct declarations.
+struct LetTypeCtx<'r, 'f> {
+    resolver: &'r mut TypeResolver<'f>,
+    self_ty: Option<&'r Result<Ty, Diagnostic>>,
+    cur_mod: &'r [String],
+    ext_root_fallback: bool,
+}
+
+impl LetTypeCtx<'_, '_> {
+    fn resolve_type(&mut self, ty: &syn::Type) -> Result<Ty, Diagnostic> {
+        self.resolver.resolve_type(ty, self.self_ty, self.cur_mod, self.ext_root_fallback)
+    }
+}
+
+/// Whether `s` is a canonical decimal tuple-field index (`"0"`, `"1"`, ...,
+/// with no leading zeros on multi-digit indices, no underscores, and no
+/// suffix).
+fn is_valid_tuple_index(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+}
+
+struct ExprParser<'c, 'r, 'f> {
     toks: Vec<Tok>,
     pos: usize,
     end_span: Span,
@@ -199,13 +222,15 @@ struct ExprParser {
     /// ends at the first `{` group in operator position, which opens the
     /// `then` branch.
     in_cond: bool,
-    /// Whether hint-only expression extensions (`e.field`, `t.0`, `*e`, `s[i]`,
-    /// `e@`) are admitted. False for `#[anneal::spec]` clauses; true for
-    /// in-body hints and `#[anneal::invariant(...)]`.
+    /// Whether hint-only expression extensions (`*e`, `s[i]`, `e@`) are
+    /// admitted. False for `#[anneal::spec]` clauses; true for in-body hints
+    /// and `#[anneal::invariant(...)]`.
     allow_hints_ext: bool,
+    /// Optional file-local type resolver for `let x: T = ...;` annotations.
+    let_ctx: Option<&'c mut LetTypeCtx<'r, 'f>>,
 }
 
-impl ExprParser {
+impl<'c, 'r, 'f> ExprParser<'c, 'r, 'f> {
     fn new(stream: TokenStream, end_span: Span) -> Self {
         ExprParser {
             toks: tokenize(stream),
@@ -213,6 +238,22 @@ impl ExprParser {
             end_span,
             in_cond: false,
             allow_hints_ext: false,
+            let_ctx: None,
+        }
+    }
+
+    fn new_with(
+        stream: TokenStream,
+        end_span: Span,
+        let_ctx: Option<&'c mut LetTypeCtx<'r, 'f>>,
+    ) -> Self {
+        ExprParser {
+            toks: tokenize(stream),
+            pos: 0,
+            end_span,
+            in_cond: false,
+            allow_hints_ext: false,
+            let_ctx,
         }
     }
 
@@ -223,6 +264,7 @@ impl ExprParser {
             end_span,
             in_cond: false,
             allow_hints_ext: true,
+            let_ctx: None,
         }
     }
 
@@ -379,13 +421,18 @@ impl ExprParser {
                     end_span: span,
                     in_cond: false,
                     allow_hints_ext: self.allow_hints_ext,
+                    let_ctx: self.let_ctx.as_deref_mut(),
                 }
                 .parse_all()?;
                 Ok(Expr { kind: ExprKind::Paren(Box::new(e)), span })
             }
-            Tok::Group(Delimiter::Brace, inner, span) => {
-                parse_block_with(inner, span, true, self.allow_hints_ext)
-            }
+            Tok::Group(Delimiter::Brace, inner, span) => parse_block_with(
+                inner,
+                span,
+                true,
+                self.allow_hints_ext,
+                self.let_ctx.as_deref_mut(),
+            ),
             other => Err(unexpected(&other)),
         }
     }
@@ -433,7 +480,12 @@ impl ExprParser {
             Some(Tok::Group(Delimiter::Parenthesis, inner, gspan)) => {
                 self.pos += 1;
                 let full = join(span, gspan);
-                let args = parse_args_with(inner, gspan, self.allow_hints_ext)?;
+                let args = parse_args_with(
+                    inner,
+                    gspan,
+                    self.allow_hints_ext,
+                    self.let_ctx.as_deref_mut(),
+                )?;
                 let one = |args: Vec<Expr>, what: &str| -> Result<Box<Expr>, Diagnostic> {
                     let mut args = args;
                     if args.len() != 1 {
@@ -462,7 +514,13 @@ impl ExprParser {
             }
             Some(Tok::Group(Delimiter::Brace, inner, gspan)) if name == "math" => {
                 self.pos += 1;
-                let e = parse_block_with(inner, gspan, false, self.allow_hints_ext)?;
+                let e = parse_block_with(
+                    inner,
+                    gspan,
+                    false,
+                    self.allow_hints_ext,
+                    self.let_ctx.as_deref_mut(),
+                )?;
                 Ok(Expr { kind: ExprKind::Math(Box::new(e)), span: join(span, gspan) })
             }
             _ => Ok(Expr { kind: ExprKind::Ident(name), span }),
@@ -511,9 +569,11 @@ impl ExprParser {
             end_span: gspan,
             in_cond: false,
             allow_hints_ext: self.allow_hints_ext,
+            let_ctx: self.let_ctx.as_deref_mut(),
         }
         .parse_all()?;
-        let (pat_toks, guard) = split_guard(pattern, gspan, self.allow_hints_ext)?;
+        let (pat_toks, guard) =
+            split_guard(pattern, gspan, self.allow_hints_ext, self.let_ctx.as_deref_mut())?;
         let (at, pats) = parse_arm_pattern(pat_toks, gspan)?;
         let catch_all = pats.iter().any(|p| matches!(p.kind, PatKind::Wild | PatKind::Bind(_)));
         if catch_all && guard.is_none() {
@@ -612,7 +672,8 @@ impl ExprParser {
                 ))
             }
         };
-        let arms = parse_arms_with(inner, gspan, self.allow_hints_ext)?;
+        let arms =
+            parse_arms_with(inner, gspan, self.allow_hints_ext, self.let_ctx.as_deref_mut())?;
         let span = join(kw_span, gspan);
         Ok(Expr { kind: ExprKind::Match(Box::new(scrutinee), arms), span })
     }
@@ -621,9 +682,13 @@ impl ExprParser {
     /// statements before its expression.
     fn parse_branch(&mut self, after: Span, what: &str) -> Result<Expr, Diagnostic> {
         match self.next() {
-            Some(Tok::Group(Delimiter::Brace, inner, gspan)) => {
-                parse_block_with(inner, gspan, false, self.allow_hints_ext)
-            }
+            Some(Tok::Group(Delimiter::Brace, inner, gspan)) => parse_block_with(
+                inner,
+                gspan,
+                false,
+                self.allow_hints_ext,
+                self.let_ctx.as_deref_mut(),
+            ),
             other => Err(Diagnostic::new(
                 "E_ANNEAL_SPEC_SYNTAX",
                 other.map_or(after, |t| t.span()),
@@ -752,8 +817,8 @@ impl ExprParser {
             _ => Ok(Expr { kind: ExprKind::IntConst(t, c), span: full }),
         }
     }
-    /// Parses the method call `.name(args)` or (when `allow_hints_ext` is set)
-    /// field / tuple-index access `.field` / `.0` after `receiver`.
+    /// Parses a method call `.name(args)` or field / tuple-index projection
+    /// `.field` / `.0` / `.0.1` after `receiver`.
     fn parse_method(&mut self, receiver: Expr, dot_span: Span) -> Result<Expr, Diagnostic> {
         if let ExprKind::Cast(..) = receiver.kind {
             return Err(Diagnostic::new(
@@ -765,27 +830,16 @@ impl ExprParser {
         }
         reject_unparenthesized(&receiver, ".", dot_span)?;
         self.pos += 1;
-        let field_access = |span: Span| {
-            Diagnostic::new(
-                "E_ANNEAL_SPEC_UNSUPPORTED_EXPR",
-                span,
-                "field accesses are not supported in profile v1 specifications",
-            )
-        };
         let (name, member_span) = match self.next() {
             Some(Tok::Ident(name, s)) => (name, s),
-            Some(Tok::Lit(lit, s)) if self.allow_hints_ext => {
+            Some(Tok::Lit(lit, s)) => {
                 let raw = lit.to_string();
                 let full = join(receiver.span, s);
-                if raw.chars().all(|c| c.is_ascii_digit()) {
+                if is_valid_tuple_index(&raw) {
                     return Ok(Expr { kind: ExprKind::Field(Box::new(receiver), raw), span: full });
                 }
                 if let Some((a, b)) = raw.split_once('.') {
-                    if !a.is_empty()
-                        && !b.is_empty()
-                        && a.chars().all(|c| c.is_ascii_digit())
-                        && b.chars().all(|c| c.is_ascii_digit())
-                    {
+                    if is_valid_tuple_index(a) && is_valid_tuple_index(b) {
                         let inner = Expr {
                             kind: ExprKind::Field(Box::new(receiver), a.to_owned()),
                             span: full,
@@ -796,9 +850,22 @@ impl ExprParser {
                         });
                     }
                 }
-                return Err(field_access(join(dot_span, s)));
+                return Err(Diagnostic::new(
+                    "E_ANNEAL_SPEC_SYNTAX",
+                    join(dot_span, s),
+                    format!("invalid tuple field index `{raw}` after `.`"),
+                )
+                .help(
+                    "use a non-negative decimal field index without leading zeros, as in `x.0`",
+                ));
             }
-            Some(other) => return Err(field_access(join(dot_span, other.span()))),
+            Some(other) => {
+                return Err(Diagnostic::new(
+                    "E_ANNEAL_SPEC_SYNTAX",
+                    join(dot_span, other.span()),
+                    "expected a field name, tuple index, or method name after `.`",
+                ));
+            }
             None => {
                 return Err(Diagnostic::new(
                     "E_ANNEAL_SPEC_SYNTAX",
@@ -808,14 +875,12 @@ impl ExprParser {
             }
         };
         let Some(Tok::Group(Delimiter::Parenthesis, inner, gspan)) = self.peek().cloned() else {
-            if self.allow_hints_ext {
-                let full = join(receiver.span, member_span);
-                return Ok(Expr { kind: ExprKind::Field(Box::new(receiver), name), span: full });
-            }
-            return Err(field_access(dot_span));
+            let full = join(receiver.span, member_span);
+            return Ok(Expr { kind: ExprKind::Field(Box::new(receiver), name), span: full });
         };
         self.pos += 1;
-        let args = parse_args_with(inner, gspan, self.allow_hints_ext)?;
+        let args =
+            parse_args_with(inner, gspan, self.allow_hints_ext, self.let_ctx.as_deref_mut())?;
         let span = join(receiver.span, gspan);
         Ok(Expr { kind: ExprKind::Method(name, Box::new(receiver), args), span })
     }
@@ -829,6 +894,7 @@ fn parse_arms_with(
     stream: TokenStream,
     span: Span,
     allow_hints_ext: bool,
+    mut let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
 ) -> Result<Vec<Arm>, Diagnostic> {
     let toks = tokenize(stream);
     let syntax = |span: Span, msg: &str| Diagnostic::new("E_ANNEAL_SPEC_SYNTAX", span, msg);
@@ -853,7 +919,8 @@ fn parse_arms_with(
                 });
             }
         };
-        let (pat_toks, guard) = split_guard(&toks[i..arrow], span, allow_hints_ext)?;
+        let (pat_toks, guard) =
+            split_guard(&toks[i..arrow], span, allow_hints_ext, let_ctx.as_deref_mut())?;
         let (at, pats) = parse_arm_pattern(pat_toks, toks[arrow].span())?;
         i = arrow + 1;
         let block_body = match toks.get(i) {
@@ -863,7 +930,7 @@ fn parse_arms_with(
         after_block = block_body.is_some();
         let body = if let Some((inner, g)) = block_body {
             i += 1;
-            parse_block_with(inner, g, false, allow_hints_ext)?
+            parse_block_with(inner, g, false, allow_hints_ext, let_ctx.as_deref_mut())?
         } else {
             let end = toks[i..].iter().position(|t| t.is_op(",")).map_or(toks.len(), |p| i + p);
             if end == i {
@@ -875,6 +942,7 @@ fn parse_arms_with(
                 end_span: span,
                 in_cond: false,
                 allow_hints_ext,
+                let_ctx: let_ctx.as_deref_mut(),
             }
             .parse_all()?;
             i = end;
@@ -900,11 +968,12 @@ fn parse_arms_with(
 /// Splits an arm's tokens `pat [if guard]` into the pattern's tokens and the
 /// parsed guard, if any: the guard runs from the first top-level `if` to the
 /// end of `toks`.
-fn split_guard(
-    toks: &[Tok],
+fn split_guard<'a>(
+    toks: &'a [Tok],
     span: Span,
     allow_hints_ext: bool,
-) -> Result<(&[Tok], Option<Expr>), Diagnostic> {
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
+) -> Result<(&'a [Tok], Option<Expr>), Diagnostic> {
     let Some(at) = toks.iter().position(|t| matches!(t, Tok::Ident(k, _) if k == "if")) else {
         return Ok((toks, None));
     };
@@ -921,6 +990,7 @@ fn split_guard(
         end_span: span,
         in_cond: false,
         allow_hints_ext,
+        let_ctx,
     }
     .parse_all()?;
     Ok((&toks[..at], Some(guard)))
@@ -1109,15 +1179,12 @@ fn int_pat(
 /// `;`. Every block shares this form: an expression-position block (which
 /// must bind at least one name, since `{ e }` alone would only obscure `e`),
 /// an `if` branch, `math { .. }`, and a `#[anneal::pure]` helper body.
-fn parse_block(stream: TokenStream, span: Span, require_let: bool) -> Result<Expr, Diagnostic> {
-    parse_block_with(stream, span, require_let, false)
-}
-
 fn parse_block_with(
     stream: TokenStream,
     span: Span,
     require_let: bool,
     allow_hints_ext: bool,
+    mut let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
 ) -> Result<Expr, Diagnostic> {
     let toks = tokenize(stream);
     let mut stmts: Vec<&[Tok]> = toks.split(|t| t.is_op(";")).collect();
@@ -1143,11 +1210,17 @@ fn parse_block_with(
     }
     let mut bindings = Vec::new();
     for stmt in stmts {
-        bindings.push(parse_let_with(stmt, span, allow_hints_ext)?);
+        bindings.push(parse_let_with(stmt, span, allow_hints_ext, let_ctx.as_deref_mut())?);
     }
-    let mut body =
-        ExprParser { toks: tail.to_vec(), pos: 0, end_span: span, in_cond: false, allow_hints_ext }
-            .parse_all()?;
+    let mut body = ExprParser {
+        toks: tail.to_vec(),
+        pos: 0,
+        end_span: span,
+        in_cond: false,
+        allow_hints_ext,
+        let_ctx,
+    }
+    .parse_all()?;
     for b in bindings.into_iter().rev() {
         let span = join(b.name_span, body.span);
         body = Expr { kind: ExprKind::Let(Box::new(b), Box::new(body)), span };
@@ -1160,6 +1233,7 @@ fn parse_let_with(
     stmt: &[Tok],
     block_span: Span,
     allow_hints_ext: bool,
+    mut let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
 ) -> Result<LetBinding, Diagnostic> {
     let impure = |span: Span, msg: &str| Diagnostic::new("E_ANNEAL_IMPURE_SPEC_EXPR", span, msg);
     let syntax = |span: Span, msg: String| Diagnostic::new("E_ANNEAL_SPEC_SYNTAX", span, msg);
@@ -1191,15 +1265,55 @@ fn parse_let_with(
     let mut ty = None;
     if rest.first().is_some_and(|t| t.is_op(":")) {
         let (t, after) = match rest {
-            [_, Tok::Ident(t, s), after @ ..] => (parse_let_type(t, *s)?, after),
             [_, Tok::Group(Delimiter::Parenthesis, inner, _), after @ ..] if inner.is_empty() => {
                 (Ty::Unit, after)
+            }
+            [_, Tok::Ident(first, first_span), ..] => {
+                let mut segs: Vec<(&str, Span)> = vec![(first.as_str(), *first_span)];
+                let mut idx = 2;
+                while idx + 1 < rest.len() && rest[idx].is_op("::") {
+                    if let Tok::Ident(seg, seg_span) = &rest[idx + 1] {
+                        segs.push((seg.as_str(), *seg_span));
+                        idx += 2;
+                    } else {
+                        break;
+                    }
+                }
+                let path_span = join(segs[0].1, segs[segs.len() - 1].1);
+                if rest.get(idx).is_some_and(|t| t.is_op("<")) {
+                    let rendered = segs.iter().map(|(s, _)| *s).collect::<Vec<_>>().join("::");
+                    let seg_names: Vec<String> =
+                        segs.iter().map(|(s, _)| (*s).to_string()).collect();
+                    let span = join(path_span, rest[idx].span());
+                    if is_builtin_enum_path(&seg_names) {
+                        return Err(enum_deferred_diag(span, &rendered));
+                    }
+                    return Err(Diagnostic::new(
+                        "E_ANNEAL_UNSUPPORTED_TYPE",
+                        span,
+                        format!(
+                            "generic type `{rendered}<...>` is not supported in `let` \
+                             annotations"
+                        ),
+                    ));
+                }
+                let resolved = parse_let_type_path(&segs, path_span, let_ctx.as_deref_mut())?;
+                (resolved, &rest[idx..])
+            }
+            [_, Tok::Op(op, s), ..] if op == "*" => {
+                return Err(Diagnostic::new(
+                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                    *s,
+                    "raw pointer types are not supported in `let` annotations",
+                )
+                .help("raw pointers and raw-pointer field dereferences are not supported"));
             }
             [_, t, ..] => {
                 return Err(Diagnostic::new(
                     "E_ANNEAL_UNSUPPORTED_TYPE",
                     t.span(),
-                    "a `let` type annotation must be `bool`, `()`, or a fixed-width integer type",
+                    "a `let` type annotation must be `bool`, `()`, a fixed-width integer, or a \
+                     file-local struct",
                 ))
             }
             [colon] => return Err(syntax(colon.span(), "expected a type after `:`".into())),
@@ -1241,24 +1355,58 @@ fn parse_let_with(
         end_span: block_span,
         in_cond: false,
         allow_hints_ext,
+        let_ctx,
     }
     .parse_all()?;
     Ok(LetBinding { name, ty, init, name_span })
 }
 
-/// Parses the type in `let x: T`: `bool` or a fixed-width integer type.
-fn parse_let_type(name: &str, span: Span) -> Result<Ty, Diagnostic> {
-    if name == "bool" {
-        return Ok(Ty::Bool);
+/// Parses the type path in `let x: T`: `bool`, a fixed-width integer, or (when
+/// a file-local type context is active) a file-local struct or `Self`.
+fn parse_let_type_path(
+    segs: &[(&str, Span)],
+    span: Span,
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
+) -> Result<Ty, Diagnostic> {
+    if segs.len() == 1 {
+        let name = segs[0].0;
+        if name == "bool" {
+            return Ok(Ty::Bool);
+        }
+        if let Some(t) = int_ty(name) {
+            return Ok(Ty::Int(t));
+        }
     }
-    int_ty(name).map(Ty::Int).ok_or_else(|| {
-        Diagnostic::new(
-            "E_ANNEAL_UNSUPPORTED_TYPE",
-            span,
-            format!("unsupported `let` type `{name}`"),
-        )
-        .help("a `let` type annotation must be `bool`, `()`, or a fixed-width integer type")
-    })
+    if let Some(ctx) = let_ctx {
+        let mut path_segs = syn::punctuated::Punctuated::new();
+        for &(seg, seg_span) in segs {
+            let ident = syn::parse_str::<syn::Ident>(seg)
+                .map(|mut id| {
+                    id.set_span(seg_span);
+                    id
+                })
+                .map_err(|_| {
+                    Diagnostic::new(
+                        "E_ANNEAL_UNSUPPORTED_TYPE",
+                        seg_span,
+                        format!("unsupported `let` type `{seg}`"),
+                    )
+                })?;
+            path_segs.push(syn::PathSegment { ident, arguments: syn::PathArguments::None });
+        }
+        let syn_ty = syn::Type::Path(syn::TypePath {
+            qself: None,
+            path: syn::Path { leading_colon: None, segments: path_segs },
+        });
+        return ctx.resolve_type(&syn_ty);
+    }
+    let rendered = segs.iter().map(|(s, _)| *s).collect::<Vec<_>>().join("::");
+    Err(Diagnostic::new(
+        "E_ANNEAL_UNSUPPORTED_TYPE",
+        span,
+        format!("unsupported `let` type `{rendered}`"),
+    )
+    .help("a `let` type annotation must be `bool`, `()`, a fixed-width integer, or a file-local struct"))
 }
 
 fn unexpected(t: &Tok) -> Diagnostic {
@@ -1297,6 +1445,7 @@ fn parse_args_with(
     stream: TokenStream,
     span: Span,
     allow_hints_ext: bool,
+    mut let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
 ) -> Result<Vec<Expr>, Diagnostic> {
     split_commas(stream)
         .into_iter()
@@ -1307,6 +1456,7 @@ fn parse_args_with(
                 end_span: span,
                 in_cond: false,
                 allow_hints_ext,
+                let_ctx: let_ctx.as_deref_mut(),
             }
             .parse_all()
         })
@@ -1381,7 +1531,7 @@ pub fn int_ty(name: &str) -> Option<IntTy> {
 
 /// Parses the arguments of one `anneal::spec(...)` attribute.
 pub fn parse_clauses(stream: TokenStream, span: Span) -> Result<Vec<SpannedClause>, Diagnostic> {
-    let (clauses, deferred) = parse_clauses_deferred(stream, span)?;
+    let (clauses, deferred) = parse_clauses_deferred_with(stream, span, None)?;
     if let Some(d) = deferred.into_iter().next() {
         return Err(d);
     }
@@ -1391,9 +1541,10 @@ pub fn parse_clauses(stream: TokenStream, span: Span) -> Result<Vec<SpannedClaus
 /// Parses the arguments of one `anneal::spec(...)` attribute, deferring
 /// unsupported clause/expression diagnostics so unselected items in other
 /// claims can still be collected for selection and identity checks.
-fn parse_clauses_deferred(
+fn parse_clauses_deferred_with(
     stream: TokenStream,
     span: Span,
+    mut let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
 ) -> Result<(Vec<SpannedClause>, Vec<Diagnostic>), Diagnostic> {
     let mut clauses = Vec::new();
     let mut deferred = Vec::new();
@@ -1415,7 +1566,7 @@ fn parse_clauses_deferred(
                 continue;
             }
             ("requires", [Tok::Group(Delimiter::Parenthesis, inner, g)]) => {
-                match parse_expr(inner.clone(), *g) {
+                match ExprParser::new_with(inner.clone(), *g, let_ctx.as_deref_mut()).parse_all() {
                     Ok(e) => clauses
                         .push(SpannedClause { clause: Clause::Requires(e), span: clause_span }),
                     Err(d) => deferred.push(d),
@@ -1423,7 +1574,7 @@ fn parse_clauses_deferred(
                 continue;
             }
             ("safety_requires", [Tok::Group(Delimiter::Parenthesis, inner, g)]) => {
-                match parse_expr(inner.clone(), *g) {
+                match ExprParser::new_with(inner.clone(), *g, let_ctx.as_deref_mut()).parse_all() {
                     Ok(e) => clauses.push(SpannedClause {
                         clause: Clause::SafetyRequires(e),
                         span: clause_span,
@@ -1433,7 +1584,7 @@ fn parse_clauses_deferred(
                 continue;
             }
             ("ensures", [Tok::Group(Delimiter::Parenthesis, inner, g)]) => {
-                match parse_ensures(inner.clone(), *g) {
+                match parse_ensures_with(inner.clone(), *g, let_ctx.as_deref_mut()) {
                     Ok(c) => clauses.push(SpannedClause { clause: c, span: clause_span }),
                     Err(d) => deferred.push(d),
                 }
@@ -1454,6 +1605,7 @@ fn parse_clauses_deferred(
                     end_span: clause_span,
                     in_cond: false,
                     allow_hints_ext: false,
+                    let_ctx: let_ctx.as_deref_mut(),
                 })
                 .parse_all()
                 {
@@ -1602,7 +1754,11 @@ fn parse_instantiate(stream: TokenStream, span: Span) -> Result<Vec<Vec<String>>
     Ok(out)
 }
 
-fn parse_ensures(stream: TokenStream, span: Span) -> Result<Clause, Diagnostic> {
+fn parse_ensures_with(
+    stream: TokenStream,
+    span: Span,
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
+) -> Result<Clause, Diagnostic> {
     let tts: Vec<TokenTree> = stream.into_iter().collect();
     let is_bar = |t: &TokenTree| matches!(t, TokenTree::Punct(p) if p.as_char() == '|');
     // `|ret| Q`, `|_| Q`, or `|| Q`; a missing closure head binds nothing.
@@ -1613,7 +1769,8 @@ fn parse_ensures(stream: TokenStream, span: Span) -> Result<Clause, Diagnostic> 
         [a, b, ..] if is_bar(a) && is_bar(b) => (None, 2),
         _ => (None, 0),
     };
-    let body = parse_expr(tts[skip..].iter().cloned().collect(), span)?;
+    let body =
+        ExprParser::new_with(tts[skip..].iter().cloned().collect(), span, let_ctx).parse_all()?;
     Ok(Clause::Ensures { binder, body })
 }
 
@@ -1649,7 +1806,577 @@ fn unsupported_type(ty: &syn::Type) -> Diagnostic {
             ty.to_token_stream().to_string().replace(' ', "")
         ),
     )
-    .help("profile v1 supports `bool`, `()`, and fixed-width integers")
+    .help("profile v1 supports `bool`, `()`, fixed-width integers, and file-local structs")
+}
+
+fn enum_deferred_diag(span: Span, ty_str: &str) -> Diagnostic {
+    Diagnostic::new(
+        "E_ANNEAL_UNSUPPORTED_TYPE",
+        span,
+        format!(
+            "enum type `{ty_str}` is not supported yet; enums, `Option`, and `Result` are \
+             deferred to a follow-up phase"
+        ),
+    )
+    .help("only file-local structs and tuple structs are supported for ADTs in this phase")
+}
+
+fn is_builtin_enum_path(segs: &[String]) -> bool {
+    let strs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(
+        strs.as_slice(),
+        ["Option"]
+            | ["Result"]
+            | ["core", "option", "Option"]
+            | ["std", "option", "Option"]
+            | ["core", "result", "Result"]
+            | ["std", "result", "Result"]
+    )
+}
+
+#[derive(Clone, Copy)]
+enum TypeDecl<'a> {
+    Struct(&'a syn::ItemStruct),
+    Union,
+    Enum,
+    Duplicate,
+    /// A definition under `#[cfg(..)]`. Which definition a build sees, if
+    /// any, depends on the configuration, which this parser does not know.
+    CfgGated,
+}
+
+/// Whether `attrs` conditionally compile the item or field they are on:
+/// `#[cfg(..)]`, or a `#[cfg_attr(.., ..)]` that may expand to one.
+fn is_cfg_gated(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| meta_is_cfg(&attr.meta))
+}
+
+fn meta_is_cfg(meta: &syn::Meta) -> bool {
+    if path_is_unraw_ident(meta.path(), "cfg") {
+        return true;
+    }
+    let syn::Meta::List(ml) = meta else { return false };
+    if !path_is_unraw_ident(&ml.path, "cfg_attr") {
+        return false;
+    }
+    match syn::parse::Parser::parse2(
+        syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated,
+        ml.tokens.clone(),
+    ) {
+        // The first entry is the predicate; the rest are the attributes that
+        // `cfg_attr` expands to.
+        Ok(metas) => metas.iter().skip(1).any(meta_is_cfg),
+        // Fail closed on a `cfg_attr` this parser cannot read.
+        Err(_) => true,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct UseAlias {
+    target_mod: Vec<String>,
+    target_name: String,
+}
+
+enum LookupResult<'a> {
+    Found(Vec<String>, String, TypeDecl<'a>),
+    Ambiguous,
+    NotFound,
+}
+
+/// Pass-1 index of file-local `struct`, `union`, `enum`, and `use` items
+/// across a single parsed Rust source file (including inline `mod { ... }`).
+///
+/// A name resolves only through what `rustc` resolves it through first: a
+/// definition in the module, or an import of that name. Both are unique in
+/// their module, so no other item can stand in for them. Glob imports
+/// (`use path::*`) are never consulted. They rank below items that this
+/// index cannot see (those a macro expands to) and import only what is
+/// visible to the importing module, so following one could pick a struct
+/// other than the one `rustc` picks, and with it other field positions.
+struct FileTypeIndex<'a> {
+    base_module: Vec<String>,
+    decls: BTreeMap<(Vec<String>, String), TypeDecl<'a>>,
+    /// `None` marks a name whose imports disagree or are under `#[cfg(..)]`.
+    uses: BTreeMap<(Vec<String>, String), Option<UseAlias>>,
+    /// The modules that contain a glob import, for diagnostics only.
+    glob_mods: BTreeSet<Vec<String>>,
+}
+
+impl<'a> FileTypeIndex<'a> {
+    fn from_items(items: &'a [syn::Item], base_module: &[String]) -> Self {
+        let mut idx = Self {
+            base_module: base_module.to_vec(),
+            decls: BTreeMap::new(),
+            uses: BTreeMap::new(),
+            glob_mods: BTreeSet::new(),
+        };
+        idx.index_items(items, &[], false);
+        idx
+    }
+
+    fn insert_decl(&mut self, cur_mod: &[String], name: String, decl: TypeDecl<'a>) {
+        let key = (cur_mod.to_vec(), name);
+        match self.decls.get_mut(&key) {
+            Some(existing) => *existing = TypeDecl::Duplicate,
+            None => {
+                self.decls.insert(key, decl);
+            }
+        }
+    }
+
+    /// Indexes `items`, the contents of module `cur_mod`. `gated` is whether
+    /// an enclosing inline module is under `#[cfg(..)]`, in which case
+    /// another configuration may define the module's items elsewhere.
+    fn index_items(&mut self, items: &'a [syn::Item], cur_mod: &[String], gated: bool) {
+        for item in items {
+            match item {
+                syn::Item::Struct(s) => {
+                    let decl = if gated || is_cfg_gated(&s.attrs) {
+                        TypeDecl::CfgGated
+                    } else {
+                        TypeDecl::Struct(s)
+                    };
+                    self.insert_decl(cur_mod, s.ident.to_string(), decl);
+                }
+                syn::Item::Union(u) => {
+                    self.insert_decl(cur_mod, u.ident.to_string(), TypeDecl::Union);
+                }
+                syn::Item::Enum(e) => {
+                    self.insert_decl(cur_mod, e.ident.to_string(), TypeDecl::Enum);
+                }
+                syn::Item::Use(u) if u.leading_colon.is_none() => {
+                    let gated = gated || is_cfg_gated(&u.attrs);
+                    self.index_use_tree(cur_mod, &[], &u.tree, gated);
+                }
+                syn::Item::Mod(m) => {
+                    if let Some((_, sub_items)) = &m.content {
+                        let mut sub = cur_mod.to_vec();
+                        sub.push(m.ident.to_string());
+                        self.index_items(sub_items, &sub, gated || is_cfg_gated(&m.attrs));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_mod_prefix(&self, cur_mod: &[String], prefix: &[String]) -> Option<Vec<String>> {
+        if prefix.is_empty() {
+            return Some(cur_mod.to_vec());
+        }
+        match prefix[0].as_str() {
+            "crate" => {
+                let rem = &prefix[1..];
+                if rem.starts_with(&self.base_module) {
+                    Some(rem[self.base_module.len()..].to_vec())
+                } else {
+                    None
+                }
+            }
+            "self" => {
+                let mut out = cur_mod.to_vec();
+                out.extend_from_slice(&prefix[1..]);
+                Some(out)
+            }
+            "super" => {
+                let mut out = cur_mod.to_vec();
+                for seg in prefix {
+                    if seg == "super" {
+                        out.pop()?;
+                    } else {
+                        out.push(seg.clone());
+                    }
+                }
+                Some(out)
+            }
+            _ => {
+                let mut out = cur_mod.to_vec();
+                out.extend_from_slice(prefix);
+                Some(out)
+            }
+        }
+    }
+
+    /// Records that `local_name` in `cur_mod` imports `alias`. An import
+    /// under `#[cfg(..)]` (`gated`) leaves the name unresolvable, since
+    /// another configuration may bind it to something else.
+    fn insert_use_alias(
+        &mut self,
+        cur_mod: &[String],
+        local_name: String,
+        alias: UseAlias,
+        gated: bool,
+    ) {
+        let key = (cur_mod.to_vec(), local_name);
+        match self.uses.get_mut(&key) {
+            None => {
+                self.uses.insert(key, (!gated).then_some(alias));
+            }
+            Some(Some(existing)) if !gated && *existing == alias => {}
+            Some(slot) => *slot = None,
+        }
+    }
+
+    fn index_use_tree(
+        &mut self,
+        cur_mod: &[String],
+        prefix: &[String],
+        tree: &syn::UseTree,
+        gated: bool,
+    ) {
+        match tree {
+            syn::UseTree::Path(p) => {
+                let mut next = prefix.to_vec();
+                next.push(p.ident.to_string());
+                self.index_use_tree(cur_mod, &next, &p.tree, gated);
+            }
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    self.index_use_tree(cur_mod, prefix, item, gated);
+                }
+            }
+            syn::UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                if name == "self" {
+                    return;
+                }
+                if let Some(target_mod) = self.resolve_mod_prefix(cur_mod, prefix) {
+                    self.insert_use_alias(
+                        cur_mod,
+                        name.clone(),
+                        UseAlias { target_mod, target_name: name },
+                        gated,
+                    );
+                }
+            }
+            syn::UseTree::Rename(r) => {
+                let orig = r.ident.to_string();
+                let rename = r.rename.to_string();
+                if orig == "self" || rename == "_" {
+                    return;
+                }
+                if let Some(target_mod) = self.resolve_mod_prefix(cur_mod, prefix) {
+                    self.insert_use_alias(
+                        cur_mod,
+                        rename,
+                        UseAlias { target_mod, target_name: orig },
+                        gated,
+                    );
+                }
+            }
+            syn::UseTree::Glob(_) => {
+                self.glob_mods.insert(cur_mod.to_vec());
+            }
+        }
+    }
+
+    fn lookup_in_mod(&self, segs: &[String], cur_mod: &[String], depth: usize) -> LookupResult<'a> {
+        if depth > 8 || segs.is_empty() {
+            return LookupResult::NotFound;
+        }
+        let (last, prefix) = segs.split_last().expect("non-empty");
+        if prefix.is_empty() {
+            if let Some(&decl) = self.decls.get(&(cur_mod.to_vec(), last.clone())) {
+                return LookupResult::Found(cur_mod.to_vec(), last.clone(), decl);
+            }
+            if let Some(alias_opt) = self.uses.get(&(cur_mod.to_vec(), last.clone())) {
+                return match alias_opt {
+                    None => LookupResult::Ambiguous,
+                    Some(alias) => self.lookup_in_mod(
+                        std::slice::from_ref(&alias.target_name),
+                        &alias.target_mod,
+                        depth + 1,
+                    ),
+                };
+            }
+            LookupResult::NotFound
+        } else {
+            let Some(target_mod) = self.resolve_mod_prefix(cur_mod, prefix) else {
+                return LookupResult::NotFound;
+            };
+            self.lookup_in_mod(std::slice::from_ref(last), &target_mod, depth + 1)
+        }
+    }
+
+    fn lookup_path(
+        &self,
+        segs: &[String],
+        cur_mod: &[String],
+        ext_root_fallback: bool,
+    ) -> LookupResult<'a> {
+        let primary = self.lookup_in_mod(segs, cur_mod, 0);
+        if matches!(primary, LookupResult::NotFound) && ext_root_fallback && !cur_mod.is_empty() {
+            self.lookup_in_mod(segs, &[], 0)
+        } else {
+            primary
+        }
+    }
+}
+
+/// Lazily resolves Rust types to [`Ty`] using a file's [`FileTypeIndex`],
+/// populating a shared [`StructTable`] with cycle detection and fail-closed
+/// diagnostics.
+struct TypeResolver<'a> {
+    index: FileTypeIndex<'a>,
+    structs: &'a mut StructTable,
+    file_idx: usize,
+    resolved: BTreeMap<(Vec<String>, String), StructId>,
+    in_progress: Vec<(Vec<String>, String)>,
+}
+
+impl<'a> TypeResolver<'a> {
+    fn new(
+        items: &'a [syn::Item],
+        base_module: &[String],
+        file_idx: usize,
+        structs: &'a mut StructTable,
+    ) -> Self {
+        Self {
+            index: FileTypeIndex::from_items(items, base_module),
+            structs,
+            file_idx,
+            resolved: BTreeMap::new(),
+            in_progress: Vec::new(),
+        }
+    }
+
+    fn resolve_type(
+        &mut self,
+        ty: &syn::Type,
+        self_ty: Option<&Result<Ty, Diagnostic>>,
+        cur_mod: &[String],
+        ext_root_fallback: bool,
+    ) -> Result<Ty, Diagnostic> {
+        match ty {
+            syn::Type::Tuple(t) if t.elems.is_empty() => Ok(Ty::Unit),
+            syn::Type::Paren(p) => self.resolve_type(&p.elem, self_ty, cur_mod, ext_root_fallback),
+            syn::Type::Group(g) => self.resolve_type(&g.elem, self_ty, cur_mod, ext_root_fallback),
+            syn::Type::Ptr(_) => Err(Diagnostic::new(
+                "E_ANNEAL_UNSUPPORTED_TYPE",
+                ty.span(),
+                format!(
+                    "raw pointer type `{}` is not supported by profile v1 specifications",
+                    ty.to_token_stream().to_string().replace(' ', "")
+                ),
+            )
+            .help("raw pointers and raw-pointer field dereferences are not supported")),
+            syn::Type::Path(p) if p.qself.is_none() => {
+                let ty_str = ty.to_token_stream().to_string().replace(' ', "");
+                let has_args = p.path.segments.iter().any(|s| !s.arguments.is_none());
+                let segs: Vec<String> =
+                    p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                if p.path.leading_colon.is_none() && segs.len() == 1 && !has_args {
+                    match segs[0].as_str() {
+                        "bool" => return Ok(Ty::Bool),
+                        "Self" => {
+                            if let Some((_, cur_struct)) = self.in_progress.last() {
+                                return Err(Diagnostic::new(
+                                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                                    ty.span(),
+                                    format!("recursive struct `{cur_struct}` is not supported"),
+                                ));
+                            }
+                            return match self_ty {
+                                Some(Ok(t)) => Ok(*t),
+                                Some(Err(d)) => Err(d.clone()),
+                                None => Err(Diagnostic::new(
+                                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                                    ty.span(),
+                                    "`Self` is only meaningful inside an `impl` block",
+                                )),
+                            };
+                        }
+                        n => {
+                            if let Some(it) = int_ty(n) {
+                                return Ok(Ty::Int(it));
+                            }
+                        }
+                    }
+                }
+                if p.path.leading_colon.is_none() {
+                    match self.index.lookup_path(&segs, cur_mod, ext_root_fallback) {
+                        LookupResult::Ambiguous => {
+                            return Err(Diagnostic::new(
+                                "E_ANNEAL_UNSUPPORTED_TYPE",
+                                ty.span(),
+                                format!("ambiguous type `{ty_str}`"),
+                            ));
+                        }
+                        LookupResult::Found(def_mod, def_name, decl) => {
+                            return match decl {
+                                TypeDecl::Duplicate => Err(Diagnostic::new(
+                                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                                    ty.span(),
+                                    format!(
+                                        "type `{def_name}` is defined multiple times in the same \
+                                         module"
+                                    ),
+                                )),
+                                TypeDecl::Union => Err(Diagnostic::new(
+                                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                                    ty.span(),
+                                    format!(
+                                        "union type `{ty_str}` is not supported; only structs and \
+                                         tuple structs are supported"
+                                    ),
+                                )),
+                                TypeDecl::Enum => Err(enum_deferred_diag(ty.span(), &ty_str)),
+                                TypeDecl::CfgGated => Err(Diagnostic::new(
+                                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                                    ty.span(),
+                                    format!(
+                                        "struct `{def_name}` is defined under `#[cfg(..)]`, so \
+                                         its definition depends on the build configuration"
+                                    ),
+                                )
+                                .help(
+                                    "a specification names one struct definition; define the \
+                                     struct unconditionally",
+                                )),
+                                TypeDecl::Struct(item_struct) => {
+                                    if has_args
+                                        || !item_struct.generics.params.is_empty()
+                                        || item_struct.generics.where_clause.is_some()
+                                    {
+                                        return Err(Diagnostic::new(
+                                            "E_ANNEAL_UNSUPPORTED_TYPE",
+                                            ty.span(),
+                                            format!(
+                                                "generic struct `{ty_str}` is not supported: \
+                                                 generic struct parameters are not supported yet"
+                                            ),
+                                        ));
+                                    }
+                                    self.resolve_struct(def_mod, def_name, item_struct, ty.span())
+                                }
+                            };
+                        }
+                        LookupResult::NotFound => {
+                            if is_builtin_enum_path(&segs) {
+                                return Err(enum_deferred_diag(ty.span(), &ty_str));
+                            }
+                            if segs.len() == 1 && self.index.glob_mods.contains(cur_mod) {
+                                return Err(Diagnostic::new(
+                                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                                    ty.span(),
+                                    format!(
+                                        "type `{ty_str}` is not supported by profile v1 \
+                                         specifications"
+                                    ),
+                                )
+                                .help(format!(
+                                    "a file-local struct is resolved through its definition or \
+                                     an import of its name, never through a glob import; write \
+                                     `use path::{ty_str};` or the struct's path"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Err(unsupported_type(ty))
+            }
+            _ => Err(unsupported_type(ty)),
+        }
+    }
+
+    fn resolve_struct(
+        &mut self,
+        def_mod: Vec<String>,
+        def_name: String,
+        item_struct: &'a syn::ItemStruct,
+        use_span: Span,
+    ) -> Result<Ty, Diagnostic> {
+        let key = (def_mod.clone(), def_name.clone());
+        if let Some(&id) = self.resolved.get(&key) {
+            return Ok(Ty::Struct(id));
+        }
+        if self.in_progress.contains(&key) {
+            return Err(Diagnostic::new(
+                "E_ANNEAL_UNSUPPORTED_TYPE",
+                use_span,
+                format!("recursive struct `{def_name}` is not supported"),
+            ));
+        }
+        self.in_progress.push(key.clone());
+        // A field under `#[cfg(..)]` shifts the positions of the fields after
+        // it in some configurations, and a projection lowers to a position.
+        let gated_field = match &item_struct.fields {
+            syn::Fields::Named(named) => named.named.iter().find(|f| is_cfg_gated(&f.attrs)),
+            syn::Fields::Unnamed(unnamed) => {
+                unnamed.unnamed.iter().find(|f| is_cfg_gated(&f.attrs))
+            }
+            syn::Fields::Unit => None,
+        };
+        if let Some(field) = gated_field {
+            self.in_progress.pop();
+            return Err(Diagnostic::new(
+                "E_ANNEAL_UNSUPPORTED_TYPE",
+                field.span(),
+                format!(
+                    "struct `{def_name}` has a field under `#[cfg(..)]`, so its field positions \
+                     depend on the build configuration"
+                ),
+            )
+            .help(
+                "a field projection lowers to a field position; define every field unconditionally",
+            ));
+        }
+        let (kind, raw_fields): (StructKind, Vec<(String, &syn::Type, Span)>) =
+            match &item_struct.fields {
+                syn::Fields::Named(named) => (
+                    StructKind::Named,
+                    named
+                        .named
+                        .iter()
+                        .map(|f| {
+                            let fname = f.ident.as_ref().expect("named field").to_string();
+                            (fname, &f.ty, f.span())
+                        })
+                        .collect(),
+                ),
+                syn::Fields::Unnamed(unnamed) => (
+                    StructKind::Tuple,
+                    unnamed
+                        .unnamed
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| (i.to_string(), &f.ty, f.span()))
+                        .collect(),
+                ),
+                syn::Fields::Unit => (StructKind::Unit, Vec::new()),
+            };
+        let mut fields = Vec::with_capacity(raw_fields.len());
+        for (fname, fty, fspan) in raw_fields {
+            match self.resolve_type(fty, None, &def_mod, false) {
+                Ok(resolved_ty) => {
+                    fields.push(FieldDef { name: fname, ty: resolved_ty, span: fspan });
+                }
+                Err(mut d) => {
+                    self.in_progress.pop();
+                    if d.help.is_none() {
+                        d = d.help(format!(
+                            "while resolving field `{fname}` of struct `{def_name}`"
+                        ));
+                    }
+                    return Err(d);
+                }
+            }
+        }
+        self.in_progress.pop();
+        let mut full_mod = self.index.base_module.clone();
+        full_mod.extend(def_mod);
+        let path = join_path(&full_mod, &def_name);
+        let id = self.structs.push(StructDef {
+            name: def_name,
+            path,
+            kind,
+            fields,
+            span: item_struct.span(),
+            file: self.file_idx,
+        });
+        self.resolved.insert(key, id);
+        Ok(Ty::Struct(id))
+    }
 }
 
 fn token_path(tokens: TokenStream) -> String {
@@ -1929,9 +2656,22 @@ fn collect_type_or_trait_attrs(
     Ok(())
 }
 
-fn params_of_deferred(
+fn resolve_type_opt(
+    ty: &syn::Type,
+    self_ty_plain: Option<Ty>,
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
+) -> Result<Ty, Diagnostic> {
+    if let Some(ctx) = let_ctx {
+        ctx.resolve_type(ty)
+    } else {
+        parse_type(ty, self_ty_plain)
+    }
+}
+
+fn params_of_deferred_with(
     sig: &syn::Signature,
-    self_ty: Option<Ty>,
+    self_ty_plain: Option<Ty>,
+    mut let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
     deferred: &mut Vec<Diagnostic>,
 ) -> Result<Vec<Param>, Diagnostic> {
     if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
@@ -1961,15 +2701,28 @@ fn params_of_deferred(
                     ));
                     continue;
                 }
-                let Some(ty) = self_ty else {
-                    deferred.push(Diagnostic::new(
-                        "E_ANNEAL_UNSUPPORTED_TYPE",
-                        r.span(),
-                        "`self` is only meaningful inside an `impl` block",
-                    ));
-                    continue;
+                let self_res = match let_ctx.as_deref() {
+                    Some(ctx) => match ctx.self_ty {
+                        Some(Ok(t)) => Ok(*t),
+                        Some(Err(d)) => Err(d.clone()),
+                        None => Err(Diagnostic::new(
+                            "E_ANNEAL_UNSUPPORTED_TYPE",
+                            r.span(),
+                            "`self` is only meaningful inside an `impl` block",
+                        )),
+                    },
+                    None => self_ty_plain.ok_or_else(|| {
+                        Diagnostic::new(
+                            "E_ANNEAL_UNSUPPORTED_TYPE",
+                            r.span(),
+                            "`self` is only meaningful inside an `impl` block",
+                        )
+                    }),
                 };
-                params.push(Param { name: "self".into(), ty, span: r.span() });
+                match self_res {
+                    Ok(ty) => params.push(Param { name: "self".into(), ty, span: r.span() }),
+                    Err(d) => deferred.push(d),
+                }
             }
             syn::FnArg::Typed(pt) => {
                 let syn::Pat::Ident(pi) = &*pt.pat else {
@@ -1988,7 +2741,7 @@ fn params_of_deferred(
                         format!("duplicate parameter name `{name}`"),
                     ));
                 }
-                match parse_type(&pt.ty, self_ty) {
+                match resolve_type_opt(&pt.ty, self_ty_plain, let_ctx.as_deref_mut()) {
                     Ok(ty) => params.push(Param { name, ty, span: pt.span() }),
                     Err(d) => deferred.push(d),
                 }
@@ -1998,22 +2751,27 @@ fn params_of_deferred(
     Ok(params)
 }
 
-fn ret_of_spec(sig: &syn::Signature, self_ty: Option<Ty>) -> Result<Ty, Diagnostic> {
+fn ret_of_spec_with(
+    sig: &syn::Signature,
+    self_ty_plain: Option<Ty>,
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
+) -> Result<Ty, Diagnostic> {
     match &sig.output {
         syn::ReturnType::Default => Ok(Ty::Unit),
         syn::ReturnType::Type(_, ty) => match &**ty {
             syn::Type::Never(_) => Ok(Ty::Never),
-            _ => parse_type(ty, self_ty),
+            _ => resolve_type_opt(ty, self_ty_plain, let_ctx),
         },
     }
 }
 
-fn ret_of_spec_deferred(
+fn ret_of_spec_deferred_with(
     sig: &syn::Signature,
-    self_ty: Option<Ty>,
+    self_ty_plain: Option<Ty>,
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
     deferred: &mut Vec<Diagnostic>,
 ) -> Ty {
-    match ret_of_spec(sig, self_ty) {
+    match ret_of_spec_with(sig, self_ty_plain, let_ctx) {
         Ok(ty) => ty,
         Err(d) => {
             deferred.push(d);
@@ -2022,19 +2780,24 @@ fn ret_of_spec_deferred(
     }
 }
 
-fn ret_of(sig: &syn::Signature, self_ty: Option<Ty>) -> Result<Ty, Diagnostic> {
+fn ret_of_with(
+    sig: &syn::Signature,
+    self_ty_plain: Option<Ty>,
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
+) -> Result<Ty, Diagnostic> {
     match &sig.output {
         syn::ReturnType::Default => Ok(Ty::Unit),
-        syn::ReturnType::Type(_, ty) => parse_type(ty, self_ty),
+        syn::ReturnType::Type(_, ty) => resolve_type_opt(ty, self_ty_plain, let_ctx),
     }
 }
 
-fn ret_of_deferred(
+fn ret_of_deferred_with(
     sig: &syn::Signature,
-    self_ty: Option<Ty>,
+    self_ty_plain: Option<Ty>,
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
     deferred: &mut Vec<Diagnostic>,
 ) -> Ty {
-    match ret_of(sig, self_ty) {
+    match ret_of_with(sig, self_ty_plain, let_ctx) {
         Ok(ty) => ty,
         Err(d) => {
             deferred.push(d);
@@ -2157,26 +2920,29 @@ pub fn spec_fn(
     spec: (TokenStream, Span),
     vacuous_ok: Option<String>,
 ) -> Result<SpecFn, Diagnostic> {
-    let f = spec_fn_deferred(path, sig, self_ty, spec, vacuous_ok, Vec::new())?;
+    let f = spec_fn_deferred_with(path, sig, self_ty, None, spec, vacuous_ok, Vec::new())?;
     if let Some(d) = f.deferred_errors.into_iter().next() {
         return Err(d);
     }
     Ok(SpecFn { deferred_errors: Vec::new(), ..f })
 }
 
-fn spec_fn_deferred(
+fn spec_fn_deferred_with(
     path: String,
     sig: &syn::Signature,
-    self_ty: Option<Ty>,
+    self_ty_plain: Option<Ty>,
+    mut let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
     spec: (TokenStream, Span),
     vacuous_ok: Option<String>,
     impl_deferred: Vec<Diagnostic>,
 ) -> Result<SpecFn, Diagnostic> {
-    let (clauses, clause_deferred) = parse_clauses_deferred(spec.0, spec.1)?;
+    let (clauses, clause_deferred) =
+        parse_clauses_deferred_with(spec.0, spec.1, let_ctx.as_deref_mut())?;
     let mut deferred = impl_deferred;
     deferred.extend(clause_deferred);
-    let params = params_of_deferred(sig, self_ty, &mut deferred)?;
-    let ret = ret_of_spec_deferred(sig, self_ty, &mut deferred);
+    let params =
+        params_of_deferred_with(sig, self_ty_plain, let_ctx.as_deref_mut(), &mut deferred)?;
+    let ret = ret_of_spec_deferred_with(sig, self_ty_plain, let_ctx, &mut deferred);
     Ok(SpecFn {
         path,
         params,
@@ -2204,7 +2970,11 @@ fn reserved_helper_name(name: &str) -> bool {
         || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn pure_fn(sig: &syn::Signature, body: &syn::Block) -> Result<PureFn, Diagnostic> {
+fn pure_fn_with(
+    sig: &syn::Signature,
+    body: &syn::Block,
+    mut let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
+) -> Result<PureFn, Diagnostic> {
     if reserved_helper_name(&sig.ident.to_string()) {
         return Err(Diagnostic::new(
             "E_ANNEAL_RESERVED_HELPER_NAME",
@@ -2238,11 +3008,11 @@ fn pure_fn(sig: &syn::Signature, body: &syn::Block) -> Result<PureFn, Diagnostic
             "a `#[anneal::pure]` helper body must be `let` statements followed by an expression",
         ));
     }
-    let params = params_of_deferred(sig, None, &mut deferred)?;
-    let ret = ret_of_deferred(sig, None, &mut deferred);
+    let params = params_of_deferred_with(sig, None, let_ctx.as_deref_mut(), &mut deferred)?;
+    let ret = ret_of_deferred_with(sig, None, let_ctx.as_deref_mut(), &mut deferred);
     let parsed_body = if well_formed {
         let stmts: TokenStream = body.stmts.iter().map(ToTokens::to_token_stream).collect();
-        match parse_block(stmts, body.span(), false) {
+        match parse_block_with(stmts, body.span(), false, false, let_ctx) {
             Ok(e) => e,
             Err(d) => {
                 deferred.push(d);
@@ -2273,11 +3043,12 @@ pub struct Collected {
 }
 
 impl Collected {
-    fn push_helper(
+    fn push_helper_with(
         &mut self,
         attrs: &FnAttrs,
         sig: &syn::Signature,
         block: &syn::Block,
+        let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
     ) -> Result<(), Diagnostic> {
         if attrs.spec.is_some() {
             return Err(Diagnostic::new(
@@ -2287,7 +3058,7 @@ impl Collected {
             ));
         }
         attrs.reject_assume_stub("on a `#[anneal::pure]` helper")?;
-        self.helpers.push(pure_fn(sig, block)?);
+        self.helpers.push(pure_fn_with(sig, block, let_ctx)?);
         Ok(())
     }
 }
@@ -2407,11 +3178,12 @@ fn require_spec(attrs: &FnAttrs, sig: &syn::Signature) -> Result<(TokenStream, S
     })
 }
 
-fn collect_ext_fn(
+fn collect_ext_fn_with(
     out: &mut Collected,
     f: &ExtFn,
     path: String,
-    self_ty: Option<Ty>,
+    self_ty_plain: Option<Ty>,
+    let_ctx: Option<&mut LetTypeCtx<'_, '_>>,
     impl_deferred: Vec<Diagnostic>,
 ) -> Result<(), Diagnostic> {
     let attrs = collect_attrs(&f.attrs, true, &mut out.handled)?;
@@ -2424,7 +3196,7 @@ fn collect_ext_fn(
                 "a `#[anneal::pure]` helper needs a body",
             ));
         };
-        return out.push_helper(&attrs, &f.sig, body);
+        return out.push_helper_with(&attrs, &f.sig, body, let_ctx);
     }
     if let Some(body) = &f.body {
         return Err(Diagnostic::new(
@@ -2434,8 +3206,15 @@ fn collect_ext_fn(
         ));
     }
     let spec = require_spec(&attrs, &f.sig)?;
-    let mut spec_f =
-        apply_target(spec_fn_deferred(path, &f.sig, self_ty, spec, None, impl_deferred)?)?;
+    let mut spec_f = apply_target(spec_fn_deferred_with(
+        path,
+        &f.sig,
+        self_ty_plain,
+        let_ctx,
+        spec,
+        None,
+        impl_deferred,
+    )?)?;
     spec_f.external = true;
     spec_f.doc_items = extract_doc_items(&f.attrs);
     out.fns.push(spec_f);
@@ -2445,6 +3224,15 @@ fn collect_ext_fn(
 /// Parses the body of one `external_spec! { ... }` invocation. Paths inside
 /// are relative to the crate root.
 pub fn parse_external(tokens: TokenStream, out: &mut Collected) -> Result<(), Diagnostic> {
+    parse_external_with(tokens, out, None, &[])
+}
+
+fn parse_external_with(
+    tokens: TokenStream,
+    out: &mut Collected,
+    mut resolver: Option<&mut TypeResolver<'_>>,
+    cur_mod: &[String],
+) -> Result<(), Diagnostic> {
     let ExternalSpec(items) = syn::parse2(tokens)?;
     for item in items {
         match item {
@@ -2470,28 +3258,59 @@ pub fn parse_external(tokens: TokenStream, out: &mut Collected) -> Result<(), Di
                     }
                     continue;
                 }
-                let self_ty = self_spec_ty(&imp.self_ty);
+                let self_ty_res = resolver
+                    .as_deref_mut()
+                    .map(|r| r.resolve_type(&imp.self_ty, None, cur_mod, true));
+                let self_ty_plain =
+                    if self_ty_res.is_none() { self_spec_ty(&imp.self_ty) } else { None };
                 for f in &imp.fns {
                     let path = format!("<{ty_path} as {tr}>::{}", f.sig.ident);
-                    collect_ext_fn(out, f, path, self_ty, impl_deferred.clone())?;
+                    let mut ctx = resolver.as_deref_mut().map(|r| LetTypeCtx {
+                        resolver: r,
+                        self_ty: self_ty_res.as_ref(),
+                        cur_mod,
+                        ext_root_fallback: true,
+                    });
+                    collect_ext_fn_with(
+                        out,
+                        f,
+                        path,
+                        self_ty_plain,
+                        ctx.as_mut(),
+                        impl_deferred.clone(),
+                    )?;
                 }
             }
             ExtItem::Mod(path, fns) => {
                 let prefix: Vec<String> =
                     path.segments.iter().map(|s| s.ident.to_string()).collect();
+                let lookup_mod: &[String] = if cur_mod.is_empty() { &prefix } else { cur_mod };
                 for f in &fns {
-                    collect_ext_fn(
+                    let mut ctx = resolver.as_deref_mut().map(|r| LetTypeCtx {
+                        resolver: r,
+                        self_ty: None,
+                        cur_mod: lookup_mod,
+                        ext_root_fallback: true,
+                    });
+                    collect_ext_fn_with(
                         out,
                         f,
                         join_path(&prefix, &f.sig.ident.to_string()),
                         None,
+                        ctx.as_mut(),
                         Vec::new(),
                     )?;
                 }
             }
             ExtItem::Fn(f) => {
                 let name = f.sig.ident.to_string();
-                collect_ext_fn(out, &f, name, None, Vec::new())?;
+                let mut ctx = resolver.as_deref_mut().map(|r| LetTypeCtx {
+                    resolver: r,
+                    self_ty: None,
+                    cur_mod,
+                    ext_root_fallback: true,
+                });
+                collect_ext_fn_with(out, &f, name, None, ctx.as_mut(), Vec::new())?;
             }
         }
     }
@@ -2959,9 +3778,40 @@ fn record_handled_hint_macros_in_expr(expr: &syn::Expr, handled: &mut Vec<Span>)
 /// Walks the items of one Rust source file whose module path is `module`,
 /// collecting inline `#[cfg_attr(anneal, anneal::spec(...))]` items and
 /// `anneal::external_spec!` invocations.
+///
+/// This entry point returns no [`StructTable`], so it resolves no file-local
+/// struct: a signature that names one is deferred as an unsupported type,
+/// and no collected item carries a [`Ty::Struct`] that nothing could look
+/// up. [`crate::lower_with`] resolves structs.
 pub fn collect_items(
     items: &[syn::Item],
     module: &[String],
+    out: &mut Collected,
+) -> Result<(), Diagnostic> {
+    let mut structs = StructTable::default();
+    // An index of no items defines no struct.
+    let mut resolver = TypeResolver::new(&[], module, 0, &mut structs);
+    collect_items_in(items, module, &[], &mut resolver, out)
+}
+
+/// Walks the items of one Rust source file, resolving file-local structs and
+/// tuple structs into `structs`.
+pub(crate) fn collect_items_with_structs(
+    items: &[syn::Item],
+    module: &[String],
+    file_idx: usize,
+    structs: &mut StructTable,
+    out: &mut Collected,
+) -> Result<(), Diagnostic> {
+    let mut resolver = TypeResolver::new(items, module, file_idx, structs);
+    collect_items_in(items, module, &[], &mut resolver, out)
+}
+
+fn collect_items_in(
+    items: &[syn::Item],
+    module: &[String],
+    rel_mod: &[String],
+    resolver: &mut TypeResolver<'_>,
     out: &mut Collected,
 ) -> Result<(), Diagnostic> {
     for item in items {
@@ -2970,14 +3820,27 @@ pub fn collect_items(
                 record_handled_hint_macros_in_block(&f.block, &mut out.handled);
                 let attrs = collect_attrs(&f.attrs, false, &mut out.handled)?;
                 if attrs.pure {
-                    out.push_helper(&attrs, &f.sig, &f.block)?;
+                    let mut ctx = LetTypeCtx {
+                        resolver,
+                        self_ty: None,
+                        cur_mod: rel_mod,
+                        ext_root_fallback: false,
+                    };
+                    out.push_helper_with(&attrs, &f.sig, &f.block, Some(&mut ctx))?;
                 } else if let Some(spec) = attrs.spec.clone() {
                     attrs.reject_assume_stub("on a function with `#[anneal::spec]`")?;
                     let path = join_path(module, &f.sig.ident.to_string());
-                    let mut spec_f = apply_target(spec_fn_deferred(
+                    let mut ctx = LetTypeCtx {
+                        resolver,
+                        self_ty: None,
+                        cur_mod: rel_mod,
+                        ext_root_fallback: false,
+                    };
+                    let mut spec_f = apply_target(spec_fn_deferred_with(
                         path,
                         &f.sig,
                         None,
+                        Some(&mut ctx),
                         spec,
                         None,
                         Vec::new(),
@@ -2987,7 +3850,7 @@ pub fn collect_items(
                 }
             }
             syn::Item::Impl(imp) => {
-                let self_ty = self_spec_ty(&imp.self_ty);
+                let mut cached_self_ty: Option<Result<Ty, Diagnostic>> = None;
                 for ii in &imp.items {
                     let syn::ImplItem::Fn(f) = ii else { continue };
                     record_handled_hint_macros_in_block(&f.block, &mut out.handled);
@@ -3004,6 +3867,16 @@ pub fn collect_items(
                     };
                     attrs.reject_assume_stub("on an impl method with `#[anneal::spec]`")?;
                     let mut impl_deferred = Vec::new();
+                    if !imp.generics.params.is_empty() || imp.generics.where_clause.is_some() {
+                        impl_deferred.push(Diagnostic::new(
+                            "E_ANNEAL_UNSUPPORTED_TYPE",
+                            imp.generics.span(),
+                            "generic `impl` blocks are not supported by profile v1 specifications",
+                        ));
+                    }
+                    let self_ty_res = cached_self_ty.get_or_insert_with(|| {
+                        resolver.resolve_type(&imp.self_ty, None, rel_mod, false)
+                    });
                     let base = if module.is_empty() {
                         match &imp.trait_ {
                             Some((None, tr, _)) => {
@@ -3028,10 +3901,17 @@ pub fn collect_items(
                     } else {
                         String::new()
                     };
-                    let mut spec_f = apply_target(spec_fn_deferred(
+                    let mut ctx = LetTypeCtx {
+                        resolver,
+                        self_ty: Some(&*self_ty_res),
+                        cur_mod: rel_mod,
+                        ext_root_fallback: false,
+                    };
+                    let mut spec_f = apply_target(spec_fn_deferred_with(
                         base,
                         &f.sig,
-                        self_ty,
+                        None,
+                        Some(&mut ctx),
                         spec,
                         None,
                         impl_deferred,
@@ -3048,10 +3928,12 @@ pub fn collect_items(
                 }
             }
             syn::Item::Mod(m) => {
-                if let Some((_, items)) = &m.content {
+                if let Some((_, sub_items)) = &m.content {
                     let mut sub = module.to_vec();
                     sub.push(m.ident.to_string());
-                    collect_items(items, &sub, out)?;
+                    let mut sub_rel = rel_mod.to_vec();
+                    sub_rel.push(m.ident.to_string());
+                    collect_items_in(sub_items, &sub, &sub_rel, resolver, out)?;
                 }
             }
             syn::Item::ForeignMod(fm) => {
@@ -3107,7 +3989,7 @@ pub fn collect_items(
                 if m.mac.path.segments.len() == 2 {
                     out.handled.push(m.mac.path.segments[0].ident.span());
                 }
-                parse_external(m.mac.tokens.clone(), out)?;
+                parse_external_with(m.mac.tokens.clone(), out, Some(resolver), rel_mod)?;
             }
             syn::Item::Macro(m) if m.mac.path.is_ident("macro_rules") => {
                 record_handled_hint_macros_in_macro_rules(m.mac.tokens.clone(), &mut out.handled);

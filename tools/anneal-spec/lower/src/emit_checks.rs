@@ -208,6 +208,44 @@ pub fn emit_checks(
     let selected: Vec<&SpecFn> = analysis.selected_fns.iter().collect();
     let helpers: Vec<&PureFn> = analysis.helpers.iter().collect();
 
+    let mut struct_errors = Vec::new();
+    for f in &selected {
+        if f.params.iter().any(|p| p.ty.is_struct()) || f.ret.is_struct() {
+            struct_errors.push(LowerError {
+                file: f.file,
+                diag: Diagnostic::new(
+                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                    f.sig_span,
+                    format!(
+                        "`emit-checks` runtime harness generation does not support struct \
+                         signatures yet (on `{}`)",
+                        f.path
+                    ),
+                )
+                .help("select scalar-only targets/claims with `--target` or `--claim`"),
+            });
+        }
+    }
+    for h in &helpers {
+        if h.params.iter().any(|p| p.ty.is_struct()) || h.ret.is_struct() {
+            struct_errors.push(LowerError {
+                file: h.file,
+                diag: Diagnostic::new(
+                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                    h.span,
+                    format!(
+                        "`emit-checks` runtime harness generation does not support struct types \
+                         in `#[anneal::pure]` helper `{}`",
+                        h.name
+                    ),
+                ),
+            });
+        }
+    }
+    if !struct_errors.is_empty() {
+        return Err(struct_errors);
+    }
+
     let helper_sigs: BTreeMap<String, (Vec<Ty>, Ty)> = helpers
         .iter()
         .map(|h| (h.name.clone(), (h.params.iter().map(|p| p.ty).collect(), h.ret)))
@@ -1490,7 +1528,7 @@ impl<'a> RustEnv<'a> {
             let expr = match p.ty {
                 Ty::Bool | Ty::Unit => ident,
                 Ty::Int(it) => from_rust_int(&ident, it),
-                Ty::Math | Ty::Never => unreachable!(),
+                Ty::Math | Ty::Never | Ty::Struct(_) => unreachable!(),
             };
             names.insert(p.name.clone(), (expr, p.ty));
         }
@@ -1504,7 +1542,7 @@ impl<'a> RustEnv<'a> {
             let expr = match p.ty {
                 Ty::Bool | Ty::Unit => ident,
                 Ty::Int(_) | Ty::Math => format!("{ident}.clone()"),
-                Ty::Never => unreachable!(),
+                Ty::Never | Ty::Struct(_) => unreachable!(),
             };
             names.insert(p.name.clone(), (expr, p.ty));
         }
@@ -1517,7 +1555,7 @@ impl<'a> RustEnv<'a> {
         let expr = match ty {
             Ty::Bool | Ty::Unit => ident,
             Ty::Int(_) | Ty::Math => format!("{ident}.clone()"),
-            Ty::Never => unreachable!(),
+            Ty::Never | Ty::Struct(_) => unreachable!(),
         };
         next.names.insert(name.to_string(), (expr, ty));
         next
@@ -1528,7 +1566,7 @@ impl<'a> RustEnv<'a> {
         let expr = match ret_ty {
             Ty::Bool | Ty::Unit => "__anneal_ret".to_string(),
             Ty::Int(it) => from_rust_int("__anneal_ret", it),
-            Ty::Math | Ty::Never => unreachable!(),
+            Ty::Math | Ty::Never | Ty::Struct(_) => unreachable!(),
         };
         next.names.insert(binder.to_string(), (expr, ret_ty));
         next
@@ -1600,8 +1638,11 @@ impl<'a> RustEnv<'a> {
             ExprKind::Match(s, arms) | ExprKind::Matches(s, arms) => {
                 self.emit_match(s, arms, math, counter)
             }
+            // A field projection needs a struct value, and `emit_checks`
+            // rejects every struct-typed item and helper before generating
+            // code. The other forms are hint-only.
             ExprKind::Field(..) | ExprKind::Deref(_) | ExprKind::Index(..) | ExprKind::Model(_) => {
-                unreachable!("profile v1 checker rejects hint-only forms")
+                unreachable!("rejected by the checker or by the struct-signature gate")
             }
         }
     }
@@ -2288,6 +2329,7 @@ fn rt_ty(ty: Ty) -> &'static str {
         Ty::Unit => "()",
         Ty::Int(_) | Ty::Math => "rt::MathInt",
         Ty::Never => "!",
+        Ty::Struct(_) => unreachable!("struct signatures rejected before `emit_checks` codegen"),
     }
 }
 
@@ -2298,6 +2340,7 @@ fn rust_sig_ty(ty: Ty) -> String {
         Ty::Int(t) => t.rust_name(),
         Ty::Never => "!".to_string(),
         Ty::Math => unreachable!("`math` is not a Rust signature type"),
+        Ty::Struct(_) => unreachable!("struct signatures rejected before `emit_checks` codegen"),
     }
 }
 
@@ -3105,7 +3148,7 @@ fn edge_slice_expr(ty: Ty) -> &'static str {
             (false, true, _) => "&[0usize, 1, 2, 3, 7, 8, 63, 64, usize::MAX / 2, usize::MAX - 1, usize::MAX][..]",
             _ => unreachable!("unsupported int width"),
         },
-        Ty::Math | Ty::Never => unreachable!(),
+        Ty::Math | Ty::Never | Ty::Struct(_) => unreachable!(),
     }
 }
 
@@ -3128,7 +3171,7 @@ fn rand_val_expr(ty: Ty) -> &'static str {
             (false, true, _) => "__anneal_rng.next_u64() as usize",
             _ => unreachable!("unsupported int width"),
         },
-        Ty::Math | Ty::Never => unreachable!(),
+        Ty::Math | Ty::Never | Ty::Struct(_) => unreachable!(),
     }
 }
 

@@ -22,7 +22,7 @@ use proc_macro2::Span;
 use crate::{
     ast::{
         Arm, BinOp, Clause, Effect, Expr, ExprKind, IntConst, IntTy, LetBinding, Param, Pat,
-        PatKind, PureFn, SpecFn, Ty, UnOp,
+        PatKind, PureFn, SpecFn, StructId, StructKind, StructTable, Ty, UnOp,
     },
     diag::Diagnostic,
 };
@@ -121,6 +121,7 @@ enum Low {
     Prop(Prop),
     Int(String, Ty),
     Unit(String),
+    Struct(String, StructId),
     /// An integer literal whose type is fixed by context.
     Lit(IntLit, Span),
     /// An integer-valued `if` whose branches are all untyped literals, such
@@ -138,6 +139,7 @@ pub struct Uses {
     pub val_nat: Cell<bool>,
     pub val_bool: Cell<bool>,
     pub arg: Cell<bool>,
+    pub field: Cell<bool>,
 }
 
 pub struct HelperSig {
@@ -171,6 +173,8 @@ enum LocalKind {
     Int { ty: Ty, value: Option<IntLit> },
     /// A `()`, bound as a `Val`.
     Unit,
+    /// A struct or tuple-struct, bound as a `Val`.
+    Struct(StructId),
     /// A `max_steps` step count, bound as a `Nat`, with its value if its
     /// initializer is a constant.
     Nat { value: Option<IntLit> },
@@ -199,6 +203,8 @@ pub(crate) struct QuantUse {
 
 pub struct Env<'a> {
     pub helpers: &'a BTreeMap<String, HelperSig>,
+    pub structs: Option<&'a StructTable>,
+    namespace: &'a str,
     names: BTreeMap<String, Binding>,
     pub uses: &'a Uses,
     scope: Scope,
@@ -215,6 +221,32 @@ impl<'a> Env<'a> {
             .collect();
         Env {
             helpers,
+            structs: None,
+            namespace: SPEC_NAMESPACE,
+            names,
+            uses,
+            scope: Scope::Ensures { binder: None, returns_never: f.ret == Ty::Never },
+            quant_uses: &[],
+        }
+    }
+
+    pub(crate) fn for_fn_with(
+        f: &SpecFn,
+        helpers: &'a BTreeMap<String, HelperSig>,
+        structs: &'a StructTable,
+        namespace: &'a str,
+        uses: &'a Uses,
+    ) -> Self {
+        let names = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), Binding::Arg(i, p.ty)))
+            .collect();
+        Env {
+            helpers,
+            structs: Some(structs),
+            namespace,
             names,
             uses,
             scope: Scope::Ensures { binder: None, returns_never: f.ret == Ty::Never },
@@ -231,7 +263,37 @@ impl<'a> Env<'a> {
             .iter()
             .map(|p| (p.name.clone(), Binding::HelperParam(lean_ident(&p.name), p.ty)))
             .collect();
-        Env { helpers, names, uses, scope: Scope::Helper, quant_uses: &[] }
+        Env {
+            helpers,
+            structs: None,
+            namespace: SPEC_NAMESPACE,
+            names,
+            uses,
+            scope: Scope::Helper,
+            quant_uses: &[],
+        }
+    }
+
+    pub(crate) fn for_helper_with(
+        params: &[Param],
+        helpers: &'a BTreeMap<String, HelperSig>,
+        structs: &'a StructTable,
+        namespace: &'a str,
+        uses: &'a Uses,
+    ) -> Self {
+        let names = params
+            .iter()
+            .map(|p| (p.name.clone(), Binding::HelperParam(lean_ident(&p.name), p.ty)))
+            .collect();
+        Env {
+            helpers,
+            structs: Some(structs),
+            namespace,
+            names,
+            uses,
+            scope: Scope::Helper,
+            quant_uses: &[],
+        }
     }
 
     fn with_quant_uses(mut self, quant_uses: &'a [QuantUse]) -> Self {
@@ -328,7 +390,8 @@ impl MatchPlan<'_, '_> {
 
 /// Unqualified names that lowered clause text references besides
 /// [`GLOBALS`]. A `let` binder named after one would capture it.
-const CLAUSE_NAMES: &[&str] = &["q", "out", "specArg", "specBool", "specInt", "specNat"];
+const CLAUSE_NAMES: &[&str] =
+    &["q", "out", "specArg", "specBool", "specField", "specInt", "specNat"];
 
 // Every global the lowering references is qualified from one of a few root
 // names (`Int`, `Nat`, `True`, `False`, `Trusted`, `Min`, `Max`, and the
@@ -778,6 +841,171 @@ fn suggest<'b>(name: &str, candidates: impl Iterator<Item = &'b String>) -> Opti
 }
 
 impl<'a> Env<'a> {
+    /// Name of a generated runtime helper (`specField`, `specInt`, `specBool`,
+    /// `specNat`). Inside `#[anneal::pure]` helpers, qualify with
+    /// `self.namespace` so helper parameters cannot capture unqualified names.
+    fn runtime_fn(&self, name: &str) -> String {
+        match self.scope {
+            Scope::Helper => format!("{}.{name}", self.namespace),
+            Scope::Requires | Scope::Ensures { .. } => name.to_string(),
+        }
+    }
+
+    fn struct_def(&self, id: StructId) -> &'a crate::ast::StructDef {
+        self.structs.expect("StructId requires StructTable").get(id)
+    }
+
+    fn describe_ty(&self, ty: Ty) -> String {
+        match self.structs {
+            Some(structs) => ty.describe_with(structs),
+            None => ty.describe(),
+        }
+    }
+
+    fn describe_low(&self, l: &Low) -> String {
+        match l {
+            Low::Prop(_) => "`bool`".into(),
+            Low::Int(_, t) => format!("`{}`", self.describe_ty(*t)),
+            Low::Unit(_) => "`()`".into(),
+            Low::Struct(_, id) => format!("`{}`", self.struct_def(*id).path),
+            Low::Lit(..) => "an integer literal".into(),
+            Low::UntypedIf(..) => "an `if` of integer literals".into(),
+        }
+    }
+
+    /// Lifts a Lean `Val` term of Rust type `ty` into a lowered specification
+    /// value.
+    fn lift_val(&self, term: String, ty: Ty, math: bool, span: Span) -> Result<Low, Diagnostic> {
+        let lift = |t: Ty| if math && t.is_integer() { Ty::Math } else { t };
+        Ok(match ty {
+            Ty::Bool => {
+                self.uses.val_bool.set(true);
+                let sb = self.runtime_fn("specBool");
+                Low::Prop(Prop::pure(format!("({sb} {term} = true)")))
+            }
+            Ty::Unit => Low::Unit(term),
+            Ty::Int(_) | Ty::Math => {
+                self.uses.val_int.set(true);
+                let si = self.runtime_fn("specInt");
+                Low::Int(format!("({si} {term})"), lift(ty))
+            }
+            Ty::Struct(id) => Low::Struct(term, id),
+            Ty::Never => {
+                return Err(Diagnostic::new(
+                    "E_ANNEAL_UNSUPPORTED_TYPE",
+                    span,
+                    "`-> !` functions never return normally",
+                ));
+            }
+        })
+    }
+
+    /// Lowers a struct or tuple-struct field projection `base_expr.member` to
+    /// its Lean `Val` term (`(specField <base> <idx>)`) and its field [`Ty`].
+    fn project_field_val(
+        &self,
+        base_expr: &Expr,
+        member: &str,
+        span: Span,
+        math: bool,
+        facts: &mut Vec<String>,
+    ) -> Result<(String, Ty), Diagnostic> {
+        let base = self.lower(base_expr, math, facts)?;
+        let Low::Struct(base_term, id) = base else {
+            return Err(Diagnostic::new(
+                "E_ANNEAL_SPEC_UNSUPPORTED_EXPR",
+                span,
+                format!("field accesses are not supported on {}", self.describe_low(&base)),
+            ));
+        };
+        let def = self.struct_def(id);
+        let is_index = !member.is_empty() && member.bytes().all(|b| b.is_ascii_digit());
+        match def.kind {
+            StructKind::Named => {
+                if is_index {
+                    return Err(Diagnostic::new(
+                        "E_ANNEAL_SPEC_UNKNOWN_FIELD",
+                        span,
+                        format!(
+                            "cannot use tuple index `.{member}` on named struct `{}`",
+                            def.path
+                        ),
+                    )
+                    .help("access named fields by name, as in `x.field`"));
+                }
+                let Some((idx, field)) =
+                    def.fields.iter().enumerate().find(|(_, f)| f.name == member)
+                else {
+                    let mut d = Diagnostic::new(
+                        "E_ANNEAL_SPEC_UNKNOWN_FIELD",
+                        span,
+                        format!("no field `{member}` on struct `{}`", def.path),
+                    );
+                    if def.fields.is_empty() {
+                        d = d.help(format!("struct `{}` has no fields", def.path));
+                    } else if let Some(s) = suggest(member, def.fields.iter().map(|f| &f.name)) {
+                        d = d.help(format!("did you mean `{s}`?"));
+                    } else {
+                        let names: Vec<String> =
+                            def.fields.iter().map(|f| format!("`{}`", f.name)).collect();
+                        d = d.help(format!("available fields: {}", names.join(", ")));
+                    }
+                    return Err(d);
+                };
+                self.uses.field.set(true);
+                let sf = self.runtime_fn("specField");
+                Ok((format!("({sf} {base_term} {idx})"), field.ty))
+            }
+            StructKind::Tuple => {
+                if !is_index {
+                    return Err(Diagnostic::new(
+                        "E_ANNEAL_SPEC_UNKNOWN_FIELD",
+                        span,
+                        format!("tuple struct `{}` has no named field `{member}`", def.path),
+                    )
+                    .help("access tuple-struct fields by index, as in `x.0`"));
+                }
+                let Ok(idx) = member.parse::<usize>() else {
+                    return Err(Diagnostic::new(
+                        "E_ANNEAL_SPEC_UNKNOWN_FIELD",
+                        span,
+                        format!(
+                            "field index `{member}` is out of range for tuple struct `{}` with {} \
+                             field(s)",
+                            def.path,
+                            def.fields.len()
+                        ),
+                    ));
+                };
+                let Some(field) = def.fields.get(idx) else {
+                    let msg = if def.fields.is_empty() {
+                        format!(
+                            "tuple struct `{}` has 0 fields, so field index `{member}` is out of \
+                             range",
+                            def.path
+                        )
+                    } else {
+                        format!(
+                            "field index `{member}` is out of range for tuple struct `{}` with {} \
+                             field(s)",
+                            def.path,
+                            def.fields.len()
+                        )
+                    };
+                    return Err(Diagnostic::new("E_ANNEAL_SPEC_UNKNOWN_FIELD", span, msg));
+                };
+                self.uses.field.set(true);
+                let sf = self.runtime_fn("specField");
+                Ok((format!("({sf} {base_term} {idx})"), field.ty))
+            }
+            StructKind::Unit => Err(Diagnostic::new(
+                "E_ANNEAL_SPEC_UNKNOWN_FIELD",
+                span,
+                format!("unit struct `{}` has no fields", def.path),
+            )),
+        }
+    }
+
     fn ident(&self, name: &str, span: Span, math: bool) -> Result<Low, Diagnostic> {
         let Some(b) = self.names.get(name) else {
             let mut d = Diagnostic::new(
@@ -838,6 +1066,7 @@ impl<'a> Env<'a> {
                         on_false: Vec::new(),
                     }),
                     Ty::Unit => Low::Unit(lean.clone()),
+                    Ty::Struct(id) => Low::Struct(lean.clone(), *id),
                     t => Low::Int(lean.clone(), lift(*t)),
                 });
             }
@@ -855,30 +1084,14 @@ impl<'a> Env<'a> {
                     }),
                     LocalKind::Int { ty, .. } => Low::Int(lean.clone(), lift(*ty)),
                     LocalKind::Unit => Low::Unit(lean.clone()),
+                    LocalKind::Struct(id) => Low::Struct(lean.clone(), *id),
                     // A step count compared in a `max_steps` condition is a
                     // non-negative mathematical integer.
                     LocalKind::Nat { .. } => Low::Int(format!("({INT}.ofNat {lean})"), Ty::Math),
                 });
             }
         };
-        Ok(match ty {
-            Ty::Bool => {
-                self.uses.val_bool.set(true);
-                Low::Prop(Prop::pure(format!("(specBool {term} = true)")))
-            }
-            Ty::Unit => Low::Unit(term),
-            Ty::Int(_) | Ty::Math => {
-                self.uses.val_int.set(true);
-                Low::Int(format!("(specInt {term})"), lift(ty))
-            }
-            Ty::Never => {
-                return Err(Diagnostic::new(
-                    "E_ANNEAL_UNSUPPORTED_TYPE",
-                    span,
-                    "`-> !` functions never return normally",
-                ));
-            }
-        })
+        self.lift_val(term, ty, math, span)
     }
 
     pub fn lower_prop(&self, e: &Expr, facts: &mut Vec<String>) -> Result<String, Diagnostic> {
@@ -959,7 +1172,7 @@ impl<'a> Env<'a> {
                             e.span,
                             format!(
                                 "`max_steps` expects a non-negative integer, found `{}`",
-                                ty.describe()
+                                self.describe_ty(*ty)
                             ),
                         ))
                     }
@@ -971,7 +1184,8 @@ impl<'a> Env<'a> {
                             match kind {
                                 LocalKind::Prop { .. } => "bool".to_string(),
                                 LocalKind::Unit => "()".to_string(),
-                                LocalKind::Int { ty, .. } => ty.describe(),
+                                LocalKind::Struct(id) => self.struct_def(*id).path.clone(),
+                                LocalKind::Int { ty, .. } => self.describe_ty(*ty),
                                 LocalKind::Nat { .. } => unreachable!("handled above"),
                             }
                         ),
@@ -1123,21 +1337,48 @@ impl<'a> Env<'a> {
                     e.span,
                     format!(
                         "`max_steps` expects a non-negative integer, found {}",
-                        describe(&other)
+                        self.describe_low(&other)
                     ),
                 )),
             },
-            ExprKind::Field(..) | ExprKind::Deref(_) | ExprKind::Index(..) | ExprKind::Model(_) => {
-                Err(Diagnostic::new(
-                    "E_ANNEAL_SPEC_UNSUPPORTED_EXPR",
-                    e.span,
-                    "this expression form is not supported in `max_steps`",
-                ))
+            ExprKind::Field(base, member) => {
+                let (val_term, fty) = self.project_field_val(base, member, e.span, false, facts)?;
+                match fty {
+                    Ty::Int(t) if !t.signed => {
+                        self.uses.val_nat.set(true);
+                        let sn = self.runtime_fn("specNat");
+                        Ok(format!("({sn} {val_term})"))
+                    }
+                    Ty::Int(t) => Err(type_error(
+                        e.span,
+                        format!(
+                            "`max_steps` requires a non-negative integer, but field `{member}` \
+                             has signed type `{}`",
+                            t.rust_name()
+                        ),
+                    )
+                    .help("step bounds may only depend on unsigned integer values")),
+                    other => Err(type_error(
+                        e.span,
+                        format!(
+                            "`max_steps` expects a non-negative integer, found `{}`",
+                            self.describe_ty(other)
+                        ),
+                    )),
+                }
             }
+            ExprKind::Deref(_) | ExprKind::Index(..) | ExprKind::Model(_) => Err(Diagnostic::new(
+                "E_ANNEAL_SPEC_UNSUPPORTED_EXPR",
+                e.span,
+                "this expression form is not supported in `max_steps`",
+            )),
         }
     }
 
-    fn lower(&self, e: &Expr, math: bool, facts: &mut Vec<String>) -> Result<Low, Diagnostic> {
+    fn lower(&self, mut e: &Expr, math: bool, facts: &mut Vec<String>) -> Result<Low, Diagnostic> {
+        while let ExprKind::Paren(inner) = &e.kind {
+            e = inner;
+        }
         match &e.kind {
             ExprKind::Bool(b) => Ok(Low::Prop(Prop::pure(if *b { TRUE } else { FALSE }))),
             ExprKind::Unit => Ok(Low::Unit(VAL_UNIT.into())),
@@ -1156,7 +1397,7 @@ impl<'a> Env<'a> {
                 Ok(Low::Int(int_lit(lit), if math { Ty::Math } else { Ty::Int(ty) }))
             }
             ExprKind::Ident(name) => self.ident(name, e.span, math),
-            ExprKind::Paren(inner) => self.lower(inner, math, facts),
+            ExprKind::Paren(_) => unreachable!("unwrapped above"),
             ExprKind::Math(inner) => {
                 let low = self.lower(inner, true, facts)?;
                 Ok(match low {
@@ -1165,95 +1406,9 @@ impl<'a> Env<'a> {
                     other => other,
                 })
             }
-            ExprKind::Old(_) => Err(if matches!(self.scope, Scope::Requires) {
-                Diagnostic::new(
-                    "E_ANNEAL_OLD_IN_PRECONDITION",
-                    e.span,
-                    "`old(...)` is meaningless in a precondition, which is already evaluated \
-                     in the entry state",
-                )
-            } else {
-                Diagnostic::new(
-                    "E_ANNEAL_UNSUPPORTED_OLD",
-                    e.span,
-                    "`old(...)` is not supported by the profile v1 lowering",
-                )
-                .help("profile v1 parameters are passed by value, so `old(x)` would equal `x`")
-            }),
-            ExprKind::Unary(UnOp::Not, inner) => match self.lower(inner, math, facts)? {
-                Low::Prop(p) => Ok(Low::Prop(Prop {
-                    term: format!("(¬ {})", p.term),
-                    undecidable: p.undecidable,
-                    on_true: p.on_false,
-                    on_false: p.on_true,
-                })),
-                // `!x` on an integer flips its bits: `-x - 1` in two's
-                // complement, which for an unsigned `x` is `MAX - x`.
-                Low::Int(a, Ty::Int(t)) => {
-                    let term = if t.signed {
-                        format!("({INT_NEG} {a} - 1)")
-                    } else {
-                        format!("({} - {a})", IntLit::new(false, t.range().1).to_lean())
-                    };
-                    Ok(Low::Int(term, Ty::Int(t)))
-                }
-                Low::Int(_, _) => Err(type_error(
-                    inner.span,
-                    "`!` on an integer inside `math` is ambiguous: its result depends on the \
-                     operand's width",
-                )
-                .help(
-                    "give it a machine type first, as in `let n: u8 = !a;`, or apply `!` \
-                     outside `math`",
-                )),
-                other @ (Low::Lit(..) | Low::UntypedIf(..)) => Err(Diagnostic::new(
-                    "E_ANNEAL_SPEC_TYPE_ANNOTATION_NEEDED",
-                    inner.span,
-                    format!(
-                        "the type of the operand of `!` cannot be inferred from {}",
-                        describe(&other)
-                    ),
-                )
-                .help("add a suffix such as `5u8`")),
-                other => Err(type_error(
-                    inner.span,
-                    format!(
-                        "`!` expects `bool` or a fixed-width integer, found {}",
-                        describe(&other)
-                    ),
-                )),
-            },
-            ExprKind::Unary(UnOp::Neg, inner) => {
-                if let ExprKind::Int(mag, Some(t)) = inner.kind {
-                    if !t.signed {
-                        return Err(if math {
-                            type_error(
-                                e.span,
-                                format!("cannot apply unary `-` to unsigned `{}`", t.rust_name()),
-                            )
-                        } else {
-                            ambiguous_arith(e.span, "-", Ty::Int(t))
-                        });
-                    }
-                    let lit = IntLit::new(true, mag);
-                    check_range(lit, t, e.span)?;
-                    return Ok(Low::Int(int_lit(lit), if math { Ty::Math } else { Ty::Int(t) }));
-                }
-                let low = self.lower(inner, math, facts)?;
-                match low {
-                    Low::Lit(v, s) => Ok(Low::Lit(v.negate(), s)),
-                    Low::UntypedIf(t, leaves) => Ok(Low::UntypedIf(
-                        format!("({INT_NEG} {t})"),
-                        leaves.into_iter().map(|(v, s)| (v.negate(), s)).collect(),
-                    )),
-                    Low::Int(t, Ty::Math) => Ok(Low::Int(format!("({INT_NEG} {t})"), Ty::Math)),
-                    Low::Int(_, ty) => Err(ambiguous_arith(e.span, "-", ty)),
-                    other => Err(type_error(
-                        inner.span,
-                        format!("`-` expects an integer, found {}", describe(&other)),
-                    )),
-                }
-            }
+            ExprKind::Old(_) => self.reject_old(e.span),
+            ExprKind::Unary(UnOp::Not, inner) => self.lower_unary_not(inner, math, facts),
+            ExprKind::Unary(UnOp::Neg, inner) => self.lower_unary_neg(inner, e.span, math, facts),
             ExprKind::Binary(op, l, r) => self.binary(*op, l, r, e.span, math, facts),
             ExprKind::Cast(inner, t) => self.cast(inner, *t, math, facts),
             ExprKind::Call(name, args) => self.call(name, args, e.span, math, facts),
@@ -1261,85 +1416,230 @@ impl<'a> Env<'a> {
                 self.method(name, recv, args, e.span, math, facts)
             }
             ExprKind::If(c, t, f) => self.lower_if(c, t, f, math, facts),
-            ExprKind::Let(b, body) => {
-                let (env, prefix, extra) = self.bind(b, body, math, false, facts)?;
-                let mut body_facts = facts.clone();
-                body_facts.extend(extra);
-                let low = env.lower(body, math, &mut body_facts)?;
-                Ok(wrap_low(&prefix, &lean_ident(&b.name), low))
-            }
-            ExprKind::Match(s, arms) => {
-                let plan = self.plan_match(s, arms, e.span, math, false, facts)?;
-                let mut lows = Vec::new();
-                for arm in &plan.arms {
-                    let low = arm.env.lower(&arm.arm.body, math, &mut arm.facts.clone())?;
-                    lows.push(match &arm.binder {
-                        Some(lean) => wrap_low(&arm.prefix, lean, low),
-                        None => low,
-                    });
-                }
-                let mut acc = lows.pop().expect("a `match` has at least one arm");
-                for (i, low) in lows.into_iter().enumerate().rev() {
-                    let cond =
-                        plan.arms[i].cond.as_deref().expect("only the last arm is a catch-all");
-                    acc = self.combine_branches(
-                        cond,
-                        plan.arms[i].undecidable.as_ref().or(plan.undecidable.as_ref()),
-                        low,
-                        acc,
-                        plan.arms[i + 1].arm.body.span,
-                        math,
-                        "`match` arms",
-                    )?;
-                }
-                Ok(match plan.binder_prefix() {
-                    Some(prefix) => wrap_low(&prefix, MATCH_BINDER, acc),
-                    None => acc,
-                })
-            }
-            // `matches!` is the condition under which its first arm is taken.
-            // When it holds, that arm's facts hold, and when it fails, the
-            // catch-all's do, apart from facts about the arm's binding.
-            ExprKind::Matches(s, arms) => {
-                let plan = self.plan_match(s, arms, e.span, math, false, facts)?;
-                let (arm, rest) = (&plan.arms[0], &plan.arms[1]);
-                let cond = arm.cond.clone().expect("the parser rejects a catch-all `matches!`");
-                // The arm's binding, from `name @ pat` or a name pattern.
-                let name = arms[0].at.as_ref().map(|(name, _)| name).or_else(|| {
-                    arms[0].pats.iter().find_map(|p| match &p.kind {
-                        PatKind::Bind(name) => Some(name),
-                        _ => None,
-                    })
-                });
-                let binder = name.map(|name| lean_ident(name));
-                let new = |fs: &[String]| -> Vec<String> {
-                    let local = |f: &String| binder.as_ref().is_some_and(|b| f.contains(b));
-                    fs.iter().filter(|f| !facts.contains(f) && !local(f)).cloned().collect()
-                };
-                Ok(Low::Prop(Prop {
-                    term: match plan.binder_prefix() {
-                        Some(prefix) => format!("({prefix}{cond})"),
-                        None => cond,
-                    },
-                    undecidable: arm.undecidable.clone().or(plan.undecidable.clone()),
-                    on_true: new(&arm.facts),
-                    on_false: new(&rest.facts),
-                }))
-            }
-            ExprKind::Field(..) | ExprKind::Deref(_) | ExprKind::Index(..) | ExprKind::Model(_) => {
-                Err(Diagnostic::new(
-                    "E_ANNEAL_SPEC_UNSUPPORTED_EXPR",
-                    e.span,
-                    "this expression form is not supported in profile v1 specifications",
-                ))
-            }
+            ExprKind::Let(b, body) => self.lower_let(b, body, math, facts),
+            ExprKind::Match(s, arms) => self.lower_match(s, arms, e.span, math, facts),
+            ExprKind::Matches(s, arms) => self.lower_matches(s, arms, e.span, math, facts),
+            ExprKind::Field(base, member) => self.lower_field(base, member, e.span, math, facts),
+            ExprKind::Deref(_) | ExprKind::Index(..) | ExprKind::Model(_) => Err(Diagnostic::new(
+                "E_ANNEAL_SPEC_UNSUPPORTED_EXPR",
+                e.span,
+                "this expression form is not supported in profile v1 specifications",
+            )),
         }
+    }
+
+    fn reject_old(&self, span: Span) -> Result<Low, Diagnostic> {
+        Err(if matches!(self.scope, Scope::Requires) {
+            Diagnostic::new(
+                "E_ANNEAL_OLD_IN_PRECONDITION",
+                span,
+                "`old(...)` is meaningless in a precondition, which is already evaluated in the \
+                 entry state",
+            )
+        } else {
+            Diagnostic::new(
+                "E_ANNEAL_UNSUPPORTED_OLD",
+                span,
+                "`old(...)` is not supported by the profile v1 lowering",
+            )
+            .help("profile v1 parameters are passed by value, so `old(x)` would equal `x`")
+        })
+    }
+
+    fn lower_unary_not(
+        &self,
+        inner: &Expr,
+        math: bool,
+        facts: &mut Vec<String>,
+    ) -> Result<Low, Diagnostic> {
+        match self.lower(inner, math, facts)? {
+            Low::Prop(p) => Ok(Low::Prop(Prop {
+                term: format!("(¬ {})", p.term),
+                undecidable: p.undecidable,
+                on_true: p.on_false,
+                on_false: p.on_true,
+            })),
+            // `!x` on an integer flips its bits: `-x - 1` in two's
+            // complement, which for an unsigned `x` is `MAX - x`.
+            Low::Int(a, Ty::Int(t)) => {
+                let term = if t.signed {
+                    format!("({INT_NEG} {a} - 1)")
+                } else {
+                    format!("({} - {a})", IntLit::new(false, t.range().1).to_lean())
+                };
+                Ok(Low::Int(term, Ty::Int(t)))
+            }
+            Low::Int(_, _) => Err(type_error(
+                inner.span,
+                "`!` on an integer inside `math` is ambiguous: its result depends on the \
+                 operand's width",
+            )
+            .help(
+                "give it a machine type first, as in `let n: u8 = !a;`, or apply `!` outside \
+                 `math`",
+            )),
+            other @ (Low::Lit(..) | Low::UntypedIf(..)) => Err(Diagnostic::new(
+                "E_ANNEAL_SPEC_TYPE_ANNOTATION_NEEDED",
+                inner.span,
+                format!(
+                    "the type of the operand of `!` cannot be inferred from {}",
+                    self.describe_low(&other)
+                ),
+            )
+            .help("add a suffix such as `5u8`")),
+            other => Err(type_error(
+                inner.span,
+                format!(
+                    "`!` expects `bool` or a fixed-width integer, found {}",
+                    self.describe_low(&other)
+                ),
+            )),
+        }
+    }
+
+    fn lower_unary_neg(
+        &self,
+        inner: &Expr,
+        span: Span,
+        math: bool,
+        facts: &mut Vec<String>,
+    ) -> Result<Low, Diagnostic> {
+        if let ExprKind::Int(mag, Some(t)) = inner.kind {
+            if !t.signed {
+                return Err(if math {
+                    type_error(
+                        span,
+                        format!("cannot apply unary `-` to unsigned `{}`", t.rust_name()),
+                    )
+                } else {
+                    ambiguous_arith(span, "-", Ty::Int(t))
+                });
+            }
+            let lit = IntLit::new(true, mag);
+            check_range(lit, t, span)?;
+            return Ok(Low::Int(int_lit(lit), if math { Ty::Math } else { Ty::Int(t) }));
+        }
+        let low = self.lower(inner, math, facts)?;
+        match low {
+            Low::Lit(v, s) => Ok(Low::Lit(v.negate(), s)),
+            Low::UntypedIf(t, leaves) => Ok(Low::UntypedIf(
+                format!("({INT_NEG} {t})"),
+                leaves.into_iter().map(|(v, s)| (v.negate(), s)).collect(),
+            )),
+            Low::Int(t, Ty::Math) => Ok(Low::Int(format!("({INT_NEG} {t})"), Ty::Math)),
+            Low::Int(_, ty) => Err(ambiguous_arith(span, "-", ty)),
+            other => Err(type_error(
+                inner.span,
+                format!("`-` expects an integer, found {}", self.describe_low(&other)),
+            )),
+        }
+    }
+
+    fn lower_let(
+        &self,
+        b: &LetBinding,
+        body: &Expr,
+        math: bool,
+        facts: &mut Vec<String>,
+    ) -> Result<Low, Diagnostic> {
+        let (env, prefix, extra) = self.bind(b, body, math, false, facts)?;
+        let mut body_facts = facts.clone();
+        body_facts.extend(extra);
+        let low = env.lower(body, math, &mut body_facts)?;
+        Ok(wrap_low(&prefix, &lean_ident(&b.name), low))
+    }
+
+    fn lower_match(
+        &self,
+        s: &Expr,
+        arms: &[Arm],
+        span: Span,
+        math: bool,
+        facts: &[String],
+    ) -> Result<Low, Diagnostic> {
+        let plan = self.plan_match(s, arms, span, math, false, facts)?;
+        let mut lows = Vec::new();
+        for arm in &plan.arms {
+            let low = arm.env.lower(&arm.arm.body, math, &mut arm.facts.clone())?;
+            lows.push(match &arm.binder {
+                Some(lean) => wrap_low(&arm.prefix, lean, low),
+                None => low,
+            });
+        }
+        let mut acc = lows.pop().expect("a `match` has at least one arm");
+        for (i, low) in lows.into_iter().enumerate().rev() {
+            let cond = plan.arms[i].cond.as_deref().expect("only the last arm is a catch-all");
+            acc = self.combine_branches(
+                cond,
+                plan.arms[i].undecidable.as_ref().or(plan.undecidable.as_ref()),
+                low,
+                acc,
+                plan.arms[i + 1].arm.body.span,
+                math,
+                "`match` arms",
+            )?;
+        }
+        Ok(match plan.binder_prefix() {
+            Some(prefix) => wrap_low(&prefix, MATCH_BINDER, acc),
+            None => acc,
+        })
+    }
+
+    fn lower_matches(
+        &self,
+        s: &Expr,
+        arms: &[Arm],
+        span: Span,
+        math: bool,
+        facts: &[String],
+    ) -> Result<Low, Diagnostic> {
+        // `matches!` is the condition under which its first arm is taken.
+        // When it holds, that arm's facts hold, and when it fails, the
+        // catch-all's do, apart from facts about the arm's binding.
+        let plan = self.plan_match(s, arms, span, math, false, facts)?;
+        let (arm, rest) = (&plan.arms[0], &plan.arms[1]);
+        let cond = arm.cond.clone().expect("the parser rejects a catch-all `matches!`");
+        // The arm's binding, from `name @ pat` or a name pattern.
+        let name = arms[0].at.as_ref().map(|(name, _)| name).or_else(|| {
+            arms[0].pats.iter().find_map(|p| match &p.kind {
+                PatKind::Bind(name) => Some(name),
+                _ => None,
+            })
+        });
+        let binder = name.map(|name| lean_ident(name));
+        let new = |fs: &[String]| -> Vec<String> {
+            let local = |f: &String| binder.as_ref().is_some_and(|b| f.contains(b));
+            fs.iter().filter(|f| !facts.contains(f) && !local(f)).cloned().collect()
+        };
+        Ok(Low::Prop(Prop {
+            term: match plan.binder_prefix() {
+                Some(prefix) => format!("({prefix}{cond})"),
+                None => cond,
+            },
+            undecidable: arm.undecidable.clone().or(plan.undecidable.clone()),
+            on_true: new(&arm.facts),
+            on_false: new(&rest.facts),
+        }))
+    }
+
+    fn lower_field(
+        &self,
+        base: &Expr,
+        member: &str,
+        span: Span,
+        math: bool,
+        facts: &mut Vec<String>,
+    ) -> Result<Low, Diagnostic> {
+        let (val_term, fty) = self.project_field_val(base, member, span, math, facts)?;
+        self.lift_val(val_term, fty, math, span)
     }
 
     /// A copy of this environment.
     fn scope(&self) -> Env<'a> {
         Env {
             helpers: self.helpers,
+            structs: self.structs,
+            namespace: self.namespace,
             names: self.names.clone(),
             uses: self.uses,
             scope: self.scope.clone(),
@@ -1379,6 +1679,12 @@ impl<'a> Env<'a> {
                     (term, ScrutKind::Prop)
                 }
                 Ok(Low::Unit(_)) => return Err(no_unit()),
+                Ok(Low::Struct(_, id)) => {
+                    return Err(type_error(
+                        s.span,
+                        format!("a `match` cannot examine struct `{}`", self.struct_def(id).path),
+                    ));
+                }
                 _ => (self.lower_nat(s, &mut facts.to_vec())?, ScrutKind::Nat),
             }
         } else {
@@ -1390,6 +1696,12 @@ impl<'a> Env<'a> {
                 }
                 Low::Int(t, ty) => (t, ScrutKind::Int(ty)),
                 Low::Unit(_) => return Err(no_unit()),
+                Low::Struct(_, id) => {
+                    return Err(type_error(
+                        s.span,
+                        format!("a `match` cannot examine struct `{}`", self.struct_def(id).path),
+                    ));
+                }
                 untyped => {
                     // An untyped scrutinee takes its type from a typed pattern.
                     let typed = arms
@@ -1726,6 +2038,8 @@ impl<'a> Env<'a> {
         names.insert(name.to_string(), binding);
         Env {
             helpers: self.helpers,
+            structs: self.structs,
+            namespace: self.namespace,
             names,
             uses: self.uses,
             scope: self.scope.clone(),
@@ -1739,6 +2053,8 @@ impl<'a> Env<'a> {
     fn probe<'b>(&'b self, uses: &'b Uses) -> Env<'b> {
         Env {
             helpers: self.helpers,
+            structs: self.structs,
+            namespace: self.namespace,
             names: self.names.clone(),
             uses,
             scope: self.scope.clone(),
@@ -1784,18 +2100,19 @@ impl<'a> Env<'a> {
                 init.span,
                 format!(
                     "`{name}` is declared `{}`, but its initializer has {}",
-                    want.describe(),
-                    describe(found)
+                    self.describe_ty(want),
+                    self.describe_low(found)
                 ),
             )
         };
-        // The kind of an unannotated `max_steps` binding: a `bool` or `()`
-        // as anywhere else, and otherwise a step count.
+        // The kind of an unannotated `max_steps` binding: a `bool`, `()`, or
+        // struct as anywhere else, and otherwise a step count.
         let nat_kind = |env: &Self| {
             let scratch = Uses::default();
             match env.probe(&scratch).lower(init, math, &mut facts.clone()) {
                 Ok(Low::Prop(_)) => Some(Ty::Bool),
                 Ok(Low::Unit(_)) => Some(Ty::Unit),
+                Ok(Low::Struct(_, id)) => Some(Ty::Struct(id)),
                 _ => None,
             }
         };
@@ -1823,6 +2140,12 @@ impl<'a> Env<'a> {
             Some(Ty::Unit) => match self.lower(init, math, facts)? {
                 Low::Unit(u) => (u, LocalKind::Unit, VAL.to_string()),
                 other => return Err(mismatch(&other, Ty::Unit)),
+            },
+            Some(Ty::Struct(want_id)) => match self.lower(init, math, facts)? {
+                Low::Struct(s, got_id) if got_id == want_id => {
+                    (s, LocalKind::Struct(want_id), VAL.to_string())
+                }
+                other => return Err(mismatch(&other, Ty::Struct(want_id))),
             },
             // An annotated unsigned binding in `max_steps` requires a
             // machine-typed initializer of that type (or integer literals in
@@ -1877,6 +2200,7 @@ impl<'a> Env<'a> {
                     (p.term, kind, "Prop".to_string())
                 }
                 Low::Unit(u) => (u, LocalKind::Unit, VAL.to_string()),
+                Low::Struct(s, id) => (s, LocalKind::Struct(id), VAL.to_string()),
                 Low::Int(term, ty) => {
                     (term, LocalKind::Int { ty, value: self.const_value(init) }, INT.to_string())
                 }
@@ -2068,9 +2392,27 @@ impl<'a> Env<'a> {
                 require_decidable_reason(undecidable)?;
                 Ok(Low::Unit(ite(&x, &y)))
             }
+            (Low::Struct(x, tx), Low::Struct(y, ty)) => {
+                if tx != ty {
+                    return Err(type_error(
+                        b_span,
+                        format!(
+                            "{what} have mismatched types `{}` and `{}`",
+                            self.struct_def(tx).path,
+                            self.struct_def(ty).path
+                        ),
+                    ));
+                }
+                require_decidable_reason(undecidable)?;
+                Ok(Low::Struct(ite(&x, &y), tx))
+            }
             (a, b) => Err(type_error(
                 b_span,
-                format!("{what} have incompatible types: {} and {}", describe(&a), describe(&b)),
+                format!(
+                    "{what} have incompatible types: {} and {}",
+                    self.describe_low(&a),
+                    self.describe_low(&b)
+                ),
             )),
         }
     }
@@ -2086,148 +2428,172 @@ impl<'a> Env<'a> {
     ) -> Result<Low, Diagnostic> {
         match op {
             BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Iff => {
-                let a = self.lower_prop_in(l, math, facts)?;
-                // `a && b` and `a ==> b` evaluate `b` only when `a` holds, so
-                // `a`'s nonzero facts may guard divisions in `b`.
-                let mark = facts.len();
-                if matches!(op, BinOp::And | BinOp::Implies) {
-                    facts.extend(a.on_true.iter().cloned());
-                }
-                let b = self.lower_prop_in(r, math, facts);
-                facts.truncate(mark);
-                let b = b?;
-                let sym = match op {
-                    BinOp::And => "∧",
-                    BinOp::Or => "∨",
-                    BinOp::Implies => "→",
-                    _ => "↔",
-                };
-                let (on_true, on_false) = match op {
-                    BinOp::And => {
-                        let mut on_true = a.on_true;
-                        on_true.extend(b.on_true);
-                        (on_true, Vec::new())
-                    }
-                    BinOp::Or => {
-                        let mut on_false = a.on_false;
-                        on_false.extend(b.on_false);
-                        (Vec::new(), on_false)
-                    }
-                    _ => (Vec::new(), Vec::new()),
-                };
-                Ok(Low::Prop(Prop {
-                    term: format!("({} {sym} {})", a.term, b.term),
-                    undecidable: a.undecidable.or(b.undecidable),
-                    on_true,
-                    on_false,
-                }))
+                self.binary_logic(op, l, r, math, facts)
             }
             _ if op.is_comparison() => {
                 let (a, b) = self.lower_pair(l, r, math, facts)?;
                 self.compare(op, l, r, a, b, span)
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                // Like the wrapping intrinsics, bitwise operators take
-                // machine-typed operands even inside `math`, since their
-                // meaning depends on the type's width.
-                let a = self.lower(l, false, facts)?;
-                if matches!(a, Low::Prop(_)) {
-                    let d = match op {
-                        BinOp::BitAnd => Diagnostic::new(
-                            "E_ANNEAL_EAGER_CLAUSE_JOIN",
-                            span,
-                            "`&` evaluates both operands eagerly",
-                        )
-                        .help(
-                            "use `&&` so the right operand is only evaluated when the left holds",
-                        ),
-                        BinOp::BitOr => Diagnostic::new(
-                            "E_ANNEAL_EAGER_CLAUSE_JOIN",
-                            span,
-                            "`|` evaluates both operands eagerly",
-                        )
-                        .help("use `||`"),
-                        _ => Diagnostic::new(
-                            "E_ANNEAL_SPEC_UNSUPPORTED_EXPR",
-                            span,
-                            "`^` on `bool` is not supported",
-                        )
-                        .help("use `!=`"),
-                    };
-                    return Err(d);
-                }
-                let b = self.lower(r, false, facts)?;
-                let (a, b, t) = match Self::unify_pair(a, b, l, r, false)? {
-                    (Low::Int(a, Ty::Int(t)), Low::Int(b, Ty::Int(_))) => (a, b, t),
-                    _ => {
-                        return Err(type_error(
-                            span,
-                            format!(
-                                "`{}` needs two operands of one fixed-width integer type",
-                                op.rust()
-                            ),
-                        ));
-                    }
-                };
-                let sym = match op {
-                    BinOp::BitAnd => "&&&",
-                    BinOp::BitOr => "|||",
-                    _ => "^^^",
-                };
-                let ty = if math { Ty::Math } else { Ty::Int(t) };
-                // The operation acts on the two's-complement bits, which are
-                // an unsigned value's own and a signed value's remainder
-                // modulo `2^bits`.
-                let term = if t.signed {
-                    let m = modulus(t);
-                    let h = half_modulus(t);
-                    let bits = |x: &str| format!("({INT}.toNat ({INT_EMOD} {x} {m}))");
-                    format!(
-                        "({INT_EMOD} ({INT}.ofNat ({} {sym} {}) + {h}) {m} - {h})",
-                        bits(&a),
-                        bits(&b)
-                    )
-                } else {
-                    format!("({INT}.ofNat (({INT}.toNat {a}) {sym} ({INT}.toNat {b})))")
-                };
-                Ok(Low::Int(term, ty))
+                self.binary_bitwise(op, l, r, span, math, facts)
             }
             BinOp::Shl | BinOp::Shr => self.shift(op, l, r, math, facts),
+            _ => self.binary_arith(op, l, r, span, math, facts),
+        }
+    }
+
+    fn binary_logic(
+        &self,
+        op: BinOp,
+        l: &Expr,
+        r: &Expr,
+        math: bool,
+        facts: &mut Vec<String>,
+    ) -> Result<Low, Diagnostic> {
+        let a = self.lower_prop_in(l, math, facts)?;
+        // `a && b` and `a ==> b` evaluate `b` only when `a` holds, so
+        // `a`'s nonzero facts may guard divisions in `b`.
+        let mark = facts.len();
+        if matches!(op, BinOp::And | BinOp::Implies) {
+            facts.extend(a.on_true.iter().cloned());
+        }
+        let b = self.lower_prop_in(r, math, facts);
+        facts.truncate(mark);
+        let b = b?;
+        let sym = match op {
+            BinOp::And => "∧",
+            BinOp::Or => "∨",
+            BinOp::Implies => "→",
+            _ => "↔",
+        };
+        let (on_true, on_false) = match op {
+            BinOp::And => {
+                let mut on_true = a.on_true;
+                on_true.extend(b.on_true);
+                (on_true, Vec::new())
+            }
+            BinOp::Or => {
+                let mut on_false = a.on_false;
+                on_false.extend(b.on_false);
+                (Vec::new(), on_false)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        Ok(Low::Prop(Prop {
+            term: format!("({} {sym} {})", a.term, b.term),
+            undecidable: a.undecidable.or(b.undecidable),
+            on_true,
+            on_false,
+        }))
+    }
+
+    fn binary_bitwise(
+        &self,
+        op: BinOp,
+        l: &Expr,
+        r: &Expr,
+        span: Span,
+        math: bool,
+        facts: &mut Vec<String>,
+    ) -> Result<Low, Diagnostic> {
+        // Like the wrapping intrinsics, bitwise operators take
+        // machine-typed operands even inside `math`, since their
+        // meaning depends on the type's width.
+        let a = self.lower(l, false, facts)?;
+        if matches!(a, Low::Prop(_)) {
+            let d = match op {
+                BinOp::BitAnd => Diagnostic::new(
+                    "E_ANNEAL_EAGER_CLAUSE_JOIN",
+                    span,
+                    "`&` evaluates both operands eagerly",
+                )
+                .help("use `&&` so the right operand is only evaluated when the left holds"),
+                BinOp::BitOr => Diagnostic::new(
+                    "E_ANNEAL_EAGER_CLAUSE_JOIN",
+                    span,
+                    "`|` evaluates both operands eagerly",
+                )
+                .help("use `||`"),
+                _ => Diagnostic::new(
+                    "E_ANNEAL_SPEC_UNSUPPORTED_EXPR",
+                    span,
+                    "`^` on `bool` is not supported",
+                )
+                .help("use `!=`"),
+            };
+            return Err(d);
+        }
+        let b = self.lower(r, false, facts)?;
+        let (a, b, t) = match Self::unify_pair(a, b, l, r, false)? {
+            (Low::Int(a, Ty::Int(t)), Low::Int(b, Ty::Int(_))) => (a, b, t),
             _ => {
-                let (a, b) = self.lower_pair(l, r, math, facts)?;
-                // Arithmetic is unambiguous only when no operand is a machine
-                // integer: inside `math`, every integer is already lifted, and
-                // outside it the operands must be lifted with `math(..)`.
-                let machine = [&a, &b].into_iter().find_map(|x| match x {
-                    Low::Int(_, t @ Ty::Int(_)) => Some(*t),
-                    _ => None,
-                });
-                if let Some(ty) = machine {
-                    return Err(ambiguous_arith(span, op.rust(), ty));
-                }
-                let a = int_term(a, l.span, op)?;
-                let b = int_term(b, r.span, op)?;
-                if matches!(op, BinOp::Div | BinOp::Rem) {
-                    let nonzero_lit = self.const_value(r).is_some_and(|v| v.mag != 0);
-                    if !nonzero_lit && !facts.contains(&b) {
-                        return Err(Diagnostic::new(
-                            "E_ANNEAL_UNGUARDED_SPEC_DIV",
-                            r.span,
-                            format!("the divisor of `{}` may be zero", op.rust()),
-                        )
-                        .help("guard it, e.g. `d != 0 ==> math(a / d) == ...`"));
-                    }
-                }
-                let term = match op {
-                    BinOp::Add => format!("({a} + {b})"),
-                    BinOp::Sub => format!("({a} - {b})"),
-                    BinOp::Mul => format!("({a} * {b})"),
-                    BinOp::Div => format!("({INT_TDIV} {a} {b})"),
-                    _ => format!("({INT_TMOD} {a} {b})"),
-                };
-                Ok(Low::Int(term, Ty::Math))
+                return Err(type_error(
+                    span,
+                    format!("`{}` needs two operands of one fixed-width integer type", op.rust()),
+                ));
+            }
+        };
+        let sym = match op {
+            BinOp::BitAnd => "&&&",
+            BinOp::BitOr => "|||",
+            _ => "^^^",
+        };
+        let ty = if math { Ty::Math } else { Ty::Int(t) };
+        // The operation acts on the two's-complement bits, which are
+        // an unsigned value's own and a signed value's remainder
+        // modulo `2^bits`.
+        let term = if t.signed {
+            let m = modulus(t);
+            let h = half_modulus(t);
+            let bits = |x: &str| format!("({INT}.toNat ({INT_EMOD} {x} {m}))");
+            format!("({INT_EMOD} ({INT}.ofNat ({} {sym} {}) + {h}) {m} - {h})", bits(&a), bits(&b))
+        } else {
+            format!("({INT}.ofNat (({INT}.toNat {a}) {sym} ({INT}.toNat {b})))")
+        };
+        Ok(Low::Int(term, ty))
+    }
+
+    fn binary_arith(
+        &self,
+        op: BinOp,
+        l: &Expr,
+        r: &Expr,
+        span: Span,
+        math: bool,
+        facts: &mut Vec<String>,
+    ) -> Result<Low, Diagnostic> {
+        let (a, b) = self.lower_pair(l, r, math, facts)?;
+        // Arithmetic is unambiguous only when no operand is a machine
+        // integer: inside `math`, every integer is already lifted, and
+        // outside it the operands must be lifted with `math(..)`.
+        let machine = [&a, &b].into_iter().find_map(|x| match x {
+            Low::Int(_, t @ Ty::Int(_)) => Some(*t),
+            _ => None,
+        });
+        if let Some(ty) = machine {
+            return Err(ambiguous_arith(span, op.rust(), ty));
+        }
+        let a = self.int_term(a, l.span, op)?;
+        let b = self.int_term(b, r.span, op)?;
+        if matches!(op, BinOp::Div | BinOp::Rem) {
+            let nonzero_lit = self.const_value(r).is_some_and(|v| v.mag != 0);
+            if !nonzero_lit && !facts.contains(&b) {
+                return Err(Diagnostic::new(
+                    "E_ANNEAL_UNGUARDED_SPEC_DIV",
+                    r.span,
+                    format!("the divisor of `{}` may be zero", op.rust()),
+                )
+                .help("guard it, e.g. `d != 0 ==> math(a / d) == ...`"));
             }
         }
+        let term = match op {
+            BinOp::Add => format!("({a} + {b})"),
+            BinOp::Sub => format!("({a} - {b})"),
+            BinOp::Mul => format!("({a} * {b})"),
+            BinOp::Div => format!("({INT_TDIV} {a} {b})"),
+            _ => format!("({INT_TMOD} {a} {b})"),
+        };
+        Ok(Low::Int(term, Ty::Math))
     }
 
     fn lower_prop_in(
@@ -2238,9 +2604,10 @@ impl<'a> Env<'a> {
     ) -> Result<Prop, Diagnostic> {
         match self.lower(e, math, facts)? {
             Low::Prop(p) => Ok(p),
-            other => {
-                Err(type_error(e.span, format!("expected `bool`, found {}", describe(&other))))
-            }
+            other => Err(type_error(
+                e.span,
+                format!("expected `bool`, found {}", self.describe_low(&other)),
+            )),
         }
     }
 
@@ -2265,7 +2632,7 @@ impl<'a> Env<'a> {
                     l.span,
                     format!(
                         "the type of the left operand of `{sym}` cannot be inferred from {}",
-                        describe(&low)
+                        self.describe_low(&low)
                     ),
                 )
                 .help("add a suffix such as `1u32`"));
@@ -2275,7 +2642,7 @@ impl<'a> Env<'a> {
                     l.span,
                     format!(
                         "`{sym}` needs a fixed-width integer to shift, found {}",
-                        describe(&low)
+                        self.describe_low(&low)
                     ),
                 ));
             }
@@ -2286,7 +2653,7 @@ impl<'a> Env<'a> {
             low => {
                 return Err(type_error(
                     r.span,
-                    format!("a shift amount must be an integer, found {}", describe(&low)),
+                    format!("a shift amount must be an integer, found {}", self.describe_low(&low)),
                 ));
             }
         };
@@ -2450,7 +2817,7 @@ impl<'a> Env<'a> {
             }
             low => Err(type_error(
                 arg.span,
-                format!("`{name}` takes a `u32` amount, found {}", describe(&low)),
+                format!("`{name}` takes a `u32` amount, found {}", self.describe_low(&low)),
             )),
         }
     }
@@ -2546,7 +2913,11 @@ impl<'a> Env<'a> {
                     low => {
                         return Err(type_error(
                             args[1].span,
-                            format!("expected `{}`, found {}", t.rust_name(), describe(&low)),
+                            format!(
+                                "expected `{}`, found {}",
+                                t.rust_name(),
+                                self.describe_low(&low)
+                            ),
                         ));
                     }
                 };
@@ -2937,7 +3308,7 @@ impl<'a> Env<'a> {
                             format!(
                                 "`{name}` takes a `{}`, found {}",
                                 u.rust_name(),
-                                describe(&low)
+                                self.describe_low(&low)
                             ),
                         ));
                     }
@@ -3024,6 +3395,12 @@ impl<'a> Env<'a> {
             Low::Unit(_) => {
                 return Err(type_error(inner.span, "cannot cast `()` to an integer"));
             }
+            Low::Struct(_, id) => {
+                return Err(type_error(
+                    inner.span,
+                    format!("cannot cast struct `{}` to an integer", self.struct_def(id).path),
+                ));
+            }
         };
         Ok(Low::Int(term, if math { Ty::Math } else { Ty::Int(t) }))
     }
@@ -3046,7 +3423,7 @@ impl<'a> Env<'a> {
                 span,
                 format!(
                     "expected a non-negative integer for `max_steps`, found {}",
-                    describe(&other)
+                    self.describe_low(&other)
                 ),
             )),
         }
@@ -3151,6 +3528,39 @@ impl<'a> Env<'a> {
                     on_false: Vec::new(),
                 }))
             }
+            (Low::Struct(x, tx), Low::Struct(y, ty)) => {
+                if tx != ty {
+                    return Err(type_error(
+                        span,
+                        format!(
+                            "cannot compare `{}` with `{}`",
+                            self.struct_def(tx).path,
+                            self.struct_def(ty).path
+                        ),
+                    ));
+                }
+                if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                    return Err(type_error(
+                        span,
+                        format!(
+                            "ordering comparisons on struct `{}` are not supported",
+                            self.struct_def(tx).path
+                        ),
+                    ));
+                }
+                Ok(Low::Prop(Prop {
+                    term: format!("({x} {sym} {y})"),
+                    undecidable: Some((
+                        span,
+                        format!(
+                            "struct `{}` values have no decidable equality",
+                            self.struct_def(tx).path
+                        ),
+                    )),
+                    on_true: Vec::new(),
+                    on_false: Vec::new(),
+                }))
+            }
             (Low::Int(x, _), Low::Int(y, _)) => {
                 let mut on_true = Vec::new();
                 let mut on_false = Vec::new();
@@ -3225,7 +3635,7 @@ impl<'a> Env<'a> {
             }
             (a, b) => Err(type_error(
                 span,
-                format!("cannot compare {} with {}", describe(&a), describe(&b)),
+                format!("cannot compare {} with {}", self.describe_low(&a), self.describe_low(&b)),
             )),
         }
     }
@@ -3265,7 +3675,10 @@ impl<'a> Env<'a> {
                 low => {
                     return Err(type_error(
                         args[1].span,
-                        format!("`{family}{op}` shifts by a `u32`, found {}", describe(&low)),
+                        format!(
+                            "`{family}{op}` shifts by a `u32`, found {}",
+                            self.describe_low(&low)
+                        ),
                     ));
                 }
             };
@@ -3403,6 +3816,7 @@ impl<'a> Env<'a> {
             let term = match (low, pty) {
                 (Low::Prop(p), Ty::Bool) => p.term,
                 (Low::Int(t, Ty::Int(a)), Ty::Int(b)) if a == *b => t,
+                (Low::Struct(t, a), Ty::Struct(b)) if a == *b => t,
                 (Low::Lit(v, s), Ty::Int(b)) => {
                     check_range(v, *b, s)?;
                     int_lit(v)
@@ -3410,7 +3824,11 @@ impl<'a> Env<'a> {
                 (low, pty) => {
                     return Err(type_error(
                         arg.span,
-                        format!("expected `{}`, found {}", pty.describe(), describe(&low)),
+                        format!(
+                            "expected `{}`, found {}",
+                            self.describe_ty(*pty),
+                            self.describe_low(&low)
+                        ),
                     ));
                 }
             };
@@ -3432,6 +3850,7 @@ impl<'a> Env<'a> {
                 on_false: Vec::new(),
             }),
             Ty::Unit => Low::Unit(app),
+            Ty::Struct(id) => Low::Struct(app, id),
             t => Low::Int(app, if math { Ty::Math } else { t }),
         })
     }
@@ -3469,13 +3888,27 @@ impl<'a> Env<'a> {
                 arg.span,
                 format!(
                     "the type of the operand of `{name}` cannot be inferred from {}",
-                    describe(&low)
+                    self.describe_low(&low)
                 ),
             )
             .help("add a suffix such as `5i8`")),
             low => Err(type_error(
                 arg.span,
-                format!("`{name}` needs a fixed-width integer operand, found {}", describe(&low)),
+                format!(
+                    "`{name}` needs a fixed-width integer operand, found {}",
+                    self.describe_low(&low)
+                ),
+            )),
+        }
+    }
+
+    fn int_term(&self, l: Low, span: Span, op: BinOp) -> Result<String, Diagnostic> {
+        match l {
+            Low::Int(t, _) => Ok(t),
+            Low::Lit(v, _) => Ok(int_lit(v)),
+            other => Err(type_error(
+                span,
+                format!("`{}` expects integers, found {}", op.rust(), self.describe_low(&other)),
             )),
         }
     }
@@ -3542,16 +3975,6 @@ fn ambiguous_arith(span: Span, op: &str, ty: Ty) -> Diagnostic {
     )
 }
 
-fn describe(l: &Low) -> String {
-    match l {
-        Low::Prop(_) => "`bool`".into(),
-        Low::Int(_, t) => format!("`{}`", t.describe()),
-        Low::Unit(_) => "`()`".into(),
-        Low::Lit(..) => "an integer literal".into(),
-        Low::UntypedIf(..) => "an `if` of integer literals".into(),
-    }
-}
-
 /// `low` with the Lean `let` prefix `prefix`, which binds `binder`,
 /// around it. A fact that names `binder` does not leave the `let`, where
 /// `binder` is out of scope.
@@ -3573,6 +3996,7 @@ fn wrap_low(prefix: &str, binder: &str, low: Low) -> Low {
         }
         Low::Int(t, ty) => Low::Int(format!("({prefix}{t})"), ty),
         Low::Unit(u) => Low::Unit(format!("({prefix}{u})")),
+        Low::Struct(s, id) => Low::Struct(format!("({prefix}{s})"), id),
         untyped @ (Low::Lit(..) | Low::UntypedIf(..)) => {
             let (t, leaves) = untyped_parts(untyped);
             Low::UntypedIf(format!("({prefix}{t})"), leaves)
@@ -3629,17 +4053,6 @@ fn lit_at(v: IntLit, span: Span, ty: Ty) -> Result<Low, Diagnostic> {
     Ok(Low::Int(int_lit(v), ty))
 }
 
-fn int_term(l: Low, span: Span, op: BinOp) -> Result<String, Diagnostic> {
-    match l {
-        Low::Int(t, _) => Ok(t),
-        Low::Lit(v, _) => Ok(int_lit(v)),
-        other => Err(type_error(
-            span,
-            format!("`{}` expects integers, found {}", op.rust(), describe(&other)),
-        )),
-    }
-}
-
 /// Returns the constant integer value of `e` when `e` is a literal or
 /// associated integer constant (possibly negated, parenthesized, or wrapped
 /// in `math`).
@@ -3694,9 +4107,12 @@ pub fn lower_fn(
     helpers: &BTreeMap<String, HelperSig>,
     runtime: &Uses,
 ) -> Result<LoweredFn, Vec<Diagnostic>> {
-    lower_fn_with_quant_uses_and_mode(
+    let empty = StructTable::empty();
+    lower_fn_with_all(
         f,
         helpers,
+        &empty,
+        SPEC_NAMESPACE,
         runtime,
         &[],
         (crate::Format::V1, crate::PanicStrategy::Abort),
@@ -3706,17 +4122,21 @@ pub fn lower_fn(
 pub(crate) fn lower_fn_with_mode(
     f: &SpecFn,
     helpers: &BTreeMap<String, HelperSig>,
+    structs: &StructTable,
+    namespace: &str,
     runtime: &Uses,
     format: crate::Format,
     panic: crate::PanicStrategy,
 ) -> Result<LoweredFn, Vec<Diagnostic>> {
-    lower_fn_with_quant_uses_and_mode(f, helpers, runtime, &[], (format, panic))
+    lower_fn_with_all(f, helpers, structs, namespace, runtime, &[], (format, panic))
 }
 
 /// Lowers and checks `f` under the active `(format, panic)` target mode.
-pub(crate) fn lower_fn_with_quant_uses_and_mode(
+pub(crate) fn lower_fn_with_all(
     f: &SpecFn,
     helpers: &BTreeMap<String, HelperSig>,
+    structs: &StructTable,
+    namespace: &str,
     runtime: &Uses,
     quant_uses: &[QuantUse],
     mode: (crate::Format, crate::PanicStrategy),
@@ -3902,7 +4322,8 @@ pub(crate) fn lower_fn_with_quant_uses_and_mode(
     }
     let mut facts = Vec::new();
     let pre_uses = Uses::default();
-    let mut env = Env::for_fn(f, helpers, &pre_uses).with_quant_uses(quant_uses);
+    let mut env =
+        Env::for_fn_with(f, helpers, structs, namespace, &pre_uses).with_quant_uses(quant_uses);
     env.scope = Scope::Requires;
     let mut lower_all = |exprs: &[&Expr], env: &Env<'_>, facts: &mut Vec<String>| -> Vec<String> {
         let mut out = Vec::new();
@@ -3927,7 +4348,8 @@ pub(crate) fn lower_fn_with_quant_uses_and_mode(
     let req_parts = lower_all(&requires, &env, &mut facts);
     let pre_q = pre_uses.q.get();
     let post_uses = Uses::default();
-    let mut post_env = Env::for_fn(f, helpers, &post_uses).with_quant_uses(quant_uses);
+    let mut post_env =
+        Env::for_fn_with(f, helpers, structs, namespace, &post_uses).with_quant_uses(quant_uses);
     let mut post_parts = Vec::new();
     for (binder, body, span) in &ensures {
         post_env.scope =
@@ -3978,9 +4400,10 @@ pub(crate) fn lower_fn_with_quant_uses_and_mode(
         runtime.val_nat.set(runtime.val_nat.get() | u.val_nat.get());
         runtime.val_bool.set(runtime.val_bool.get() | u.val_bool.get());
         runtime.arg.set(runtime.arg.get() | u.arg.get());
+        runtime.field.set(runtime.field.get() | u.field.get());
     }
     let steps_uses = Uses::default();
-    let mut steps_env = Env::for_fn(f, helpers, &steps_uses);
+    let mut steps_env = Env::for_fn_with(f, helpers, structs, namespace, &steps_uses);
     steps_env.scope = Scope::Requires;
     let lowered_max_steps = match max_steps {
         Some((e, _)) => match steps_env.lower_nat(e, &mut facts.clone()) {
@@ -3996,6 +4419,7 @@ pub(crate) fn lower_fn_with_quant_uses_and_mode(
     runtime.val_nat.set(runtime.val_nat.get() | steps_uses.val_nat.get());
     runtime.val_bool.set(runtime.val_bool.get() | steps_uses.val_bool.get());
     runtime.arg.set(runtime.arg.get() | steps_uses.arg.get());
+    runtime.field.set(runtime.field.get() | steps_uses.field.get());
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -4027,6 +4451,17 @@ pub fn lower_helper(
     helpers: &BTreeMap<String, HelperSig>,
     runtime: &Uses,
 ) -> Result<String, Diagnostic> {
+    let empty = StructTable::empty();
+    lower_helper_with(h, helpers, &empty, SPEC_NAMESPACE, runtime)
+}
+
+pub(crate) fn lower_helper_with(
+    h: &PureFn,
+    helpers: &BTreeMap<String, HelperSig>,
+    structs: &StructTable,
+    namespace: &str,
+    runtime: &Uses,
+) -> Result<String, Diagnostic> {
     for p in &h.params {
         if p.ty == Ty::Unit {
             return Err(type_error(p.span, "`()` parameters are not supported in helpers"));
@@ -4044,7 +4479,7 @@ pub fn lower_helper(
             .help("rename the parameter"));
         }
     }
-    let env = Env::for_helper(&h.params, helpers, runtime);
+    let env = Env::for_helper_with(&h.params, helpers, structs, namespace, runtime);
     let mut low = env.lower(&h.body, false, &mut Vec::new())?;
     if let (Low::UntypedIf(..), Ty::Int(_)) = (&low, h.ret) {
         low = settle(low, h.ret)?;
@@ -4052,6 +4487,7 @@ pub fn lower_helper(
     match (low, h.ret) {
         (Low::Prop(p), Ty::Bool) => Ok(p.term),
         (Low::Int(t, Ty::Int(a)), Ty::Int(b)) if a == b => Ok(t),
+        (Low::Struct(t, a), Ty::Struct(b)) if a == b => Ok(t),
         (Low::Lit(v, s), Ty::Int(b)) => {
             check_range(v, b, s)?;
             Ok(int_lit(v))
@@ -4061,8 +4497,8 @@ pub fn lower_helper(
             format!(
                 "helper `{}` returns `{}`, but its body has {}",
                 h.name,
-                ret.describe(),
-                describe(&low)
+                ret.describe_with(structs),
+                env.describe_low(&low)
             ),
         )
         .help("a mathematical result cannot be returned as a fixed-width integer implicitly")),

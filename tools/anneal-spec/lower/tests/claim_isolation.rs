@@ -692,7 +692,7 @@ pub fn other(u: &Unlowered) -> Option<usize> { Some(u.n) }
         .expect("run full-file anneal-spec-lower");
     assert_eq!(full_out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&full_out.stderr);
-    assert!(stderr.contains("E_ANNEAL_SPEC_UNSUPPORTED_EXPR"), "{stderr}");
+    assert!(stderr.contains("E_ANNEAL_UNSUPPORTED_TYPE"), "{stderr}");
 
     let _ = fs::remove_dir_all(&dir);
 }

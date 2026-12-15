@@ -27,7 +27,7 @@
 use proc_macro2::Span;
 
 use crate::{
-    ast::{Arm, Clause, DocItem, Expr, ExprKind, Pat, PatKind, SpecFn, UnOp},
+    ast::{Arm, Clause, DocItem, Expr, ExprKind, Pat, PatKind, SpecFn, StructTable, UnOp},
     diag::{Diagnostic, SourceMap},
     LowerError, Source,
 };
@@ -69,6 +69,11 @@ impl SafetyDocsPolicy {
 /// Formats a parsed specification expression deterministically into canonical
 /// single-line Rust syntax.
 pub fn format_expr(expr: &Expr) -> String {
+    let empty = StructTable::empty();
+    format_expr_with(expr, &empty)
+}
+
+pub(crate) fn format_expr_with(expr: &Expr, structs: &StructTable) -> String {
     match &expr.kind {
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Int(n, suffix) => match suffix {
@@ -83,41 +88,50 @@ pub fn format_expr(expr: &Expr) -> String {
                 UnOp::Not => "!",
                 UnOp::Neg => "-",
             };
-            format!("{prefix}{}", format_expr(inner))
+            format!("{prefix}{}", format_expr_with(inner, structs))
         }
         ExprKind::Binary(op, lhs, rhs) => {
-            format!("{} {} {}", format_expr(lhs), op.rust(), format_expr(rhs))
+            format!(
+                "{} {} {}",
+                format_expr_with(lhs, structs),
+                op.rust(),
+                format_expr_with(rhs, structs)
+            )
         }
-        ExprKind::Cast(inner, ty) => format!("{} as {}", format_expr(inner), ty.rust_name()),
+        ExprKind::Cast(inner, ty) => {
+            format!("{} as {}", format_expr_with(inner, structs), ty.rust_name())
+        }
         ExprKind::Call(name, args) => {
-            let rendered: Vec<String> = args.iter().map(format_expr).collect();
+            let rendered: Vec<String> = args.iter().map(|a| format_expr_with(a, structs)).collect();
             format!("{name}({})", rendered.join(", "))
         }
         ExprKind::Method(name, recv, args) => {
-            let rendered: Vec<String> = args.iter().map(format_expr).collect();
-            format!("{}.{name}({})", format_expr(recv), rendered.join(", "))
+            let rendered: Vec<String> = args.iter().map(|a| format_expr_with(a, structs)).collect();
+            format!("{}.{name}({})", format_expr_with(recv, structs), rendered.join(", "))
         }
-        ExprKind::Math(inner) => format!("math({})", format_expr(inner)),
-        ExprKind::Old(inner) => format!("old({})", format_expr(inner)),
-        ExprKind::Field(base, field) => format!("{}.{field}", format_expr(base)),
-        ExprKind::Deref(inner) => format!("*{}", format_expr(inner)),
-        ExprKind::Index(base, idx) => format!("{}[{}]", format_expr(base), format_expr(idx)),
-        ExprKind::Model(inner) => format!("{}@", format_expr(inner)),
-        ExprKind::Paren(inner) => format!("({})", format_expr(inner)),
+        ExprKind::Math(inner) => format!("math({})", format_expr_with(inner, structs)),
+        ExprKind::Old(inner) => format!("old({})", format_expr_with(inner, structs)),
+        ExprKind::Field(base, field) => format!("{}.{field}", format_expr_with(base, structs)),
+        ExprKind::Deref(inner) => format!("*{}", format_expr_with(inner, structs)),
+        ExprKind::Index(base, idx) => {
+            format!("{}[{}]", format_expr_with(base, structs), format_expr_with(idx, structs))
+        }
+        ExprKind::Model(inner) => format!("{}@", format_expr_with(inner, structs)),
+        ExprKind::Paren(inner) => format!("({})", format_expr_with(inner, structs)),
         ExprKind::If(cond, then_e, else_e) => {
             if matches!(else_e.kind, ExprKind::If(..)) {
                 format!(
                     "if {} {} else {}",
-                    format_expr(cond),
-                    format_block_branch(then_e),
-                    format_expr(else_e)
+                    format_expr_with(cond, structs),
+                    format_block_branch_with(then_e, structs),
+                    format_expr_with(else_e, structs)
                 )
             } else {
                 format!(
                     "if {} {} else {}",
-                    format_expr(cond),
-                    format_block_branch(then_e),
-                    format_block_branch(else_e)
+                    format_expr_with(cond, structs),
+                    format_block_branch_with(then_e, structs),
+                    format_block_branch_with(else_e, structs)
                 )
             }
         }
@@ -125,20 +139,21 @@ pub fn format_expr(expr: &Expr) -> String {
             let mut stmts = Vec::new();
             let mut cur = expr;
             while let ExprKind::Let(binding, body) = &cur.kind {
-                let ty_part =
-                    binding.ty.map_or_else(String::new, |t| format!(": {}", t.describe()));
+                let ty_part = binding
+                    .ty
+                    .map_or_else(String::new, |t| format!(": {}", t.describe_with(structs)));
                 stmts.push(format!(
                     "let {}{ty_part} = {};",
                     binding.name,
-                    format_expr(&binding.init)
+                    format_expr_with(&binding.init, structs)
                 ));
                 cur = body;
             }
-            format!("{{ {} {} }}", stmts.join(" "), format_expr(cur))
+            format!("{{ {} {} }}", stmts.join(" "), format_expr_with(cur, structs))
         }
         ExprKind::Match(scrutinee, arms) => {
-            let rendered: Vec<String> = arms.iter().map(format_arm).collect();
-            format!("match {} {{ {} }}", format_expr(scrutinee), rendered.join(", "))
+            let rendered: Vec<String> = arms.iter().map(|a| format_arm_with(a, structs)).collect();
+            format!("match {} {{ {} }}", format_expr_with(scrutinee, structs), rendered.join(", "))
         }
         ExprKind::Matches(scrutinee, arms) => {
             if let Some(arm) = arms.first() {
@@ -146,20 +161,20 @@ pub fn format_expr(expr: &Expr) -> String {
                 let guard = arm
                     .guard
                     .as_ref()
-                    .map_or_else(String::new, |g| format!(" if {}", format_expr(g)));
-                format!("matches!({}, {pat}{guard})", format_expr(scrutinee))
+                    .map_or_else(String::new, |g| format!(" if {}", format_expr_with(g, structs)));
+                format!("matches!({}, {pat}{guard})", format_expr_with(scrutinee, structs))
             } else {
-                format!("matches!({}, _)", format_expr(scrutinee))
+                format!("matches!({}, _)", format_expr_with(scrutinee, structs))
             }
         }
     }
 }
 
-fn format_block_branch(expr: &Expr) -> String {
+fn format_block_branch_with(expr: &Expr, structs: &StructTable) -> String {
     if matches!(expr.kind, ExprKind::Let(..)) {
-        format_expr(expr)
+        format_expr_with(expr, structs)
     } else {
-        format!("{{ {} }}", format_expr(expr))
+        format!("{{ {} }}", format_expr_with(expr, structs))
     }
 }
 
@@ -190,10 +205,13 @@ fn format_arm_pattern(arm: &Arm) -> String {
     }
 }
 
-fn format_arm(arm: &Arm) -> String {
+fn format_arm_with(arm: &Arm, structs: &StructTable) -> String {
     let pat = format_arm_pattern(arm);
-    let guard = arm.guard.as_ref().map_or_else(String::new, |g| format!(" if {}", format_expr(g)));
-    format!("{pat}{guard} => {}", format_expr(&arm.body))
+    let guard = arm
+        .guard
+        .as_ref()
+        .map_or_else(String::new, |g| format!(" if {}", format_expr_with(g, structs)));
+    format!("{pat}{guard} => {}", format_expr_with(&arm.body, structs))
 }
 
 /// Extracts and canonically formats every caller safety obligation clause on
@@ -201,17 +219,22 @@ fn format_arm(arm: &Arm) -> String {
 /// `unsafe fn`, by all `requires(...)` clauses (matching `check::lower_fn`'s
 /// `safetyPre` construction).
 pub fn safety_requires_clauses(f: &SpecFn) -> Vec<String> {
+    let empty = StructTable::empty();
+    safety_requires_clauses_with(f, &empty)
+}
+
+pub(crate) fn safety_requires_clauses_with(f: &SpecFn, structs: &StructTable) -> Vec<String> {
     let mut clauses: Vec<String> = f
         .clauses
         .iter()
         .filter_map(|c| match &c.clause {
-            Clause::SafetyRequires(e) => Some(format_expr(e)),
+            Clause::SafetyRequires(e) => Some(format_expr_with(e, structs)),
             _ => None,
         })
         .collect();
     if f.is_unsafe {
         clauses.extend(f.clauses.iter().filter_map(|c| match &c.clause {
-            Clause::Requires(e) => Some(format_expr(e)),
+            Clause::Requires(e) => Some(format_expr_with(e, structs)),
             _ => None,
         }));
     }
@@ -274,15 +297,26 @@ pub fn check_all(
     sources: &[Source],
     policy: SafetyDocsPolicy,
 ) -> (Vec<LowerError>, Vec<LowerError>) {
-    check_iter(fns.iter(), sources, policy)
+    let empty = StructTable::empty();
+    check_iter_with(fns.iter(), sources, policy, &empty)
+}
+
+pub(crate) fn check_all_with(
+    fns: &[SpecFn],
+    sources: &[Source],
+    policy: SafetyDocsPolicy,
+    structs: &StructTable,
+) -> (Vec<LowerError>, Vec<LowerError>) {
+    check_iter_with(fns.iter(), sources, policy, structs)
 }
 
 /// Checks every inline function yielded by `fns` against `policy` and returns
 /// `(warnings, errors)`.
-pub(crate) fn check_iter<'a>(
+pub(crate) fn check_iter_with<'a>(
     fns: impl IntoIterator<Item = &'a SpecFn>,
     sources: &[Source],
     policy: SafetyDocsPolicy,
+    structs: &StructTable,
 ) -> (Vec<LowerError>, Vec<LowerError>) {
     if policy == SafetyDocsPolicy::Allow {
         return (Vec::new(), Vec::new());
@@ -290,7 +324,7 @@ pub(crate) fn check_iter<'a>(
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     for f in fns {
-        match check_fn(f, &sources[f.file], policy) {
+        match check_fn_with(f, &sources[f.file], policy, structs) {
             CheckOutcome::Pass => {}
             CheckOutcome::Warn(w) => warnings.push(w),
             CheckOutcome::Error(e) => errors.push(e),
@@ -305,10 +339,20 @@ pub(crate) fn check_iter<'a>(
 /// `external_spec!` declarations are skipped because rustdoc never renders doc
 /// comments written inside `external_spec!`.
 pub fn check_fn(f: &SpecFn, src: &Source, policy: SafetyDocsPolicy) -> CheckOutcome {
+    let empty = StructTable::empty();
+    check_fn_with(f, src, policy, &empty)
+}
+
+fn check_fn_with(
+    f: &SpecFn,
+    src: &Source,
+    policy: SafetyDocsPolicy,
+    structs: &StructTable,
+) -> CheckOutcome {
     if policy == SafetyDocsPolicy::Allow || f.external || !f.is_unsafe {
         return CheckOutcome::Pass;
     }
-    let clauses = safety_requires_clauses(f);
+    let clauses = safety_requires_clauses_with(f, structs);
     let Some(expected) = render_safety_doc_comment(&clauses) else {
         return CheckOutcome::Pass;
     };

@@ -14,11 +14,13 @@
 //! the Rust source leaves its bytes (and every proof cache keyed on them)
 //! unchanged. Source positions live only in the sideband span map.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use proc_macro2::Span;
 use serde_json::{json, Value};
 
 use crate::{
-    ast::{PureFn, SpecFn, Ty},
+    ast::{mangle_slug, PureFn, SpecFn, StructId, StructTable, Ty},
     check::{lean_ident, LoweredFn, Uses, INT, VAL},
     closure::{
         render_spec_closure_golden, CapturedBodySummary, CapturedProgramSummary, CapturedSignature,
@@ -161,7 +163,7 @@ impl Writer<'_> {
 fn lean_ty(t: Ty) -> &'static str {
     match t {
         Ty::Bool => "Prop",
-        Ty::Unit | Ty::Never => VAL,
+        Ty::Unit | Ty::Never | Ty::Struct(_) => VAL,
         Ty::Int(_) | Ty::Math => INT,
     }
 }
@@ -232,6 +234,10 @@ fn doc_comment(text: &str) -> String {
     out
 }
 
+pub(crate) fn has_struct_sig(f: &SpecFn) -> bool {
+    f.params.iter().any(|p| p.ty.is_struct()) || f.ret.is_struct()
+}
+
 pub(crate) fn mir_ty(t: Ty) -> String {
     match t {
         Ty::Bool => ".bool".into(),
@@ -252,11 +258,24 @@ pub(crate) fn mir_ty(t: Ty) -> String {
             };
             format!(".int {width} {}", t.signed)
         }
+        Ty::Struct(_) => {
+            unreachable!("struct signature must use captured layout or structural predicate")
+        }
         Ty::Math => unreachable!("`math` is not a function signature type"),
     }
 }
 
-fn mir_signature_record(f: &SpecFn) -> String {
+fn mir_signature_record(f: &SpecFn, captured: Option<&CapturedSignature>) -> String {
+    if has_struct_sig(f) {
+        let sig =
+            captured.expect("struct signature under `v1`/`v2-module` requires Profile v2 capture");
+        return format!(
+            "{{ isUnsafe := {}, abi := .rust, params := [{}], ret := {} }}",
+            f.is_unsafe,
+            sig.params_lean.join(", "),
+            sig.ret_lean
+        );
+    }
     let params: Vec<String> = f.params.iter().map(|p| mir_ty(p.ty)).collect();
     format!(
         "{{ isUnsafe := {}, abi := .rust, params := [{}], ret := {} }}",
@@ -275,59 +294,91 @@ fn captured_mir_signature_record(b: &CapturedBodySummary, sig: &CapturedSignatur
     )
 }
 
-fn signature(f: &SpecFn) -> String {
+fn signature(f: &SpecFn, structs: &StructTable) -> String {
     let params: Vec<String> =
-        f.params.iter().map(|p| format!("{}: {}", p.name, p.ty.describe())).collect();
+        f.params.iter().map(|p| format!("{}: {}", p.name, p.ty.describe_with(structs))).collect();
     let unsafety = if f.is_unsafe { "unsafe " } else { "" };
-    format!("{unsafety}fn {}({}) -> {}", f.path, params.join(", "), f.ret.describe())
+    format!("{unsafety}fn {}({}) -> {}", f.path, params.join(", "), f.ret.describe_with(structs))
 }
+
+const SPEC_INT_DEF: &str = "\
+/-- Mathematical value of an integer `Val` (`0` for any other value, which a\n\
+well-typed argument or return value never is). -/\n\
+noncomputable def specInt : Val → Int\n  \
+| .scalar _s__anneal => scalarAsInt _s__anneal\n  \
+| _ => 0";
+
+const SPEC_NAT_DEF: &str = "\
+/-- Mathematical value of an unsigned integer `Val` as `Nat` (`0` for any\n\
+other or negative value, which a well-typed unsigned argument never is). -/\n\
+noncomputable def specNat : Val → Nat\n  \
+| .scalar _s__anneal => (scalarAsInt _s__anneal).toNat\n  \
+| _ => 0";
+
+const SPEC_BOOL_DEF: &str = "\
+/-- Payload of a `bool` `Val` (`false` for any other value, which a\n\
+well-typed argument or return value never is). -/\n\
+noncomputable def specBool : Val → Bool\n  \
+| .bool _b__anneal => _b__anneal\n  \
+| _ => false";
+
+const SPEC_ARG_DEF: &str = "\
+/-- The `i`-th entry argument (`()` when absent, which `ValidEntryArgs` rules\n\
+out). -/\n\
+noncomputable def specArg (_q__anneal : Query) (_i__anneal : Nat) : Val :=\n  \
+match Trusted.MirSemantics.getElem? _q__anneal.args _i__anneal with\n  \
+| some _v__anneal => _v__anneal\n  \
+| none => .unit";
+
+const SPEC_FIELD_DEF: &str = "\
+/-- The `i`-th field of a struct or tuple-struct `Val` (`()` when absent, which\n\
+`ValidEntryArgsV2` rules out). -/\n\
+noncomputable def specField (_v__anneal : Val) (_i__anneal : Nat) : Val :=\n  \
+match _v__anneal with\n  \
+| .tuple _fields__anneal =>\n    \
+  match Trusted.MirSemantics.getElem? _fields__anneal _i__anneal with\n    \
+  | some _f__anneal => _f__anneal\n    \
+  | none => .unit\n  \
+| _ => .unit";
 
 fn emit_scalar_runtime_defs(w: &mut Writer<'_>, runtime: &Uses) {
     if runtime.val_int.get() {
         w.push("");
-        w.runtime_def(
-            "specInt",
-            "/-- Mathematical value of an integer `Val` (`0` for any other value, which a\n\
-             well-typed argument or return value never is). -/\n\
-             noncomputable def specInt : Val → Int\n  \
-             | .scalar _s__anneal => scalarAsInt _s__anneal\n  \
-             | _ => 0",
-        );
+        w.runtime_def("specInt", SPEC_INT_DEF);
     }
     if runtime.val_nat.get() {
         w.push("");
-        w.runtime_def(
-            "specNat",
-            "/-- Mathematical value of an unsigned integer `Val` as `Nat` (`0` for any\n\
-             other or negative value, which a well-typed unsigned argument never is). -/\n\
-             noncomputable def specNat : Val → Nat\n  \
-             | .scalar _s__anneal => (scalarAsInt _s__anneal).toNat\n  \
-             | _ => 0",
-        );
+        w.runtime_def("specNat", SPEC_NAT_DEF);
     }
     if runtime.val_bool.get() {
         w.push("");
-        w.runtime_def(
-            "specBool",
-            "/-- Payload of a `bool` `Val` (`false` for any other value, which a\n\
-             well-typed argument or return value never is). -/\n\
-             noncomputable def specBool : Val → Bool\n  \
-             | .bool _b__anneal => _b__anneal\n  \
-             | _ => false",
-        );
+        w.runtime_def("specBool", SPEC_BOOL_DEF);
     }
     if runtime.arg.get() {
         w.push("");
-        w.runtime_def(
-            "specArg",
-            "/-- The `i`-th entry argument (`()` when absent, which `ValidEntryArgs` rules\n\
-             out). -/\n\
-             noncomputable def specArg (_q__anneal : Query) (_i__anneal : Nat) : Val :=\n  \
-             match Trusted.MirSemantics.getElem? _q__anneal.args _i__anneal with\n  \
-             | some _v__anneal => _v__anneal\n  \
-             | none => .unit",
-        );
+        w.runtime_def("specArg", SPEC_ARG_DEF);
     }
+    if runtime.field.get() {
+        w.push("");
+        w.runtime_def("specField", SPEC_FIELD_DEF);
+    }
+}
+
+pub(crate) fn format_hint_runtime_defs(runtime: &Uses) -> String {
+    let mut out = String::new();
+    for (used, def) in [
+        (runtime.val_int.get(), SPEC_INT_DEF),
+        (runtime.val_nat.get(), SPEC_NAT_DEF),
+        (runtime.val_bool.get(), SPEC_BOOL_DEF),
+        (runtime.field.get(), SPEC_FIELD_DEF),
+    ] {
+        if used {
+            out.push('\n');
+            out.push_str(def);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn emit_reaches_done_within_v2(w: &mut Writer<'_>) {
@@ -384,9 +435,11 @@ fn emit_pure_helpers(w: &mut Writer<'_>, helpers: &[(&PureFn, String)]) {
 #[allow(clippy::too_many_arguments)]
 pub fn emit(
     sources: &[Source],
+    structs: &StructTable,
     helpers: &[(&PureFn, String)],
     fns: &[(&SpecFn, LoweredFn)],
     resolved_def_ids: &[Option<usize>],
+    resolved_sigs: &[Option<&CapturedSignature>],
     unannotated_safe_callees: &[(&CapturedBodySummary, &CapturedSignature)],
     external_stubs: &[(&CapturedBodySummary, &CapturedSignature)],
     capture: Option<&CapturedProgramSummary>,
@@ -399,7 +452,16 @@ pub fn emit(
     emit_safety_doc_metadata: bool,
 ) -> Lowered {
     if format == Format::V2Specs {
-        return emit_v2_specs(sources, helpers, fns, resolved_def_ids, runtime, namespace);
+        return emit_v2_specs(
+            sources,
+            structs,
+            helpers,
+            fns,
+            resolved_def_ids,
+            resolved_sigs,
+            runtime,
+            namespace,
+        );
     }
     let module = module_path.is_some();
     let mut w = Writer {
@@ -565,7 +627,7 @@ pub fn emit(
 
     for (k, (f, l)) in fns.iter().enumerate() {
         let full_id = format!("rust-path-v1::{}", f.path);
-        let sig_doc = signature(f);
+        let sig_doc = signature(f, structs);
         w.push("");
         let id = format!(
             "{}\ndef fn{k}_id : String :=\n  {}",
@@ -578,7 +640,7 @@ pub fn emit(
         let sig_decl = format!(
             "{}\ndef fn{k}_sig : MirSignature :=\n  {}",
             doc_comment(&format!("MIR signature of `{}`.", doc_text(&f.path))),
-            mir_signature_record(f)
+            mir_signature_record(f, resolved_sigs[k])
         );
         w.decl(&format!("fn{k}_sig"), &sig_decl, f.file, f.sig_span);
 
@@ -688,7 +750,7 @@ pub fn emit(
         }
 
         let (safety_clauses, safety_doc) = if emit_safety_doc_metadata {
-            let clauses = safety_docs::safety_requires_clauses(f);
+            let clauses = safety_docs::safety_requires_clauses_with(f, structs);
             let doc = safety_docs::render_safety_doc_comment(&clauses);
             (clauses, doc)
         } else {
@@ -918,15 +980,33 @@ pub fn emit(
     }
 }
 
+fn collect_struct_deps(
+    ty: Ty,
+    structs: &StructTable,
+    visited: &mut BTreeSet<StructId>,
+    order: &mut Vec<StructId>,
+) {
+    if let Ty::Struct(id) = ty {
+        if visited.insert(id) {
+            for field in &structs.get(id).fields {
+                collect_struct_deps(field.ty, structs, visited, order);
+            }
+            order.push(id);
+        }
+    }
+}
+
 /// Emits Profile v2 `SpecsV2` + `SafeContractV2` (`EffectMaskV2.noAbort` vs.
 /// `{ allowAbort := true }`), signature pinning, direct `DefId` index binding
 /// when `capture` resolved each item, and explicit non-vacuity obligations.
 #[allow(clippy::too_many_arguments)]
 fn emit_v2_specs(
     sources: &[Source],
+    structs: &StructTable,
     helpers: &[(&PureFn, String)],
     fns: &[(&SpecFn, LoweredFn)],
     resolved_def_ids: &[Option<usize>],
+    resolved_sigs: &[Option<&CapturedSignature>],
     runtime: &Uses,
     namespace: &str,
 ) -> Lowered {
@@ -953,25 +1033,89 @@ fn emit_v2_specs(
     w.push("open Trusted.MirAst Trusted.MirSemantics");
 
     let any_max_steps = fns.iter().any(|(_, l)| l.max_steps.is_some());
+    let any_body_matches =
+        fns.iter().enumerate().any(|(k, (f, _))| !has_struct_sig(f) || resolved_sigs[k].is_some());
     emit_scalar_runtime_defs(&mut w, runtime);
-    w.push("");
-    w.runtime_def(
-        "bodyMatchesSpecSigV2",
-        "/-- Checks that a captured Profile v2 `Body` matches the specified `isUnsafe`\n\
-         flag, parameter `MirTy` list (`locals[1..=argumentCount]`), and return `MirTy`\n\
-         (`locals[0]`). -/\n\
-         noncomputable def bodyMatchesSpecSigV2 (_body__anneal : Body)\n    \
-         (_isUnsafe__anneal : Bool) (_params__anneal : List MirTy)\n    \
-         (_retTySpec__anneal : MirTy) : Prop :=\n  \
-         _body__anneal.isUnsafe = _isUnsafe__anneal ∧\n  \
-         Nat.beq _body__anneal.argumentCount _params__anneal.length = true ∧\n  \
-         MirTy.beqList\n    \
-         ((_body__anneal.locals.drop 1).take _body__anneal.argumentCount)\n    \
-         _params__anneal = true ∧\n  \
-         match _body__anneal.locals with\n  \
-         | _retTy__anneal :: _ => MirTy.beq _retTy__anneal _retTySpec__anneal = true\n  \
-         | [] => False",
-    );
+    if any_body_matches {
+        w.push("");
+        w.runtime_def(
+            "bodyMatchesSpecSigV2",
+            "/-- Checks that a captured Profile v2 `Body` matches the specified `isUnsafe`\n\
+             flag, parameter `MirTy` list (`locals[1..=argumentCount]`), and return `MirTy`\n\
+             (`locals[0]`). -/\n\
+             noncomputable def bodyMatchesSpecSigV2 (_body__anneal : Body)\n    \
+             (_isUnsafe__anneal : Bool) (_params__anneal : List MirTy)\n    \
+             (_retTySpec__anneal : MirTy) : Prop :=\n  \
+             _body__anneal.isUnsafe = _isUnsafe__anneal ∧\n  \
+             Nat.beq _body__anneal.argumentCount _params__anneal.length = true ∧\n  \
+             MirTy.beqList\n    \
+             ((_body__anneal.locals.drop 1).take _body__anneal.argumentCount)\n    \
+             _params__anneal = true ∧\n  \
+             match _body__anneal.locals with\n  \
+             | _retTy__anneal :: _ => MirTy.beq _retTy__anneal _retTySpec__anneal = true\n  \
+             | [] => False",
+        );
+    }
+    let mut struct_visited = BTreeSet::new();
+    let mut struct_order = Vec::new();
+    for (k, (f, _)) in fns.iter().enumerate() {
+        if has_struct_sig(f) && resolved_sigs[k].is_none() {
+            for p in &f.params {
+                collect_struct_deps(p.ty, structs, &mut struct_visited, &mut struct_order);
+            }
+            collect_struct_deps(f.ret, structs, &mut struct_visited, &mut struct_order);
+        }
+    }
+    let mut used_pred_names: BTreeSet<String> = BTreeSet::new();
+    let mut struct_pred_names: BTreeMap<StructId, String> = BTreeMap::new();
+    for id in &struct_order {
+        let def = structs.get(*id);
+        let base = format!("specTy_{}", mangle_slug(&def.path));
+        let name = if used_pred_names.insert(base.clone()) {
+            base
+        } else {
+            let disamb = format!("{base}_{}", id.0);
+            used_pred_names.insert(disamb.clone());
+            disamb
+        };
+        struct_pred_names.insert(*id, name);
+    }
+    for id in &struct_order {
+        let def = structs.get(*id);
+        let pred_name = &struct_pred_names[id];
+        let doc = doc_comment(&format!(
+            "Checks that a `MirTy` matches the field structure of struct `{}`.",
+            doc_text(&def.path)
+        ));
+        let decl = if def.fields.is_empty() {
+            format!(
+                "{doc}\nnoncomputable def {pred_name} : MirTy → Bool\n  \
+                 | .struct_ _ [] => true\n  \
+                 | _ => false"
+            )
+        } else {
+            let binders: Vec<String> =
+                (0..def.fields.len()).map(|i| format!("_f{i}__anneal")).collect();
+            let checks: Vec<String> = def
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(i, field)| match field.ty {
+                    Ty::Struct(inner) => format!("{} _f{i}__anneal", struct_pred_names[&inner]),
+                    other => format!("MirTy.beq _f{i}__anneal ({})", mir_ty(other)),
+                })
+                .collect();
+            format!(
+                "{doc}\nnoncomputable def {pred_name} : MirTy → Bool\n  \
+                 | .struct_ _ [{}] =>\n    {}\n  \
+                 | _ => false",
+                binders.join(", "),
+                checks.join(" && ")
+            )
+        };
+        w.push("");
+        w.runtime_def(pred_name, &decl);
+    }
     if any_max_steps {
         w.push("");
         emit_reaches_done_within_v2(&mut w);
@@ -1007,7 +1151,7 @@ fn emit_v2_specs(
 
     for (k, ((f, l), &resolved_def_id)) in fns.iter().zip(resolved_def_ids.iter()).enumerate() {
         let full_id = format!("rust-path-v1::{}", f.path);
-        let sig_doc = signature(f);
+        let sig_doc = signature(f, structs);
         w.push("");
         let id = format!(
             "{}\ndef fn{k}_id : String :=\n  {}",
@@ -1157,15 +1301,58 @@ fn emit_v2_specs(
         } else {
             "_defId__anneal".to_string()
         };
-        let sig_params: Vec<String> = f.params.iter().map(|p| mir_ty(p.ty)).collect();
-        let sig_ret = mir_ty(f.ret);
-        let mut checks = vec![
-            format!("_body__anneal.identity = fn{k}_id"),
+        let sig_check = if has_struct_sig(f) && resolved_sigs[k].is_none() {
+            let mut pat_parts = vec!["_retTy__anneal".to_string()];
+            let mut ty_checks = Vec::new();
+            let check_one = |var: &str, ty: Ty| -> String {
+                match ty {
+                    Ty::Struct(id) => format!("{} {var} = true", struct_pred_names[&id]),
+                    other => format!("MirTy.beq {var} ({}) = true", mir_ty(other)),
+                }
+            };
+            ty_checks.push(check_one("_retTy__anneal", f.ret));
+            for (i, p) in f.params.iter().enumerate() {
+                let var = format!("_p{i}__anneal");
+                pat_parts.push(var.clone());
+                ty_checks.push(check_one(&var, p.ty));
+            }
+            pat_parts.push("_".to_string());
+            let sig_matches_decl = format!(
+                "{}\nnoncomputable def fn{k}_sigMatches (_body__anneal : Body) : Prop :=\n  \
+                 _body__anneal.isUnsafe = {} ∧\n  \
+                 Nat.beq _body__anneal.argumentCount {} = true ∧\n  \
+                 match _body__anneal.locals with\n  \
+                 | {} =>\n    {}\n  \
+                 | _ => False",
+                doc_comment(&format!(
+                    "Checks that a captured Profile v2 `Body` matches the signature structure of \
+                     `{}`.",
+                    doc_text(&f.path)
+                )),
+                f.is_unsafe,
+                f.params.len(),
+                pat_parts.join(" :: "),
+                ty_checks.join(" ∧\n    "),
+            );
+            w.push("");
+            w.decl(&format!("fn{k}_sigMatches"), &sig_matches_decl, f.file, f.sig_span);
+            format!("fn{k}_sigMatches _body__anneal")
+        } else {
+            let (sig_params, sig_ret) = if has_struct_sig(f) {
+                let cap_sig = resolved_sigs[k].expect("checked above");
+                (cap_sig.params_lean.clone(), cap_sig.ret_lean.clone())
+            } else {
+                (f.params.iter().map(|p| mir_ty(p.ty)).collect(), mir_ty(f.ret))
+            };
             format!(
                 "bodyMatchesSpecSigV2 _body__anneal {} [{}] ({sig_ret})",
                 f.is_unsafe,
                 sig_params.join(", ")
-            ),
+            )
+        };
+        let mut checks = vec![
+            format!("_body__anneal.identity = fn{k}_id"),
+            sig_check,
             format!(
                 "BodySatisfiesSafeContractV2 _p__anneal {def_id_expr} _body__anneal \
                  fn{k}_contract"

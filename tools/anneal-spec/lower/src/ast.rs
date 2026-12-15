@@ -55,6 +55,86 @@ impl IntTy {
     }
 }
 
+/// Index of a file-local struct or tuple-struct definition in [`StructTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StructId(pub usize);
+
+/// The syntactic form of a file-local Rust struct definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructKind {
+    /// Named-field struct (`struct Foo { a: u32, b: u64 }`, including empty
+    /// braced `struct Foo {}`).
+    Named,
+    /// Tuple struct (`struct Pair(u32, u64);`, including empty
+    /// `struct Empty();`).
+    Tuple,
+    /// Unit struct (`struct Unit;`).
+    Unit,
+}
+
+/// One field of a file-local struct or tuple-struct, in source declaration
+/// order.
+#[derive(Clone, Debug)]
+pub struct FieldDef {
+    /// Field identifier for named structs, or decimal index (`"0"`, `"1"`, ...)
+    /// for tuple structs.
+    pub name: String,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+/// A resolved non-generic file-local struct or tuple-struct definition.
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    /// Unqualified struct identifier (e.g. `Foo`).
+    pub name: String,
+    /// Module-qualified path within the file/crate (e.g. `Foo` or `sub::Foo`).
+    pub path: String,
+    pub kind: StructKind,
+    /// Fields in source declaration order.
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+    pub file: usize,
+}
+
+/// Table of resolved file-local struct and tuple-struct definitions.
+#[derive(Clone, Debug, Default)]
+pub struct StructTable {
+    defs: Vec<StructDef>,
+}
+
+impl StructTable {
+    pub const fn empty() -> Self {
+        Self { defs: Vec::new() }
+    }
+
+    pub fn push(&mut self, def: StructDef) -> StructId {
+        let id = StructId(self.defs.len());
+        self.defs.push(def);
+        id
+    }
+
+    pub fn get(&self, id: StructId) -> &StructDef {
+        &self.defs[id.0]
+    }
+
+    pub fn len(&self) -> usize {
+        self.defs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (StructId, &StructDef)> {
+        self.defs.iter().enumerate().map(|(i, d)| (StructId(i), d))
+    }
+
+    pub fn describe_ty(&self, ty: Ty) -> String {
+        ty.describe_with(self)
+    }
+}
+
 /// Types of specification expressions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ty {
@@ -67,6 +147,8 @@ pub enum Ty {
     Math,
     /// Never return type (`-> !`), valid only as a specified function's output.
     Never,
+    /// A file-local named struct, tuple struct, or unit struct.
+    Struct(StructId),
 }
 
 impl Ty {
@@ -77,11 +159,23 @@ impl Ty {
             Ty::Int(t) => t.rust_name(),
             Ty::Math => "math integer".into(),
             Ty::Never => "!".into(),
+            Ty::Struct(id) => format!("struct#{}", id.0),
+        }
+    }
+
+    pub fn describe_with(self, structs: &StructTable) -> String {
+        match self {
+            Ty::Struct(id) => structs.get(id).path.clone(),
+            other => other.describe(),
         }
     }
 
     pub fn is_integer(self) -> bool {
         matches!(self, Ty::Int(_) | Ty::Math)
+    }
+
+    pub fn is_struct(self) -> bool {
+        matches!(self, Ty::Struct(_))
     }
 }
 
@@ -216,7 +310,8 @@ pub enum ExprKind {
     /// `matches!(scrutinee, pat)` or `matches!(scrutinee, pat if guard)`,
     /// with the arms `pat [if guard] => true` and `_ => false`.
     Matches(Box<Expr>, Vec<Arm>),
-    /// `e.field` or `e.0` (only admitted in hints and `#[anneal::invariant]`).
+    /// `e.field` or `e.0` (struct/tuple-struct field projections, plus hints
+    /// and `#[anneal::invariant]`).
     Field(Box<Expr>, String),
     /// `*e` (only admitted in hints and `#[anneal::invariant]`).
     Deref(Box<Expr>),
