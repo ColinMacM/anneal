@@ -846,11 +846,11 @@ description = "execCoreContractOpOutcome reports Option::unwrap on None as a pan
 anchor = """
           .ok v m
       | none => .panicked
-  | .optionUnwrap (.nonZero w s), [(.adtEnum _ vs, .adtVal i p)] =>"""
+  | .optionUnwrap inner, [(.adtEnum _ vs, .adtVal i p)] =>"""
 replacement = """
           .ok v m
       | none => .fault .unsupported
-  | .optionUnwrap (.nonZero w s), [(.adtEnum _ vs, .adtVal i p)] =>"""
+  | .optionUnwrap inner, [(.adtEnum _ vs, .adtVal i p)] =>"""
 fixture_module = "CoreContractsRefutations"
 theorem_name = "refute_core_contracts_option_unwrap_none_panics"
 sanity_module = "CoreContractsSanity"
@@ -1719,5 +1719,191 @@ replacement = """
       .panicked"""
 fixture_module = "CoreContractsRefutations"
 theorem_name = "refute_core_fmt_write_str_guards"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_zst_dangling_is_none"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "loadAdtRefVariantV2 decodes zero-sized payload enums behind non-null aligned provenance-free pointers instead of faulting .undefined"
+anchor = """
+    match p.allocId with
+    | none =>
+      match decodeValV2 profileV2TargetEndian ty [] with
+      | .error k => .error k
+      | .ok (some (.adtVal i _)) => .ok i
+      | .ok _ => .error .undefined"""
+replacement = """
+    match p.allocId with
+    | none => .error .undefined"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_take_shape"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "optionTake on .adtEnum enforces adtOptionShapeV2 inner vs"
+anchor = """
+  | .optionTake inner, [(.ref .mut (.adtEnum l vs), .ptr p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy (.adtEnum l vs) ||
+        (layoutOfTyV2 (.option inner)).isSome then"""
+replacement = """
+  | .optionTake inner, [(.ref .mut (.adtEnum l vs), .ptr p)] =>
+    if false || !MirTy.beq dstTy (.adtEnum l vs) ||
+        (layoutOfTyV2 (.option inner)).isSome then"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_take_dst"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "optionTake on .adtEnum checks destination type matches the payload enum"
+anchor = """
+  | .optionTake inner, [(.ref .mut (.adtEnum l vs), .ptr p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy (.adtEnum l vs) ||
+        (layoutOfTyV2 (.option inner)).isSome then"""
+replacement = """
+  | .optionTake inner, [(.ref .mut (.adtEnum l vs), .ptr p)] =>
+    if !adtOptionShapeV2 inner vs || false ||
+        (layoutOfTyV2 (.option inner)).isSome then"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_take_no_mir_option_layout"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "optionTake on .adtEnum rejects payloads whose canonical Option<T> uses MirTy.option"
+anchor = """
+  | .optionTake inner, [(.ref .mut (.adtEnum l vs), .ptr p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy (.adtEnum l vs) ||
+        (layoutOfTyV2 (.option inner)).isSome then"""
+replacement = """
+  | .optionTake inner, [(.ref .mut (.adtEnum l vs), .ptr p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy (.adtEnum l vs) ||
+        false then"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_unwrap_shape"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "optionUnwrap on .adtEnum enforces adtOptionShapeV2 inner vs"
+anchor = """
+  | .optionUnwrap inner, [(.adtEnum _ vs, .adtVal i p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq inner dstTy ||
+        (layoutOfTyV2 (.option inner)).isSome then"""
+replacement = """
+  | .optionUnwrap inner, [(.adtEnum _ vs, .adtVal i p)] =>
+    if false || !MirTy.beq inner dstTy ||
+        (layoutOfTyV2 (.option inner)).isSome then"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_unwrap_no_mir_option_layout"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "optionUnwrap on .adtEnum rejects payloads whose canonical Option<T> uses MirTy.option"
+anchor = """
+  | .optionUnwrap inner, [(.adtEnum _ vs, .adtVal i p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq inner dstTy ||
+        (layoutOfTyV2 (.option inner)).isSome then"""
+replacement = """
+  | .optionUnwrap inner, [(.adtEnum _ vs, .adtVal i p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq inner dstTy ||
+        false then"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_unwrap_payload_valid"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "optionUnwrap on .adtEnum validates reference and owned-span payload validity via tryPayloadValidV2"
+anchor = """
+      | 1, .tuple [v] =>
+        if !tryPayloadValidV2 m inner v || !checkValV2 v inner then
+          .fault .undefined"""
+replacement = """
+      | 1, .tuple [v] =>
+        if false || !checkValV2 v inner then
+          .fault .undefined"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_unwrap_check_val"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "optionUnwrap on .adtEnum validates payload value invariants via checkValV2"
+anchor = """
+      | 1, .tuple [v] =>
+        if !tryPayloadValidV2 m inner v || !checkValV2 v inner then
+          .fault .undefined"""
+replacement = """
+      | 1, .tuple [v] =>
+        if !tryPayloadValidV2 m inner v || false then
+          .fault .undefined"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_unwrap_none_panics"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "optionUnwrap on .adtEnum None returns .panicked rather than faulting"
+anchor = """
+      | 0, .tuple [] => .panicked
+      | _, _ => .fault .undefined
+  | .cmpClamp w s,"""
+replacement = """
+      | 0, .tuple [] => .fault .unsupported
+      | _, _ => .fault .undefined
+  | .cmpClamp w s,"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_adt_option_unwrap_vtable_refs_valid"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "execCoreContractOpWithVTablesOutcome .optionUnwrap on .adtEnum validates dyn-trait payloads via refsValidInMemWithVTables"
+anchor = """
+          | 1, .tuple [v] =>
+            if !refsValidInMemWithVTables vtables m inner v ||
+                !spansPairwiseDisjoint
+                  (valueAccessSpansWithVTables vtables m inner v) ||
+                !checkValV2 v inner then"""
+replacement = """
+          | 1, .tuple [v] =>
+            if false ||
+                !spansPairwiseDisjoint
+                  (valueAccessSpansWithVTables vtables m inner v) ||
+                !checkValV2 v inner then"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_adt_option_complete"
 sanity_module = "CoreContractsSanity"
 needs_wf_helper = false

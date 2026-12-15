@@ -447,6 +447,241 @@ matching `projectValFieldV2`. -/
   | .cellNew _ | .cellAsPtr _ | .cellGet _ | .cellSet _
   | .cellReplace _ | .cellGetMut _ | .cellIntoInner _ => none
 
+/-- Extract `(layout, variants)` from a payload enum `MirTy.adtEnum`
+(`0` `_sparseCasesOn`). -/
+@[expose] def asAdtEnumTy? : MirTy → Option (AdtEnumLayout × List MirTy)
+  | .adtEnum l vs => some (l, vs)
+  | .bool => none
+  | .int _ _ => none
+  | .unit => none
+  | .never => none
+  | .char => none
+  | .ordering => none
+  | .enum _ => none
+  | .tuple _ => none
+  | .ref _ _ => none
+  | .rawPtr _ _ => none
+  | .slice _ => none
+  | .str => none
+  | .array _ _ => none
+  | .vec _ => none
+  | .box _ => none
+  | .rangeTo _ => none
+  | .rangeFrom _ => none
+  | .range _ => none
+  | .option _ => none
+  | .struct_ _ _ => none
+  | .recAdt _ _ => none
+  | .recSelf _ => none
+  | .nonZero _ _ => none
+  | .float _ => none
+  | .simd _ _ _ => none
+  | .dynTrait _ => none
+  | .dynMetadata _ => none
+  | .fmtFormatter => none
+  | .fnDef _ => none
+  | .fnPtr _ => none
+  | .union_ _ _ => none
+  | .unsafeCell _ => none
+  | .atomic _ => none
+  | .unsupported => none
+
+/-- Extract distinct `(noneDiscr, someDiscr)` discriminant scalars for a
+two-variant `.adtEnum` `Option` layout (`l.discriminants = [d0, d1]`). -/
+@[expose] noncomputable def adtOptionDiscrs? (l : AdtEnumLayout) :
+    Option (ScalarVal × ScalarVal) :=
+  match l.discriminants with
+  | [d0, d1] =>
+    let s0 : ScalarVal :=
+      ⟨l.discrWidth, l.discrSigned,
+        truncateBits l.discrWidth (BitVec.ofNat 128 d0)⟩
+    let s1 : ScalarVal :=
+      ⟨l.discrWidth, l.discrSigned,
+        truncateBits l.discrWidth (BitVec.ofNat 128 d1)⟩
+    if (decodeScalar s0 == decodeScalar s1) ||
+        (decodeScalar s1 == decodeScalar s0) then
+      none
+    else
+      some (s0, s1)
+  | [] | [_] | _ :: _ :: _ :: _ => none
+
+/-- Extract the inner payload `v` from a concrete payload-enum `Option::Some(v)`
+symbolic value (`.conc (.adtVal 1 (.tuple [v]))`) (`0` `_sparseCasesOn`). -/
+@[expose] def asSymAdtOptionSome? : SymValV2 → Option Val
+  | .conc v =>
+    match v with
+    | .adtVal i p =>
+      match i with
+      | 1 =>
+        match p with
+        | .tuple [innerV] => some innerV
+        | .tuple [] | .tuple (_ :: _ :: _)
+        | .bool _ | .scalar _ | .ptr _ | .slicePtr _ _ | .vec _ _ _
+        | .boxPtr _ _ | .rangeTo _ | .rangeFrom _ | .range _ _
+        | .optionVal _ | .char _ | .ordering _ | .unit | .enumVal _ _
+        | .array _ | .adtVal _ _ | .dynPtr _ _ | .dynMeta _ | .bytes _ => none
+      | 0 | _ + 2 => none
+    | .bool _ | .scalar _ | .ptr _ | .slicePtr _ _ | .vec _ _ _
+    | .boxPtr _ _ | .rangeTo _ | .rangeFrom _ | .range _ _ | .optionVal _
+    | .char _ | .ordering _ | .unit | .enumVal _ _ | .tuple _ | .array _
+    | .dynPtr _ _ | .dynMeta _ | .bytes _ => none
+  | .arg _ | .boolNot _ | .unOp _ _ | .binOp _ _ _ | .intCast _ _
+  | .projField _ _ | .projIndex _ _ _ | .intToBytes _ _ _ _
+  | .intFromBytes _ _ _ _ | .tuple _ | .structVal _ _ | .array _
+  | .ptrAdd _ _ _ _ | .load _ _ _ | .ptrToPtr _ _ _ | .sliceLen _
+  | .sliceConstElemPtr _ _ _ _ _ _ | .sliceDynElemPtr _ _ _ _
+  | .discriminant _ _ _ => none
+
+/-- Symbolically evaluate payload-enum (`.adtEnum`) Option core calls
+(`Option::{is_some, is_none, take, unwrap}`) against `mem`, returning
+`(resultVal, nextMem, sideObligations)` (`0` `_sparseCasesOn`). -/
+@[expose] noncomputable def symEvalAdtOptionCoreCallV2 (mem : SymMemV2)
+    (op : CoreCallOp) (typedArgs : List (MirTy × SymValV2)) (dstTy : MirTy) :
+    Option (SymValV2 × SymMemV2 × List SymObligationV2) :=
+  match op with
+  | .optionIsSome inner =>
+    match typedArgs with
+    | [(argTy, ptrSv)] =>
+      match asRefTy? argTy with
+      | some (reqMut, pt) =>
+        match asAdtEnumTy? pt with
+        | some (l, vs) =>
+          if adtOptionShapeV2 inner vs && symMirTyEq dstTy .bool then
+            match adtOptionDiscrs? l with
+            | some (_, s1) =>
+              let optTy : MirTy := .adtEnum l vs
+              let discrTy : MirTy := .int l.discrWidth l.discrSigned
+              some (.binOp .eq
+                (.discriminant optTy discrTy (.load mem ptrSv optTy))
+                (.conc (.scalar s1)),
+                mem,
+                [.reborrowValid mem reqMut optTy ptrSv])
+            | none => none
+          else none
+        | none => none
+      | none => none
+    | [] | _ :: _ :: _ => none
+  | .optionIsNone inner =>
+    match typedArgs with
+    | [(argTy, ptrSv)] =>
+      match asRefTy? argTy with
+      | some (reqMut, pt) =>
+        match asAdtEnumTy? pt with
+        | some (l, vs) =>
+          if adtOptionShapeV2 inner vs && symMirTyEq dstTy .bool then
+            match adtOptionDiscrs? l with
+            | some (s0, _) =>
+              let optTy : MirTy := .adtEnum l vs
+              let discrTy : MirTy := .int l.discrWidth l.discrSigned
+              some (.binOp .eq
+                (.discriminant optTy discrTy (.load mem ptrSv optTy))
+                (.conc (.scalar s0)),
+                mem,
+                [.reborrowValid mem reqMut optTy ptrSv])
+            | none => none
+          else none
+        | none => none
+      | none => none
+    | [] | _ :: _ :: _ => none
+  | .optionTake inner =>
+    match typedArgs with
+    | [(argTy, ptrSv)] =>
+      match asRefTy? argTy with
+      | some (reqMut, pt) =>
+        match reqMut with
+        | .mut =>
+          match asAdtEnumTy? pt with
+          | some (l, vs) =>
+            let optTy : MirTy := .adtEnum l vs
+            if adtOptionShapeV2 inner vs && symMirTyEq dstTy optTy &&
+                (layoutOfTyV2 (.option inner)).isNone &&
+                isSizedNoRefV2Ty optTy &&
+                !tyHasRefV2 optTy && !tyHasHeapHandleV2 optTy &&
+                !tyHasNestedHeapHandleV2 optTy then
+              let noneSv : SymValV2 := .conc (.adtVal 0 (.tuple []))
+              some (.load mem ptrSv optTy,
+                .store mem ptrSv optTy noneSv,
+                [.reborrowValid mem .mut optTy ptrSv,
+                 .writable mem ptrSv optTy noneSv])
+            else none
+          | none => none
+        | .shared => none
+      | none => none
+    | [] | _ :: _ :: _ => none
+  | .optionUnwrap inner =>
+    match typedArgs with
+    | [(argTy, optSv)] =>
+      match asAdtEnumTy? argTy with
+      | some (_, vs) =>
+        match asSymAdtOptionSome? optSv with
+        | some v =>
+          if adtOptionShapeV2 inner vs && symMirTyEq inner dstTy &&
+              (layoutOfTyV2 (.option inner)).isNone &&
+              !tyHasDynV2 inner && !tyHasNestedHeapHandleV2 inner &&
+              spansPairwiseDisjoint (refAccessSpans inner v) then
+            some (.conc v, mem,
+              [.refsValid (.conc v) inner mem, .checkVal (.conc v) inner])
+          else none
+        | none => none
+      | none => none
+    | [] | _ :: _ :: _ => none
+  | .intToLeBytes _ _ | .intFromLeBytes _ _
+  | .intToBeBytes _ _ | .intFromBeBytes _ _
+  | .intToNeBytes _ _ | .intFromNeBytes _ _
+  | .sliceLen | .ptrAdd _ _ | .memSizeOf _
+  | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
+  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceIndexRange _ _
+  | .sliceIndexRangeFrom _ _ | .sliceIsEmpty _ | .sliceSplitAt _ _
+  | .sliceAsPtr _ | .sliceAsMutPtr _
+  | .sliceFromRawParts _ | .sliceFromRawPartsMut _
+  | .numIsMultipleOf _ _ | .numNextMultipleOf _ _ | .numDivCeil _ _
+  | .numCheckedAdd _ _ | .numCheckedMul _ _ | .numCheckedSub _ _
+  | .numCheckedShl _ _ | .numSaturatingAdd _ _ | .numSaturatingSub _ _
+  | .numSaturatingMul _ _ | .numWrappingShl _ _
+  | .numWrappingShr _ _ | .numRotateLeft _ _ | .numRotateRight _ _
+  | .numLeadingZeros _ _ | .numCountOnes _ _
+  | .numTrailingZeros _ _ | .numCountZeros _ _ | .numSwapBytes _ _
+  | .numReverseBits _ _ | .numToLe _ _ | .numFromLe _ _ | .numToBe _ _
+  | .numFromBe _ _ | .numNextPowerOfTwo _ _ | .numOverflowingAdd _ _
+  | .numOverflowingSub _ _ | .numOverflowingMul _ _ | .cmpMin _ _ | .cmpMax _ _
+  | .memReplace _ | .memZeroed _ | .memSizeOfVal _ | .memAlignOfVal _
+  | .cmpClamp _ _ | .memSwap _ | .manuallyDropNew _
+  | .manuallyDropIntoInner _ | .manuallyDropDeref _ _
+  | .strAsBytes | .ptrCast _
+  | .tryBranchResult _ _ | .tryBranchOption _
+  | .fromResidualResult _ _ | .fromResidualOption _
+  | .defaultVal _ | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _
+  | .unitPartialEq _ | .scalarClone _
+  | .ptrIsNull _ _ | .ptrIsAligned _ _ | .ptrReadUnaligned _ _
+  | .ptrNull _ _ | .ptrSliceFromRawParts _ _
+  | .ptrOffset _ _ | .ptrSub _ _ | .ptrWrappingOffset _ _
+  | .ptrWrappingAdd _ _ | .ptrWrappingSub _ _
+  | .ptrByteOffset _ _ | .ptrByteAdd _ _ | .ptrByteSub _ _
+  | .ptrWrappingByteOffset _ _ | .ptrWrappingByteAdd _ _
+  | .ptrWrappingByteSub _ _ | .fmtWriteStr
+  | .simdSplat _ | .simdFromArray _ | .simdToArray _
+  | .ptrWriteUnaligned _ | .ptrCopyNonoverlapping _ _
+  | .ptrCopyFromNonoverlapping _ | .ptrRead _ _ | .ptrWrite _
+  | .ptrCopy _ _ | .ptrCopyFrom _ | .ptrSwap _ | .nonNullNewUnchecked _
+  | .usizeUncheckedSub | .arrayEq _ _
+  | .panicAbort | .vecNew _ | .vecWithCapacity _ | .vecLen | .vecPush
+  | .vecResize | .vecExtendFromSlice | .vecIndex | .vecIndexMut | .vecDeref
+  | .vecDerefMut | .vecReserve | .boxFromVec | .boxDeref | .boxDerefMut
+  | .boxClone | .boxNew _ | .partialEqNe _
+  | .numIsPowerOfTwo _ | .nonZeroGet _ _ | .nonZeroNew _ _
+  | .nonZeroNewUnchecked _ _
+  | .unsafeCellNew _ | .unsafeCellGet _ | .unsafeCellRawGet _
+  | .unsafeCellGetMut _ | .unsafeCellIntoInner _
+  | .atomicNew _ | .atomicLoad _ | .atomicStore _ | .atomicSwap _
+  | .atomicCompareExchange _ | .atomicCompareExchangeWeak _
+  | .atomicFetchAdd _ | .atomicFetchSub _ | .atomicFetchAnd _
+  | .atomicFetchOr _ | .atomicFetchXor _ | .atomicFetchMax _
+  | .atomicFetchMin _ | .atomicAsPtr _ | .atomicGetMut _ | .atomicIntoInner _
+  | .atomicFence | .atomicCompilerFence | .spinLoop
+  | .resultIsOk _ _ | .resultIsErr _ _
+  | .cellNew _ | .cellAsPtr _ | .cellGet _ | .cellSet _
+  | .cellReplace _ | .cellGetMut _ | .cellIntoInner _ => none
+
 /-- Check whether `evalConstLit` / empty-decode evaluates `.constant c` cleanly
 (`0` `_sparseCasesOn`). -/
 @[expose] noncomputable def evalSymConstV2 (c : ConstOperand) : Option Val :=

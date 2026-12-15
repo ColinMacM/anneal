@@ -628,14 +628,19 @@ noncomputable def adtControlFlowV2 (cont : MirTy) (isResidual : MirTy → Bool) 
   | _ => false
 
 /-- Validate `&ty` for a payload enum `ty` via pointer `p` and read the
-variant it holds. -/
+variant it holds, decoding empty bytes for zero-sized payload enums behind a
+non-null aligned provenance-free pointer. -/
 noncomputable def loadAdtRefVariantV2 (m : MemoryState) (reqMut : Mutability)
     (ty : MirTy) (p : PtrVal) : Except FaultKind Nat :=
   match refValidInMem m reqMut ty (.ptr p) with
   | .error k => .error k
   | .ok () =>
     match p.allocId with
-    | none => .error .undefined
+    | none =>
+      match decodeValV2 profileV2TargetEndian ty [] with
+      | .error k => .error k
+      | .ok (some (.adtVal i _)) => .ok i
+      | .ok _ => .error .undefined
     | some aid =>
       match loadIndirectV2 m ty ⟨aid, p.offsetBytes.toNat⟩ with
       | .error k => .error k
@@ -1372,6 +1377,12 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
       .error .unsupported
     else
       execMemReplace m (.option inner) p (.optionVal none)
+  | .optionTake inner, [(.ref .mut (.adtEnum l vs), .ptr p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy (.adtEnum l vs) ||
+        (layoutOfTyV2 (.option inner)).isSome then
+      .error .unsupported
+    else
+      execMemReplace m (.adtEnum l vs) p (.adtVal 0 (.tuple []))
   -- `<Result<ok, err> as Try>::branch` (`library/core/src/result.rs:2177-2182`,
   -- `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
   -- "Ok(v) => ControlFlow::Continue(v), Err(e) => ControlFlow::Break(Err(e))".
@@ -1836,14 +1847,14 @@ noncomputable def execCoreContractOpOutcome (m : MemoryState) (op : CoreCallOp)
         else
           .ok v m
       | none => .panicked
-  | .optionUnwrap (.nonZero w s), [(.adtEnum _ vs, .adtVal i p)] =>
-    if !adtOptionShapeV2 (.nonZero w s) vs ||
-        !MirTy.beq (.nonZero w s) dstTy then
+  | .optionUnwrap inner, [(.adtEnum _ vs, .adtVal i p)] =>
+    if !adtOptionShapeV2 inner vs || !MirTy.beq inner dstTy ||
+        (layoutOfTyV2 (.option inner)).isSome then
       .fault .unsupported
     else
       match i, p with
       | 1, .tuple [v] =>
-        if !checkValV2 v (.nonZero w s) then
+        if !tryPayloadValidV2 m inner v || !checkValV2 v inner then
           .fault .undefined
         else
           .ok v m
@@ -1973,6 +1984,22 @@ noncomputable def execCoreContractOpWithVTablesOutcome
             else
               .ok v m
           | none => .panicked
+      | [(.adtEnum _ vs, .adtVal i p)] =>
+        if !adtOptionShapeV2 inner vs || !MirTy.beq inner dstTy ||
+            (layoutOfTyV2 (.option inner)).isSome then
+          .fault .unsupported
+        else
+          match i, p with
+          | 1, .tuple [v] =>
+            if !refsValidInMemWithVTables vtables m inner v ||
+                !spansPairwiseDisjoint
+                  (valueAccessSpansWithVTables vtables m inner v) ||
+                !checkValV2 v inner then
+              .fault .undefined
+            else
+              .ok v m
+          | 0, .tuple [] => .panicked
+          | _, _ => .fault .undefined
       | _ => .fault .unsupported
   | .tryBranchOption inner =>
     if !tyHasDynV2 inner then

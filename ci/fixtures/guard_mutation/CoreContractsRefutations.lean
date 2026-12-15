@@ -1300,4 +1300,72 @@ theorem refute_core_fmt_write_str_guards :
     execFmtWriteStrOutcome mem okArgs fmtResTy 2 = .panicked :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Guards `core_adt_option_zst_dangling_is_none`, `core_adt_option_take_shape`,
+`core_adt_option_take_dst`, `core_adt_option_take_no_mir_option_layout`,
+`core_adt_option_unwrap_shape`, `core_adt_option_unwrap_no_mir_option_layout`,
+`core_adt_option_unwrap_payload_valid`, `core_adt_option_unwrap_check_val`,
+`core_adt_option_unwrap_none_panics`, and
+`core_adt_option_unwrap_vtable_refs_valid`. -/
+theorem refute_core_adt_option_complete :
+    let nzTy : MirTy := .nonZero .i32 false
+    let nzOptTy : MirTy :=
+      .adtEnum ⟨901, 4, 2, .isize, true, [0, 1], 0, .i32, false, 0, 4294967295,
+        .niche 1 0 0 0⟩
+        [.struct_ ⟨902, 4, 2, []⟩ [], .struct_ ⟨903, 4, 2, [0]⟩ [nzTy]]
+    let refU8Ty : MirTy := .ref .shared u8Ty
+    let refOptTy : MirTy :=
+      .adtEnum ⟨904, 8, 3, .isize, true, [0, 1], 0, .i64, false, 0, 1, .direct⟩
+        [.struct_ ⟨905, 8, 3, []⟩ [], .struct_ ⟨906, 8, 3, [0]⟩ [refU8Ty]]
+    let dynRefTy : MirTy := .ref .shared (.dynTrait 1)
+    let dynOptTy : MirTy :=
+      .adtEnum ⟨907, 16, 3, .isize, true, [0, 1], 0, .i64, false, 0, 1, .direct⟩
+        [.struct_ ⟨908, 16, 3, []⟩ [], .struct_ ⟨909, 16, 3, [0]⟩ [dynRefTy]]
+    let tryOptU8Mem : MemoryState := {
+      allocations := [dcAlloc 1 0 (tryOptTy tryU8Ty) (.adtVal 1 (.tuple [tryU8 7]))]
+      nextAllocId := 2
+    }
+    execCoreContractOp MemoryState.empty (.optionIsNone .never)
+      [(.ref .shared tryOptResidualTy, .ptr ⟨none, 1, .isize⟩)] .bool =
+      .ok (.bool true, MemoryState.empty) ∧
+    execCoreContractOp MemoryState.empty (.optionIsSome .never)
+      [(.ref .shared tryOptResidualTy, .ptr ⟨none, 1, .isize⟩)] .bool =
+      .ok (.bool false, MemoryState.empty) ∧
+    (match execCoreContractOp seOptMem (.optionTake seETy)
+        [(.ref .mut seOptTy, .ptr ⟨some 1, 0, .isize⟩)] seOptTy with
+     | .ok (.adtVal 1 (.tuple [.adtVal 1 (.tuple [sv])]), m') =>
+       match loadAdtRefVariantV2 m' .shared seOptTy ⟨some 1, 0, .isize⟩ with
+       | .ok 0 => Nat.beq (match sv with | .scalar s => s.bits.toNat | _ => 99) 4
+       | _ => false
+     | _ => false) = true ∧
+    execCoreContractOp seOptMem (.optionTake nzTy)
+      [(.ref .mut seOptTy, .ptr ⟨some 1, 0, .isize⟩)] seOptTy =
+      .error .unsupported ∧
+    execCoreContractOp seOptMem (.optionTake seETy)
+      [(.ref .mut seOptTy, .ptr ⟨some 1, 0, .isize⟩)] .unit =
+      .error .unsupported ∧
+    execCoreContractOp tryOptU8Mem (.optionTake tryU8Ty)
+      [(.ref .mut (tryOptTy tryU8Ty), .ptr ⟨some 1, 0, .isize⟩)]
+      (tryOptTy tryU8Ty) = .error .unsupported ∧
+    execCoreContractOpOutcome MemoryState.empty (.optionUnwrap seETy)
+      [(seOptTy, .adtVal 1 (.tuple [.adtVal 1 (.tuple [seU16 4])]))] seETy =
+      .ok (.adtVal 1 (.tuple [seU16 4])) MemoryState.empty ∧
+    execCoreContractOpOutcome MemoryState.empty (.optionUnwrap seETy)
+      [(seOptTy, .adtVal 0 (.tuple []))] seETy = .panicked ∧
+    execCoreContractOpOutcome MemoryState.empty (.optionUnwrap nzTy)
+      [(seOptTy, .adtVal 0 (.tuple []))] nzTy = .fault .unsupported ∧
+    execCoreContractOpOutcome MemoryState.empty (.optionUnwrap tryU8Ty)
+      [(tryOptTy tryU8Ty, .adtVal 1 (.tuple [tryU8 7]))] tryU8Ty =
+      .fault .unsupported ∧
+    execCoreContractOpOutcome MemoryState.empty (.optionUnwrap refU8Ty)
+      [(refOptTy, .adtVal 1 (.tuple [.ptr ⟨some 99, 0, .isize⟩]))] refU8Ty =
+      .fault .undefined ∧
+    execCoreContractOpOutcome MemoryState.empty (.optionUnwrap nzTy)
+      [(nzOptTy, .adtVal 1 (.tuple [.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩]))]
+      nzTy = .fault .undefined ∧
+    execCoreContractOpWithVTablesOutcome [] MemoryState.empty
+      (.optionUnwrap dynRefTy)
+      [(dynOptTy, .adtVal 1 (.tuple [.dynPtr ⟨none, 8, .isize⟩ 0]))] dynRefTy =
+      .fault .undefined :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 end GuardMutation

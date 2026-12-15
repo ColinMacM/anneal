@@ -1036,3 +1036,125 @@ fixture_module = "StepCoreDispatchRefutations"
 theorem_name = "refute_step_v2_simd_core_call_guards"
 sanity_module = "StepCoreDispatchSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_tb_adt_option_is_some_reborrows_tag"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "execCoreCallTb runs a transient FnEntry reborrow and TB read access on payload-enum Option::{is_some,is_none}"
+anchor = """
+        runSlice .shared inMut optTy (.ptr p) t0 fun st1 selfTag =>
+          let stReadRes : Except FaultKind StateTb :=
+            if Nat.beq lay.size 0 then .ok st1
+            else
+              tbAccessMem st1 p.allocId (tbExtractPtrTag? selfTag)
+                p.offsetBytes.toNat lay.size .read
+          match stReadRes with
+          | .error k => (.fault k, .none, st1)
+          | .ok st2 =>
+            match execCoreCallOpWithMemOutcome st2.mem op args dstTy with
+            | .fault k => (.fault k, .none, st2)
+            | .panicked => (.panicked, .none, st2)
+            | .ok resVal mem2 => (.ok resVal mem2, .none, { st2 with mem := mem2 })"""
+replacement = """
+        execPure .none"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_tb_adt_option_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_tb_adt_option_take_writes_tb_access"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "execCoreCallTb enforces Tree Borrows write access on payload-enum Option::take"
+anchor = """
+          let stWriteRes : Except FaultKind StateTb :=
+            if Nat.beq lay.size 0 then .ok st1
+            else
+              tbAccessMem st1 (Option.some aid) (tbExtractPtrTag? selfTag)
+                p.offsetBytes.toNat lay.size .write"""
+replacement = """
+          let stWriteRes : Except FaultKind StateTb := .ok st1"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_tb_adt_option_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_tb_adt_option_take_no_ref"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "execCoreCallTb fails closed on payload-enum Option::take over reference/heap-handle payloads"
+anchor = """
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy optTy ||
+        (layoutOfTyV2 (.option inner)).isSome || tyHasRefV2 optTy then"""
+replacement = """
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy optTy ||
+        (layoutOfTyV2 (.option inner)).isSome || false then"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_tb_adt_option_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_tb_adt_option_unwrap_preserves_tag"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "tbUnwrapAdtOptionTag extracts inner provenance tag from payload-enum Option::Some(v) tags"
+anchor = """
+noncomputable def tbUnwrapAdtOptionTag (inner : MirTy) (t0 : TbTagVal) :
+    Except FaultKind TbTagVal :=
+  match t0 with
+  | .some (.seq [tv]) => .ok tv
+  | _ => if tyHasRefV2 inner || tyHasRawPtrTb inner then .error .unsupported else .ok .none"""
+replacement = """
+noncomputable def tbUnwrapAdtOptionTag (inner : MirTy) (t0 : TbTagVal) :
+    Except FaultKind TbTagVal :=
+  match t0 with
+  | .some (.seq [_]) => .ok .none
+  | _ => if tyHasRefV2 inner || tyHasRawPtrTb inner then .error .unsupported else .ok .none"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_tb_adt_option_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_tb_adt_option_unwrap_malformed_tag_unsupported"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "tbUnwrapAdtOptionTag fails closed .unsupported on malformed tags when inner carries references or raw pointers"
+anchor = """
+noncomputable def tbUnwrapAdtOptionTag (inner : MirTy) (t0 : TbTagVal) :
+    Except FaultKind TbTagVal :=
+  match t0 with
+  | .some (.seq [tv]) => .ok tv
+  | _ => if tyHasRefV2 inner || tyHasRawPtrTb inner then .error .unsupported else .ok .none"""
+replacement = """
+noncomputable def tbUnwrapAdtOptionTag (inner : MirTy) (t0 : TbTagVal) :
+    Except FaultKind TbTagVal :=
+  match t0 with
+  | .some (.seq [tv]) => .ok tv
+  | _ => .ok .none"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_tb_adt_option_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_tb_adt_option_unwrap_reborrows_ref"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "execCoreCallTb reborrows unwrapped payload-enum Option::Some(&T) references under Tree Borrows"
+anchor = """
+      match tbUnwrapAdtOptionTag inner t0 with
+      | .error k => (.fault k, .none, st)
+      | .ok innerTag => reborrowRes st resVal mem2 innerTag"""
+replacement = """
+      match tbUnwrapAdtOptionTag inner t0 with
+      | .error k => (.fault k, .none, st)
+      | .ok innerTag => (.ok resVal mem2, innerTag, { st with mem := mem2 })"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_tb_adt_option_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false

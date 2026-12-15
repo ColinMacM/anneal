@@ -666,4 +666,105 @@ theorem refute_step_v2_simd_core_call_guards :
     execCoreCallOp MemoryState.empty (.simdToArray simdTy)
       [(simdTy, v4)] (.array u32Ty 3) = .error .unsupported :=
   ⟨rfl, rfl, rfl⟩
+
+/-- Guards `step_v2_tb_adt_option_is_some_reborrows_tag`,
+`step_v2_tb_adt_option_take_writes_tb_access`,
+`step_v2_tb_adt_option_take_no_ref`,
+`step_v2_tb_adt_option_unwrap_preserves_tag`,
+`step_v2_tb_adt_option_unwrap_malformed_tag_unsupported`, and
+`step_v2_tb_adt_option_unwrap_reborrows_ref`: Profile v3 Tree Borrows
+`execCoreCallTb` reborrows `&Option<T>` on `is_some`/`is_none`, enforces TB
+write access and ref-free gating on `Option::take`, and preserves/validates
+provenance tags and reborrows references on `Option::unwrap` for payload-enum
+`Option<T>`. -/
+theorem refute_step_v2_tb_adt_option_guards :
+    let u8Ty : MirTy := .int .i8 false
+    let nzTy : MirTy := .nonZero .i32 false
+    let optNzTy : MirTy :=
+      .adtEnum ⟨950, 4, 2, .isize, true, [0, 1], 0, .i32, false, 0, 4294967295,
+        .niche 1 0 0 0⟩
+        [.struct_ ⟨951, 4, 2, []⟩ [], .struct_ ⟨952, 4, 2, [0]⟩ [nzTy]]
+    let boxWrapTy : MirTy := .struct_ ⟨953, 8, 3, [0]⟩ [.box u8Ty]
+    let optBoxWrapTy : MirTy :=
+      .adtEnum ⟨954, 16, 3, .isize, true, [0, 1], 0, .i64, false, 0, 1, .direct⟩
+        [.struct_ ⟨955, 16, 3, []⟩ [], .struct_ ⟨956, 16, 3, [8]⟩ [boxWrapTy]]
+    let rawMutU8 : MirTy := .rawPtr .mut u8Ty
+    let optRawTy : MirTy :=
+      .adtEnum ⟨957, 8, 3, .isize, true, [0, 1], 0, .i64, false, 0, 1, .direct⟩
+        [.struct_ ⟨958, 8, 3, []⟩ [], .struct_ ⟨959, 8, 3, [0]⟩ [rawMutU8]]
+    let refU8 : MirTy := .ref .shared u8Ty
+    let optRefTy : MirTy :=
+      .adtEnum ⟨960, 8, 3, .isize, true, [0, 1], 0, .i64, false, 0, 1, .direct⟩
+        [.struct_ ⟨961, 8, 3, []⟩ [], .struct_ ⟨962, 8, 3, [0]⟩ [refU8]]
+    let nzAlloc : Allocation :=
+      { allocId := 1, alignLog2 := 2, mutability := .mut,
+        bytes := [.init 7 none, .init 0 none, .init 0 none, .init 0 none],
+        live := true }
+    let nzMem : MemoryState := { nextAllocId := 2, allocations := [nzAlloc] }
+    let tbInit := miriInitAllocTree { frames := [], allocTrees := [] } 1 1 4
+    let stNz : StateTb :=
+      { frames := [], nextFrameId := 2, nextTag := 2, tbState := tbInit,
+        memTags := [], allocRootTags := [(1, 1)], callerMem := ⟨[nzAlloc]⟩,
+        mem := nzMem }
+    let stNzFrozen : StateTb :=
+      match miriReborrowTagRanged nzMem tbInit Option.none 1 2 1 .shared false
+          .default_ false { isFreeze := true } 0 4 with
+      | .ok (tb2, _) => { stNz with nextTag := 3, tbState := tb2 }
+      | .err _ _ => stNz
+    let boxAllocBytes : List AllocByte :=
+      match encodeValV2 profileV2TargetEndian optBoxWrapTy (.adtVal 0 (.tuple [])) with
+      | .ok bs => bs
+      | .error _ => List.replicate 16 (.init 0 none)
+    let boxAlloc : Allocation :=
+      { allocId := 1, alignLog2 := 3, mutability := .mut,
+        bytes := boxAllocBytes, live := true }
+    let boxMem : MemoryState := { nextAllocId := 2, allocations := [boxAlloc] }
+    let tbBox := miriInitAllocTree { frames := [], allocTrees := [] } 1 1 16
+    let stBox : StateTb :=
+      { frames := [], nextFrameId := 2, nextTag := 2, tbState := tbBox,
+        memTags := [], allocRootTags := [(1, 1)], callerMem := ⟨[boxAlloc]⟩,
+        mem := boxMem }
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true }
+        stNz (.optionIsSome nzTy)
+        [(.ref .shared optNzTy, .ptr ⟨some 1, 0, .isize⟩)]
+        [.ptrTag (some 1)] .bool with
+     | (.ok (.bool true) _, .none, _) => true
+     | _ => false) = true ∧
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true }
+        stNz (.optionIsSome nzTy)
+        [(.ref .shared optNzTy, .ptr ⟨some 1, 0, .isize⟩)]
+        [.ptrTag none] .bool with
+     | (.fault .undefined, _, _) => true
+     | _ => false) = true ∧
+    (match execCoreCallTb { implicitWrites := false } 0 { isFreeze := true }
+        stNzFrozen (.optionTake nzTy)
+        [(.ref .mut optNzTy, .ptr ⟨some 1, 0, .isize⟩)]
+        [.ptrTag (some 2)] optNzTy with
+     | (.fault .undefined, _, _) => true
+     | _ => false) = true ∧
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true }
+        stBox (.optionTake boxWrapTy)
+        [(.ref .mut optBoxWrapTy, .ptr ⟨some 1, 0, .isize⟩)]
+        [.ptrTag (some 1)] optBoxWrapTy with
+     | (.fault .unsupported, _, _) => true
+     | _ => false) = true ∧
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true }
+        tbTwoAllocState (.optionUnwrap rawMutU8)
+        [(optRawTy, .adtVal 1 (.tuple [.ptr ⟨some 1, 0, .isize⟩]))]
+        [.some (.seq [.ptrTag (some 1)])] rawMutU8 with
+     | (.ok (.ptr _) _, .ptrTag (some 1), _) => true
+     | _ => false) = true ∧
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true }
+        tbTwoAllocState (.optionUnwrap rawMutU8)
+        [(optRawTy, .adtVal 1 (.tuple [.ptr ⟨some 1, 0, .isize⟩]))]
+        [.none] rawMutU8 with
+     | (.fault .unsupported, _, _) => true
+     | _ => false) = true ∧
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true }
+        tbTwoAllocState (.optionUnwrap refU8)
+        [(optRefTy, .adtVal 1 (.tuple [.ptr ⟨some 1, 0, .isize⟩]))]
+        [.some (.seq [.ptrTag none])] refU8 with
+     | (.fault .undefined, _, _) => true
+     | _ => false) = true :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 end GuardMutation

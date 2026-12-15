@@ -1576,6 +1576,15 @@ noncomputable def tbUnwrap2Tag (inner : MirTy) (t0 : TbTagVal) :
   | .seq [.seq [tv]] => .ok tv
   | _ => if tyHasRefV2 inner || tyHasRawPtrTb inner then .error .unsupported else .ok .none
 
+/-- Extract inner provenance tag from a payload-enum `Option::Some(v)` tag
+(`.some (.seq [tv])`), failing closed if `inner` carries references or raw
+pointers and the wrapper tag is malformed. -/
+noncomputable def tbUnwrapAdtOptionTag (inner : MirTy) (t0 : TbTagVal) :
+    Except FaultKind TbTagVal :=
+  match t0 with
+  | .some (.seq [tv]) => .ok tv
+  | _ => if tyHasRefV2 inner || tyHasRawPtrTb inner then .error .unsupported else .ok .none
+
 /-- Execute `CoreCallOp` with Tree Borrows tag propagation and reborrowing,
 running a transient `FnEntry` retag over the full input slice for slice core
 calls, delegating core value/memory semantics to `execCoreCallOpWithMemOutcome`,
@@ -1721,6 +1730,65 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
               let cleared := tbClearMemTagsRange aid p.offsetBytes.toNat lay.size st1.memTags
               let tags2 := tbRecordValTags aid p.offsetBytes.toNat ty srcVal tSrc cleared
               (.ok oldVal mem2, oldTv, { st1 with mem := mem2, memTags := tags2 })
+  | .optionIsSome inner, [(.ref inMut (.adtEnum l vs), .ptr p)], t0 :: _
+  | .optionIsNone inner, [(.ref inMut (.adtEnum l vs), .ptr p)], t0 :: _ =>
+    let optTy : MirTy := .adtEnum l vs
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy .bool then
+      (.fault .unsupported, .none, st)
+    else
+      match layoutOfTyV2 optTy with
+      | Option.none => (.fault .unsupported, .none, st)
+      | Option.some lay =>
+        runSlice .shared inMut optTy (.ptr p) t0 fun st1 selfTag =>
+          let stReadRes : Except FaultKind StateTb :=
+            if Nat.beq lay.size 0 then .ok st1
+            else
+              tbAccessMem st1 p.allocId (tbExtractPtrTag? selfTag)
+                p.offsetBytes.toNat lay.size .read
+          match stReadRes with
+          | .error k => (.fault k, .none, st1)
+          | .ok st2 =>
+            match execCoreCallOpWithMemOutcome st2.mem op args dstTy with
+            | .fault k => (.fault k, .none, st2)
+            | .panicked => (.panicked, .none, st2)
+            | .ok resVal mem2 => (.ok resVal mem2, .none, { st2 with mem := mem2 })
+  | .optionTake inner, [(.ref .mut (.adtEnum l vs), .ptr p)], t0 :: _ =>
+    let optTy : MirTy := .adtEnum l vs
+    if !adtOptionShapeV2 inner vs || !MirTy.beq dstTy optTy ||
+        (layoutOfTyV2 (.option inner)).isSome || tyHasRefV2 optTy then
+      (.fault .unsupported, .none, st)
+    else
+      match layoutOfTyV2 optTy, p.allocId with
+      | Option.none, _ => (.fault .unsupported, .none, st)
+      | Option.some _, Option.none => execPure .none
+      | Option.some lay, Option.some aid =>
+        runSlice .mut .mut optTy (.ptr p) t0 fun st1 selfTag =>
+          let stWriteRes : Except FaultKind StateTb :=
+            if Nat.beq lay.size 0 then .ok st1
+            else
+              tbAccessMem st1 (Option.some aid) (tbExtractPtrTag? selfTag)
+                p.offsetBytes.toNat lay.size .write
+          match stWriteRes with
+          | .error k => (.fault k, .none, st1)
+          | .ok st2 =>
+            match execMemReplace st2.mem optTy p (.adtVal 0 (.tuple [])) with
+            | .error k => (.fault k, .none, st2)
+            | .ok (oldVal, mem2) =>
+              if !tbCheckMemProvOk st2.mem aid p.offsetBytes.toNat lay.size optTy oldVal then
+                (.fault .unsupported, .none, st2)
+              else
+                let oldTv := tbReadValTags aid p.offsetBytes.toNat optTy oldVal st2.memTags
+                let cleared := tbClearMemTagsRange aid p.offsetBytes.toNat lay.size st2.memTags
+                let tags2 := tbRecordValTags aid p.offsetBytes.toNat optTy (.adtVal 0 (.tuple [])) .none cleared
+                (.ok oldVal mem2, oldTv, { st2 with mem := mem2, memTags := tags2 })
+  | .optionUnwrap inner, [(.adtEnum _ _, .adtVal _ _)], t0 :: _ =>
+    match execCoreCallOpWithVTablesOutcome vtables st.mem op args dstTy with
+    | .fault k => (.fault k, .none, st)
+    | .panicked => (.panicked, .none, st)
+    | .ok resVal mem2 =>
+      match tbUnwrapAdtOptionTag inner t0 with
+      | .error k => (.fault k, .none, st)
+      | .ok innerTag => reborrowRes st resVal mem2 innerTag
   | .ptrCopyNonoverlapping _ elem,
       [(.rawPtr _ _, .ptr srcPtr), (.rawPtr .mut _, .ptr dstPtr),
        (.int .isize false, .scalar countSv)], tSrc :: tDst :: _ =>
