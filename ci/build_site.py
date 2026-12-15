@@ -54,6 +54,7 @@ USER_SKILLS: tuple[tuple[str, str], ...] = (
     ("spec-authoring", "trusted/cargo-anneal/assets/skills/spec-authoring/SKILL.md"),
     ("proof-scaling", "trusted/cargo-anneal/assets/skills/proof-scaling/SKILL.md"),
     ("boundary-audit", "trusted/cargo-anneal/assets/skills/boundary-audit/SKILL.md"),
+    ("report-upstream", "trusted/cargo-anneal/assets/skills/report-upstream/SKILL.md"),
 )
 
 CORE_DOCS: tuple[tuple[str, str, str], ...] = (

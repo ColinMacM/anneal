@@ -19,9 +19,14 @@ by default (`linux_bwrap` or `linux_landlock_seccomp`, recorded in
 Run the verifier in an isolated environment for untrusted Rust inputs or build
 scripts, on non-Linux hosts, or when passing `--allow-unsandboxed-elaboration`.
 
+Never emit silent telemetry or send external reports autonomously unless
+configured per **`report-upstream`** (`cargo anneal skill report-upstream`);
+use `report-upstream` only after the user's primary task finishes, and always
+route security or soundness findings to **`boundary-audit`**.
+
 ## Companion skills
 
-`cargo-anneal` bundles three companion skills; run `cargo anneal skill list` to
+`cargo-anneal` bundles four companion skills; run `cargo anneal skill list` to
 list every bundled topic.
 
 - Authoring, translating, or auditing specifications (`Spec.lean` / `Spec.*`,
@@ -32,6 +37,9 @@ list every bundled topic.
   (`cargo anneal skill proof-scaling`).
 - Pre-ship boundary audit: **`boundary-audit`**
   (`cargo anneal skill boundary-audit`).
+- Drafting sanitized, user-approved upstream reports when a skill's end-of-task
+  signal fires (never mid-task, never for security or soundness defects): use
+  **`report-upstream`** (`cargo anneal skill report-upstream`).
 
 ## Run the project's verification
 
@@ -305,3 +313,17 @@ Before shipping after exit `0`, run `cargo anneal skill boundary-audit` for
 the alpha baseline, or Miri mismatch / suspect `unsafe` pass. Skip while
 iterating or on `mir_profile_version = 1` safe defaults. Fresh auditor;
 drafts bug reports only after confirmation and approval.
+
+## Optional end-of-task reporting hooks
+
+Stay silent during verification and on clean runs. Only **after** the user's
+primary task finishes (or halts on a blocking failure), if an objective
+trigger below fired, consult **`report-upstream`**
+(`cargo anneal skill report-upstream`) using the matching slot (never report
+Lean elaboration timeouts here—follow **`proof-scaling`** first):
+
+| Signal Type | Trigger Condition (End-of-Task Only) | Payload Mode | Target Surface / Template | Escalate to `boundary-audit` If |
+| :--- | :--- | :--- | :--- | :--- |
+| `cli_unmapped_diagnostic` | `cargo anneal` exited non-zero (`status` in `unsupported`, `tool_failed`, or `compiler_failed`) with `hint` omitted in Receipt v3 JSON, OR a required receipt or diagnostic field was absent from `--format json` and forced scraping stderr or artifacts. | `structured+synthetic` | `issue: anneal_usability_and_perf.yml` / `anneal-perf-sidecar-v1` | Failure masks missing `taint_reasons`, sandbox bypass, receipt digest mismatch, or false `exit 0` (`3c`/`3f`). |
+| `pipeline_cache_or_capture_perf` | `--timing-sidecar-out` recorded `phases_ms.capture > 15000`, `phases_ms.audit > 15000`, or `phases_ms.nanoda > 10000`, OR `cache_hits.sysroot_consts == false` / `cache_hits.init_primitives == false` on a warm repeat run with unchanged toolchain and flags. | `closed-vocabulary-only` | `issue: anneal_usability_and_perf.yml` / `anneal-perf-sidecar-v1` | Cache hit serves stale or corrupted `.olean` or skips audit checks (`3c`/`3f`). |
+| `mir_coverage_refusal` | `cargo anneal verify` halted with `status == "unsupported"` during `phase == "capture"` on a Rust construct outside documented alpha support, blocking the user's real target. | `closed-vocabulary-only` | `discussion: agent-reports` / `anneal-mir-refusal-v1` | Construct is documented as supported (false refusal `3d`) or capture mis-translates it (`3b`). |

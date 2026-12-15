@@ -23,6 +23,7 @@ rules and the [task routing table](#task-routing) below.
 | [`boundary-audit`](boundary-audit/SKILL.md) | Repository-owned | Conditional pre-ship blind boundary audit, TCB calibration, three-bucket triage, and HITL Anneal defect reporting |
 | [`change-review`](change-review/SKILL.md) | Repository-owned | Local and hosted review workflow, risk sizing, pipelining, and receipts ([maintainer contract](../docs/review-policy-design.md)) |
 | [`proof-scaling`](proof-scaling/SKILL.md) | Repository-owned | Lean proof scaling, representation shifts, bundled `Anneal.*` libraries, Pass-1 `TrustedBoundary` rules, and cliff escape |
+| [`report-upstream`](report-upstream/SKILL.md) | Repository-owned | Content-agnostic end-of-task upstream reporting protocol, env-var consent gating, deterministic leak/obfuscation checks, non-git staging, and browser handoff ([maintainer contract](../docs/report-upstream-design.md)) |
 | [`source-control`](source-control/SKILL.md) | Repository-owned | Adapted from [`google/zerocopy`'s Contributing Guide](https://github.com/google/zerocopy/discussions/1318); commits, worker quarantine, publication, and stacks |
 | [`spec-authoring`](spec-authoring/SKILL.md) | Repository-owned | Body-last spec archaeology, total-logic defaults, anti-echo, `[A4]` pre-proof sanity, and `Spec` isolation |
 | [`trust-review`](trust-review/SKILL.md) | Repository-owned | Derived from [`META_PRINCIPLES.md`](../META_PRINCIPLES.md), [`PRINCIPLES.md`](../PRINCIPLES.md), [`THREAT_MODEL.md`](../THREAT_MODEL.md), and [`docs/trust-model.md`](../docs/trust-model.md) |
@@ -35,9 +36,9 @@ digests for vendored `joshlf/skills` packages are recorded in
 and [`google/zerocopy`'s
 `skills/vendor-lock.json`](https://github.com/google/zerocopy/blob/main/skills/vendor-lock.json).
 
-`cargo anneal skill spec-authoring`, `cargo anneal skill proof-scaling`, and
-`cargo anneal skill boundary-audit` print copies of these companion skills
-bundled in
+`cargo anneal skill spec-authoring`, `cargo anneal skill proof-scaling`,
+`cargo anneal skill boundary-audit`, and `cargo anneal skill report-upstream`
+print copies of these companion skills bundled in
 [`../trusted/cargo-anneal/assets/skills/`](../trusted/cargo-anneal/assets/skills/)
 so the published crate stays self-contained. When editing any of them, copy its
 `SKILL.md` over the bundled file; `cargo test -p cargo-anneal` fails while they
@@ -62,6 +63,7 @@ spans below are relative to the repository root.
 | Coordinating multi-agent conceptual model refinement across theories, designs, schemas, or instructions | [`swarm-model-refinement`](https://github.com/google/zerocopy/blob/main/skills/swarm-model-refinement/SKILL.md), [`model-refinement`](https://github.com/google/zerocopy/blob/main/skills/model-refinement/SKILL.md) |
 | Creating, revising, evaluating, or retiring agent skills or maintainer guidance | [`skill-authorship`](https://github.com/google/zerocopy/blob/main/skills/skill-authorship/SKILL.md), [`model-refinement`](https://github.com/google/zerocopy/blob/main/skills/model-refinement/SKILL.md) |
 | Verifying Rust, authoring specs, scaling Lean proofs, or auditing verified boundaries | [`cargo-anneal`](../trusted/cargo-anneal/skills/cargo-anneal/SKILL.md), [`spec-authoring`](spec-authoring/SKILL.md), [`proof-scaling`](proof-scaling/SKILL.md), [`boundary-audit`](boundary-audit/SKILL.md) |
+| Preparing privacy-scrubbed end-of-task upstream reports (non-security) | [`report-upstream`](report-upstream/SKILL.md) |
 | Leading ambiguous efforts, recovering requirements, evaluating architecture, or recovering context | [`tech-lead`](https://github.com/google/zerocopy/blob/main/skills/tech-lead/SKILL.md), plus writing skills |
 | Multi-round research on Rust/`rustc`/Lean 4 or harvesting findings into the reference corpus (with user approval) | [`reference-research`](https://github.com/google/zerocopy/blob/reference/skills/reference-research/SKILL.md) (`google/zerocopy` `reference` branch; see [Technical reference corpus](#technical-reference-corpus)) |
 

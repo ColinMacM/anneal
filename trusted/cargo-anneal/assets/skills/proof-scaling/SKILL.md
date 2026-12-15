@@ -266,3 +266,16 @@ the same goal across **2 focused turns** without shrinking the remaining goal:
 4. Once `Expected.claim` elaborates cleanly without `--allow-sorry-in-proof`,
    return to **`cargo-anneal`** to capture and report the final untainted
    Receipt v3.
+
+## Optional end-of-task reporting hooks
+
+Stay silent during proof iteration and on clean runs. Only **after** the
+user's primary task finishes (or halts at Step 5 Tabu bailout), if an
+objective trigger below still holds, consult **`report-upstream`**
+(`cargo anneal skill report-upstream`) using the matching slot:
+
+| Signal Type | Trigger Condition (End-of-Task Only) | Payload Mode | Target Surface / Template | Escalate to `boundary-audit` If |
+| :--- | :--- | :--- | :--- | :--- |
+| `lean_proof_perf_cliff` | After applying applicable Step-3 antidotes (`Anneal.*` bundled modules, abstract moduli, flat entry locals, targeted `Init.*`), the final proof still fails with `reason` in `heartbeat_limit_exceeded` / `recursion_depth_exceeded` or OOM (`exit 137`), OR final `phases_ms.elaborate > 60000`, OR Step-5 Tabu bailout triggered (`> 15:1` Lean-to-Rust LOC or 2 non-shrinking turns). | `structured+synthetic` | `issue: anneal_usability_and_perf.yml` / `anneal-perf-sidecar-v1` | Workaround weakens `Spec.*`, needs `--allow-sorry-in-proof` or `--allow-unpinned-lean`, or exposes a Lean 4 kernel bug/ICE. |
+| `theory_discoverability_or_bundle_gap` | You spent `>= 3` proof turns re-proving a helper manually before discovering an equivalent lemma already existed in bundled `Anneal.*` (`share/anneal/theory/bundle-manifest.json`) OR existed in unbundled `Anneal.*` sources. | `closed-vocabulary-only` | `discussion: agent-reports` / `anneal-discoverability-v1` | Bundled skill prose contradicts Rust Reference or Anneal soundness rules (`3e`). |
+| `theory_lemma_candidate` | You authored `>= 2` domain-free `private lemma`/`theorem` helpers (or `1` helper `>= 15` LOC) whose types reference only `Init.*`, `Trusted.*`, and `Anneal.*` (zero user `Spec.*`/`Captured.*` symbols after abstracting concrete constants), confirmed absent from `share/anneal/theory/bundle-manifest.json`. | `clean-room-synthetic` | `discussion: agent-reports` | Statement reveals a contradiction or unsoundness in `Trusted.*` semantics (`3a`/`3b`). |

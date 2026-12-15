@@ -90,6 +90,9 @@ fn bundled_skill_is_discoverable_and_matches_the_source_file() {
         const BOUNDARY_AUDIT: &[u8] = include_bytes!(
             "../../../../trusted/cargo-anneal/assets/skills/boundary-audit/SKILL.md"
         );
+        const REPORT_UPSTREAM: &[u8] = include_bytes!(
+            "../../../../trusted/cargo-anneal/assets/skills/report-upstream/SKILL.md"
+        );
         for (topic, canonical) in [
             (
                 "cargo-anneal",
@@ -98,6 +101,7 @@ fn bundled_skill_is_discoverable_and_matches_the_source_file() {
             ("spec-authoring", SPEC_AUTHORING),
             ("proof-scaling", PROOF_SCALING),
             ("boundary-audit", BOUNDARY_AUDIT),
+            ("report-upstream", REPORT_UPSTREAM),
         ] {
             let output = command(route, project.path())
                 .args(["skill", topic])
@@ -111,7 +115,9 @@ fn bundled_skill_is_discoverable_and_matches_the_source_file() {
             .args(["skill", "list"])
             .output()
             .unwrap_or_else(|error| panic!("launch {route:?}: {error}"));
-        for topic in ["cargo-anneal", "spec-authoring", "proof-scaling", "boundary-audit"] {
+        for topic in
+            ["cargo-anneal", "spec-authoring", "proof-scaling", "boundary-audit", "report-upstream"]
+        {
             assert_result(&output, 0, topic, "");
         }
         let output = command(route, project.path())
@@ -235,8 +241,8 @@ fn malformed_arguments_fail_through_direct_and_cargo_invocation() {
 fn help_subcommands_version_and_skill_routing_work() {
     let p = tempfile::tempdir().unwrap();
     let ver = format!("cargo-anneal {}\n", cargo_anneal::cli::PKG_VERSION);
-    let list = "Bundled skills (print one with `cargo anneal skill <TOPIC>`):\n  cargo-anneal    Verify Rust code with Anneal\n  spec-authoring  Author and audit Anneal specifications\n  proof-scaling   Scale Anneal Lean proofs\n  boundary-audit  Audit the boundary between an Anneal proof and the shipped crate\n";
-    let top = "Formally verify Rust programs in Lean 4|Usage: cargo anneal [OPTIONS] [COMMAND]|--color <WHEN>|-q, --quiet|-v, --verbose|init|skill|verify|inspect|shard-plan|Also accepts direct invocation as cargo-anneal <COMMAND>.";
+    let list = "Bundled skills (print one with `cargo anneal skill <TOPIC>`):\n  cargo-anneal    Verify Rust code with Anneal\n  spec-authoring  Author and audit Anneal specifications\n  proof-scaling   Scale Anneal Lean proofs\n  boundary-audit  Audit the boundary between an Anneal proof and the shipped crate\n  report-upstream Prepare user-approved upstream reports (`report-upstream`)\n";
+    let top = "Formally verify Rust programs in Lean 4|Usage: cargo anneal [OPTIONS] [COMMAND]|--color <WHEN>|-q, --quiet|-v, --verbose|init|skill|verify|inspect|shard-plan|report-upstream|Also accepts direct invocation as cargo-anneal <COMMAND>.";
     for route in [Route::Direct, Route::Cargo] {
         let run_ok = |args: &[&str]| {
             let out = command(route, p.path()).args(args).output().unwrap();
@@ -258,6 +264,7 @@ fn help_subcommands_version_and_skill_routing_work() {
             ("verify", "--max-inspector-output-bytes", "--child-timeout-secs"),
             ("inspect", "--max-receipt-bytes", "\n      --diff <BASE> <HEAD>"),
             ("shard-plan", "--write <PATH>", "--check <PATH>"),
+            ("report-upstream", "status", "handoff"),
         ] {
             for args in [[sub, "--help"], ["help", sub]] {
                 let s = run_ok(&args);

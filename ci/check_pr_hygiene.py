@@ -3208,6 +3208,7 @@ SKILL_HYGIENE_SCOPE2_SKILLS: frozenset[str] = frozenset({
     "spec-authoring",
     "proof-scaling",
     "boundary-audit",
+    "report-upstream",
 })
 # Generic public-sink lexicon and leak patterns aligned with
 # `ci/pr_preflight.py::PUBLIC_LEAK_PATTERNS`. Organization- or host-specific

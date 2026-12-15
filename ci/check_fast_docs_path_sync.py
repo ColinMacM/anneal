@@ -413,10 +413,13 @@ def _is_sanctioned_anneal_span(rel: str, line: str, start: int, end: int, kind: 
     if prefix.endswith((
         "share/",
         ".cache/",
+        ".local/state/",
         "$XDG_CACHE_HOME/",
         "${XDG_CACHE_HOME}/",
         "$XDG_CONFIG_HOME/",
         "${XDG_CONFIG_HOME}/",
+        "$XDG_STATE_HOME/",
+        "${XDG_STATE_HOME}/",
         "github.com/google/",
         "google.github.io/",
     )):

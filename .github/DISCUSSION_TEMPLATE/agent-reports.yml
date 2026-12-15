@@ -1,0 +1,107 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+# <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+# license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+# This file may not be copied, modified, or distributed except according to
+# those terms.
+
+title: "[agent-report] "
+labels:
+  - "agent-report"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **STOP — Security & Soundness Split:**
+        - **Anneal security vulnerability, sandbox containment/escape, or
+          unvetted soundness, audit-bypass, or correspondence hole:** report
+          privately at https://g.co/vulnz (see
+          https://github.com/google/anneal/security/policy); if unsure whether
+          a defect is embargoed or security-relevant, report privately first.
+        - **Upstream `rustc`, LLVM, or Lean 4 soundness/security bug:** report
+          privately to https://www.rust-lang.org/policies/security,
+          https://llvm.org/docs/Security.html, or `security@lean-fro.org`.
+        - Concrete CLI/diagnostic or pipeline/proof performance regressions
+          belong in GitHub Issues (`anneal_usability_and_perf.yml`). This
+          Discussion category collects reusable `Anneal.*` / `Trusted.*`
+          vocabulary candidates, library discoverability gaps, and MIR coverage
+          demand; maintainers can promote actionable threads via GitHub's
+          **Create issue from discussion** action.
+
+  - type: dropdown
+    id: signal_type
+    attributes:
+      label: Signal type
+      description: >-
+        Select the `<SIGNAL_CONTRACT>` category for this Discussion thread.
+      options:
+        - "theory_discoverability_or_bundle_gap"
+        - "theory_lemma_candidate"
+        - "spec_vocabulary_gap"
+        - "mir_coverage_refusal"
+    validations:
+      required: true
+
+  - type: input
+    id: version_and_target
+    attributes:
+      label: cargo-anneal version and target triple
+      placeholder: "cargo-anneal 0.2.0-alpha.17 / x86_64-unknown-linux-gnu"
+    validations:
+      required: true
+
+  - type: textarea
+    id: structured_payload
+    attributes:
+      label: Closed-vocabulary JSON payload (for discoverability / MIR refusal)
+      description: >-
+        Required for `theory_discoverability_or_bundle_gap`
+        (`anneal-discoverability-v1`) and `mir_coverage_refusal`
+        (`anneal-mir-refusal-v1`), verified by `cargo anneal report-upstream
+        check --mode closed-vocab --schema <SCHEMA_ID>`. Optional for Lean
+        vocabulary candidates.
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: candidate_or_notes
+    attributes:
+      label: Domain-free Lean 4 statement, proof sketch, or context (optional)
+      description: >-
+        Required for `theory_lemma_candidate` and `spec_vocabulary_gap`:
+        provide the generalized, domain-free Lean 4 statement referencing ONLY
+        `Init.*`, `Trusted.*`, and `Anneal.*` (zero user `Spec.*` or
+        `Captured.*` symbols), repetition count, estimated LOC saved, and
+        optional Pass-1 `TrustedBoundary` proof sketch. Include a visible
+        AI-assistance disclosure line if agent-drafted.
+      render: lean
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight_checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: >-
+            This does NOT disclose a security vulnerability, sandbox bypass,
+            `Trusted.*` soundness contradiction, or upstream `rustc`/LLVM/Lean
+            4 soundness bug.
+          required: true
+        - label: >-
+            For theory/discoverability signals, confirmed status against
+            installed `share/anneal/theory/bundle-manifest.json`.
+          required: true
+        - label: >-
+            Clean-room and privacy-scrubbed: zero proprietary identifiers,
+            `Spec.*`/`Captured.*` symbols, local paths, credentials, or
+            private/internal hostnames (`cargo anneal report-upstream check`
+            exited `0`).
+          required: true
+        - label: >-
+            If drafted with an AI agent, the title uses
+            `[agent-report][<signal_type>]` and the body includes a visible AI
+            authorship disclosure.
+          required: true

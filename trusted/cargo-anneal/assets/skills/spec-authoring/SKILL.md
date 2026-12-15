@@ -108,3 +108,15 @@ Keep specification edits cleanly isolated from proof edits:
 
 Once the spec passes Steps 1-4, hand off to **`proof-scaling`** to prove
 `Expected.claim`, or to **`cargo-anneal`** for single-command verification.
+
+## Optional end-of-task reporting hooks
+
+Stay silent during spec authoring and on clean runs. Only **after** the user's
+spec task finishes, if the objective trigger below fired, consult
+**`report-upstream`** (`cargo anneal skill report-upstream`) using the slot
+below (note: `spec-preflight` missing-`hint` failures are already covered by
+`cargo-anneal`'s `cli_unmapped_diagnostic` slot):
+
+| Signal Type | Trigger Condition (End-of-Task Only) | Payload Mode | Target Surface / Template | Escalate to `boundary-audit` If |
+| :--- | :--- | :--- | :--- | :--- |
+| `spec_vocabulary_gap` | Writing a clean, non-echo `Spec.lean` required `>= 20` LOC of domain-free `Trusted.*` helper boilerplate repeated across `>= 2` specifications in the crate (where importing `Anneal.*` is forbidden by spec isolation). | `clean-room-synthetic` | `discussion: agent-reports` | `spec-preflight` admits tactics, `sorry`, or `Anneal.*` imports (`3c`/`3f`), or `Trusted.*` contradicts Rust/Miri (`3a`/`3b`). |

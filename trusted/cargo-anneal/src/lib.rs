@@ -63,6 +63,8 @@ pub mod ndjson_comparator;
 mod olean_cache;
 #[doc(hidden)]
 pub mod output;
+#[forbid(unsafe_code)]
+pub mod report_upstream;
 #[doc(hidden)]
 pub mod sandbox;
 #[cfg(feature = "setup")]

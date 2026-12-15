@@ -11,7 +11,7 @@
 #[cfg(feature = "setup")]
 use crate::setup;
 use crate::{
-    init, inspect,
+    init, inspect, report_upstream,
     unstable::{
         UnstableFlagResolution, format_graduated_warning, render_unstable_help,
         resolve_unstable_flag,
@@ -112,6 +112,9 @@ enum Command {
     Inspect(Box<inspect::InspectArgs>),
     /// Compute, write, or check a static-DAG `anneal-shards.json` plan.
     ShardPlan(Box<verify::ShardPlanArgs>),
+    /// Evaluate reporting policy, audit drafts, stage outside git repos, and
+    /// build handoff links.
+    ReportUpstream(Box<report_upstream::ReportUpstreamArgs>),
 }
 
 /// Names a `cargo anneal skill` topic.
@@ -127,6 +130,8 @@ enum SkillTopic {
     ProofScaling,
     /// Audit the boundary between an Anneal proof and the shipped crate.
     BoundaryAudit,
+    /// Prepare privacy-scrubbed, user-approved upstream reports.
+    ReportUpstream,
 }
 
 /// Lists each bundled skill topic with its contents.
@@ -150,6 +155,11 @@ const SKILLS: &[(SkillTopic, &str, &str)] = &[
         SkillTopic::BoundaryAudit,
         "boundary-audit",
         include_str!("../assets/skills/boundary-audit/SKILL.md"),
+    ),
+    (
+        SkillTopic::ReportUpstream,
+        "report-upstream",
+        include_str!("../assets/skills/report-upstream/SKILL.md"),
     ),
 ];
 
@@ -192,6 +202,7 @@ enum Action {
     Verify { args: Box<verify::VerifyArgs>, color: ColorChoice, quiet: bool, verbose: bool },
     Inspect { args: Box<inspect::InspectArgs>, color: ColorChoice, quiet: bool, verbose: bool },
     ShardPlan(Box<verify::ShardPlanArgs>),
+    ReportUpstream(Box<report_upstream::ReportUpstreamArgs>),
 }
 
 #[derive(Debug)]
@@ -317,6 +328,7 @@ fn dispatch(
         Some(Command::Verify(args)) => Ok(Action::Verify { args, color, quiet, verbose }),
         Some(Command::Inspect(args)) => Ok(Action::Inspect { args, color, quiet, verbose }),
         Some(Command::ShardPlan(args)) => Ok(Action::ShardPlan(args)),
+        Some(Command::ReportUpstream(args)) => Ok(Action::ReportUpstream(args)),
     }
 }
 
@@ -345,6 +357,7 @@ fn dispatch(cli: Cli) -> Result<Action, Failure> {
         Some(Command::Verify(args)) => Ok(Action::Verify { args, color, quiet, verbose }),
         Some(Command::Inspect(args)) => Ok(Action::Inspect { args, color, quiet, verbose }),
         Some(Command::ShardPlan(args)) => Ok(Action::ShardPlan(args)),
+        Some(Command::ReportUpstream(args)) => Ok(Action::ReportUpstream(args)),
     }
 }
 
@@ -402,6 +415,7 @@ pub fn main() -> ExitCode {
             inspect::main(*args, color, quiet, verbose)
         }
         Ok(Action::ShardPlan(args)) => verify::main_shard_plan(*args),
+        Ok(Action::ReportUpstream(args)) => report_upstream::main(*args),
         Err(Failure::Arguments(error)) => {
             let (mut session, _) =
                 OutputSession::live(ColorChoice::Auto, false, false, VerifyFormat::Human);
@@ -445,7 +459,10 @@ mod tests {
     fn output(action: Action) -> String {
         match action {
             Action::Print { output, .. } => output,
-            Action::Verify { .. } | Action::Inspect { .. } | Action::ShardPlan(_) => {
+            Action::Verify { .. }
+            | Action::Inspect { .. }
+            | Action::ShardPlan(_)
+            | Action::ReportUpstream(_) => {
                 panic!("expected printable output")
             }
         }
@@ -474,6 +491,9 @@ mod tests {
                 &["shard-plan", "-h"],
                 &["shard-plan", "--help"],
                 &["help", "shard-plan"],
+                &["report-upstream", "-h"],
+                &["report-upstream", "--help"],
+                &["help", "report-upstream"],
             ] {
                 let output = output(
                     run_without_install(args(&[prefix, suffix].concat()))
@@ -495,6 +515,7 @@ mod tests {
                     assert!(output.contains("verify"), "{output}");
                     assert!(output.contains("inspect"), "{output}");
                     assert!(output.contains("shard-plan"), "{output}");
+                    assert!(output.contains("report-upstream"), "{output}");
                 }
             }
             for suffix in ["-V", "--version"] {
@@ -909,12 +930,19 @@ mod tests {
             print(&["boundary-audit"]),
             include_str!("../assets/skills/boundary-audit/SKILL.md")
         );
+        assert_eq!(
+            print(&["report-upstream"]),
+            include_str!("../assets/skills/report-upstream/SKILL.md")
+        );
         assert!(cargo_anneal.contains("cargo anneal skill spec-authoring"));
         assert!(cargo_anneal.contains("cargo anneal skill proof-scaling"));
         assert!(cargo_anneal.contains("cargo anneal skill boundary-audit"));
+        assert!(cargo_anneal.contains("cargo anneal skill report-upstream"));
 
         let list = print(&["list"]);
-        for name in ["cargo-anneal", "spec-authoring", "proof-scaling", "boundary-audit"] {
+        for name in
+            ["cargo-anneal", "spec-authoring", "proof-scaling", "boundary-audit", "report-upstream"]
+        {
             assert!(list.lines().any(|l| l.trim_start().starts_with(name)), "{list}");
         }
         assert!(list.contains("Author and audit Anneal specifications"), "{list}");
@@ -922,6 +950,7 @@ mod tests {
             list.contains("Audit the boundary between an Anneal proof and the shipped crate"),
             "{list}"
         );
+        assert!(list.contains("Prepare user-approved upstream reports"), "{list}");
 
         for bad in [
             &["unknown"][..],
@@ -1627,12 +1656,11 @@ mod tests {
             "bare `verify` must not print root usage:\n{err}"
         );
 
-        let shard_err =
-            match run_without_install(args(&["cargo-anneal", "anneal", "shard-plan"])) {
-                Err(Failure::Arguments(err)) => err.to_string(),
-                Ok(_) => panic!("bare `cargo anneal shard-plan` must fail"),
-                Err(other) => panic!("expected argument error, got {other:?}"),
-            };
+        let shard_err = match run_without_install(args(&["cargo-anneal", "anneal", "shard-plan"])) {
+            Err(Failure::Arguments(err)) => err.to_string(),
+            Ok(_) => panic!("bare `cargo anneal shard-plan` must fail"),
+            Err(other) => panic!("expected argument error, got {other:?}"),
+        };
         assert!(
             shard_err.contains("Usage: cargo anneal shard-plan"),
             "bare `shard-plan` must print `Usage: cargo anneal shard-plan ...`, got:\n{shard_err}"

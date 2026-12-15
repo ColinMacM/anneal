@@ -40,6 +40,7 @@ EXPECTED_SKILLS = [
     "spec-authoring",
     "proof-scaling",
     "boundary-audit",
+    "report-upstream",
 ]
 CONTRIBUTOR_ONLY_SKILLS = (
     "change-review",

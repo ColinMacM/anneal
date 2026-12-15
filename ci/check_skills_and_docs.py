@@ -100,8 +100,9 @@ UNSLASHED_MAIN_ZC_ANNEAL_RE = re.compile(
 )
 SANCTIONED_ANNEAL_PREFIX_RE = re.compile(
     r"(?:"
-    r"(?<![\w.-])(?:share|\.cache|dashboard|bench)/"
-    r"|(?:\$XDG_CACHE_HOME|\$\{XDG_CACHE_HOME\}|\$XDG_CONFIG_HOME|\$\{XDG_CONFIG_HOME\})/"
+    r"(?<![\w.-])(?:share|\.cache|\.local/state|dashboard|bench)/"
+    r"|(?:\$XDG_CACHE_HOME|\$\{XDG_CACHE_HOME\}|\$XDG_CONFIG_HOME|\$\{XDG_CONFIG_HOME\}"
+    r"|\$XDG_STATE_HOME|\$\{XDG_STATE_HOME\})/"
     r"|(?<![\w.-])(?i:github\.com/google|google\.github\.io)/"
     r")$"
 )

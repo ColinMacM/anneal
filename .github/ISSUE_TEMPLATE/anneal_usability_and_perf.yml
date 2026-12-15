@@ -1,0 +1,116 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0
+# <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT
+# license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.
+# This file may not be copied, modified, or distributed except according to
+# those terms.
+
+name: Anneal usability or performance report
+description: >-
+  Report a concrete, non-security Anneal diagnostic gap or pipeline/proof
+  performance cliff.
+title: "[agent-report][usability-perf] "
+labels:
+  - "agent-report"
+  - "agent-report:usability-perf"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **STOP — Security & Upstream Embargo Split:**
+        - **Anneal security vulnerability, sandbox containment/escape, or
+          unvetted soundness, audit-bypass, or correspondence hole:** report
+          privately at https://g.co/vulnz (see
+          https://github.com/google/anneal/security/policy); if unsure whether
+          a defect is embargoed or security-relevant, report privately first.
+          Use the **Anneal verifier defect** form (`anneal_defect.yml`) for
+          vetted non-embargoed verifier defects.
+        - **Upstream `rustc`, LLVM, or Lean 4 soundness/security bug:** report
+          privately to https://www.rust-lang.org/policies/security,
+          https://llvm.org/docs/Security.html, or `security@lean-fro.org`
+          (never open a public issue here).
+        - Exploratory `theory/` candidates, discoverability gaps, and MIR
+          coverage demand belong in GitHub Discussions (`agent-reports`).
+        - Filter agent-drafted reports via the `agent-report` label or title
+          prefix `[agent-report][<signal_type>]`.
+
+  - type: dropdown
+    id: signal_type
+    attributes:
+      label: Signal type
+      description: >-
+        Select the concrete CLI or performance `<SIGNAL_CONTRACT>` category
+        that triggered this report.
+      options:
+        - "cli_unmapped_diagnostic"
+        - "pipeline_cache_or_capture_perf"
+        - "lean_proof_perf_cliff"
+    validations:
+      required: true
+
+  - type: input
+    id: version_and_target
+    attributes:
+      label: cargo-anneal version and target triple
+      placeholder: "cargo-anneal 0.2.0-alpha.17 / x86_64-unknown-linux-gnu"
+    validations:
+      required: true
+
+  - type: textarea
+    id: structured_payload
+    attributes:
+      label: Closed-vocabulary structured JSON payload
+      description: >-
+        Paste the schema-validated JSON payload (`anneal-perf-sidecar-v1`)
+        verified by `cargo anneal report-upstream check --mode closed-vocab
+        --schema anneal-perf-sidecar-v1`.
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: synthetic_mre
+    attributes:
+      label: Clean-room synthetic reproducer and observed output (optional)
+      description: >-
+        Required for `structured+synthetic` signals (`cli_unmapped_diagnostic`,
+        `lean_proof_perf_cliff`); omit for `closed-vocabulary-only` signals.
+        Synthesize from scratch (<= 50 LOC where feasible) with generic
+        identifiers and verify locally via `cargo anneal report-upstream check
+        --mode synthetic`. Include a visible AI-assistance disclosure line if
+        agent-drafted.
+      placeholder: |
+        ```rust
+        // synthetic lib.rs
+        ```
+        ```lean
+        -- synthetic Proof.lean / Spec.lean
+        ```
+        Observed command and exit status: ...
+        *Drafted with AI assistance.*
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight_checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: >-
+            This is NOT a security, sandbox, receipt-bypass, or unvetted
+            soundness/correspondence defect (route privately to
+            https://g.co/vulnz) and NOT an upstream `rustc`, LLVM, or Lean 4
+            soundness/security bug.
+          required: true
+        - label: >-
+            The payload and any synthetic reproducer contain zero proprietary
+            code, workspace identifiers, local paths, credentials, or
+            private/internal hostnames (`cargo anneal report-upstream check`
+            exited `0`).
+          required: true
+        - label: >-
+            If drafted with an AI agent, the title uses
+            `[agent-report][<signal_type>]` and the body includes a visible AI
+            authorship disclosure.
+          required: true
