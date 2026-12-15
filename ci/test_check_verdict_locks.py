@@ -40,6 +40,7 @@ STAGE_FILES = (
     "trusted/lean/lean-toolchain",
     "trusted/lean/foundation-lock.json",
     "ci/miri_oracle_pin.json",
+    "ci/docker/anneal-verify.Dockerfile",
     "vendor/minirust/UPSTREAM_PIN.json",
     "vendor/lean-miri/UPSTREAM_PIN.json",
 )
@@ -430,6 +431,34 @@ class VerdictLocksTests(unittest.TestCase):
                 any(
                     "`capture_rustc_channel` must match `nightly-YYYY-MM-DD`"
                     in e
+                    for e in errs
+                ),
+                errs,
+            )
+
+    def test_detects_anneal_verify_dockerfile_capture_pin_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _stage_tree(root)
+            df = root / "ci/docker/anneal-verify.Dockerfile"
+            src = df.read_text(encoding="utf-8")
+            drifted = src.replace(
+                "ARG CAPTURE_NIGHTLY=nightly-2026-05-31",
+                "ARG CAPTURE_NIGHTLY=nightly-2026-01-01",
+            ).replace(
+                "ARG CAPTURE_RUSTC_COMMIT=f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1",
+                "ARG CAPTURE_RUSTC_COMMIT=" + ("1" * 40),
+            )
+            self.assertNotEqual(drifted, src)
+            df.write_text(drifted, encoding="utf-8")
+            errs = cvl.validate_verdict_locks(root)
+            self.assertTrue(
+                any("anneal-verify.Dockerfile:CAPTURE_NIGHTLY" in e for e in errs),
+                errs,
+            )
+            self.assertTrue(
+                any(
+                    "anneal-verify.Dockerfile:CAPTURE_RUSTC_COMMIT" in e
                     for e in errs
                 ),
                 errs,

@@ -28,11 +28,11 @@ authoritative repository sources:
   source: `core_version` (`trusted/core-verified/Cargo.toml`),
   `min_supported_core_version`, `raw_mir_wire_version`
   (`trusted/mir-ir/src/lib.rs`), `capture_rustc_commit` /
-  `capture_rustc_channel` / `miri_oracle_commit` (`ci/miri_oracle_pin.json`
-  and `flake.nix`), `minirust_commit` (`vendor/minirust/UPSTREAM_PIN.json`),
-  `lean_miri_commit` (`vendor/lean-miri/UPSTREAM_PIN.json`), and
-  `lean_miri_rustc_commit` / `rust_reference_commit`
-  (`trusted/lean/Trusted/MirSemantics.lean`).
+  `capture_rustc_channel` / `miri_oracle_commit` (`ci/miri_oracle_pin.json`,
+  `flake.nix`, and `ci/docker/anneal-verify.Dockerfile`), `minirust_commit`
+  (`vendor/minirust/UPSTREAM_PIN.json`), `lean_miri_commit`
+  (`vendor/lean-miri/UPSTREAM_PIN.json`), and `lean_miri_rustc_commit` /
+  `rust_reference_commit` (`trusted/lean/Trusted/MirSemantics.lean`).
 - `trusted/locks/cartridges.lock.json` agrees with
   `trusted/locks/lean-foundations.lock.json` (`reference_lean_id`) and
   `trusted/toolchain-epoch-lock.json` (`capture_rustc_commit`).
@@ -66,6 +66,14 @@ RAW_MIR_VER_RE = re.compile(
     re.MULTILINE,
 )
 FLAKE_RUST_DATE_RE = re.compile(r'rustDate\s*=\s*"([0-9]{4}-[0-9]{2}-[0-9]{2})"\s*;')
+DOCKERFILE_CAPTURE_NIGHTLY_RE = re.compile(
+    r"^\s*ARG\s+CAPTURE_NIGHTLY=(nightly-[0-9]{4}-[0-9]{2}-[0-9]{2})\s*$",
+    re.MULTILINE,
+)
+DOCKERFILE_CAPTURE_COMMIT_RE = re.compile(
+    r"^\s*ARG\s+CAPTURE_RUSTC_COMMIT=([0-9a-f]{40})\s*$",
+    re.MULTILINE,
+)
 
 EXPECTED_VERDICT_LOCK_PATHS = (
     "trusted/toolchain-epoch-lock.json",
@@ -365,6 +373,29 @@ def validate_verdict_locks(repo_root: Path) -> list[str]:
         expected_flake_channel = None
 
     try:
+        verify_df_src = _read_regular_bytes(
+            repo_root, "ci/docker/anneal-verify.Dockerfile"
+        ).decode("utf-8")
+        m_df_nightly = DOCKERFILE_CAPTURE_NIGHTLY_RE.search(verify_df_src)
+        expected_df_channel = m_df_nightly.group(1) if m_df_nightly else None
+        if expected_df_channel is None:
+            errors.append(
+                "ci/docker/anneal-verify.Dockerfile: "
+                "missing `ARG CAPTURE_NIGHTLY=nightly-YYYY-MM-DD`"
+            )
+        m_df_commit = DOCKERFILE_CAPTURE_COMMIT_RE.search(verify_df_src)
+        expected_df_commit = m_df_commit.group(1) if m_df_commit else None
+        if expected_df_commit is None:
+            errors.append(
+                "ci/docker/anneal-verify.Dockerfile: "
+                "missing `ARG CAPTURE_RUSTC_COMMIT=<40-hex-sha>`"
+            )
+    except (ValueError, UnicodeDecodeError) as exc:
+        errors.append(f"ci/docker/anneal-verify.Dockerfile: {exc}")
+        expected_df_channel = None
+        expected_df_commit = None
+
+    try:
         mir_sem_src = _read_regular_bytes(
             repo_root, "trusted/lean/Trusted/MirSemantics.lean"
         ).decode("utf-8")
@@ -597,6 +628,12 @@ def validate_verdict_locks(repo_root: Path) -> list[str]:
             "vendor/lean-miri/UPSTREAM_PIN.json:commit",
         ),
     ]
+    if expected_df_commit is not None:
+        commit_checks.append((
+            "capture_rustc_commit",
+            expected_df_commit,
+            "ci/docker/anneal-verify.Dockerfile:CAPTURE_RUSTC_COMMIT",
+        ))
     for field, expected_val, src in commit_checks:
         actual_val = epoch.get(field)
         if not isinstance(actual_val, str) or not SHA40_RE.fullmatch(actual_val):
@@ -624,6 +661,11 @@ def validate_verdict_locks(repo_root: Path) -> list[str]:
     ]
     if expected_flake_channel is not None:
         channel_checks.append((expected_flake_channel, "flake.nix:rustDate"))
+    if expected_df_channel is not None:
+        channel_checks.append((
+            expected_df_channel,
+            "ci/docker/anneal-verify.Dockerfile:CAPTURE_NIGHTLY",
+        ))
     actual_channel = epoch.get("capture_rustc_channel")
     if (
         not isinstance(actual_channel, str)

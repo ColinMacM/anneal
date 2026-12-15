@@ -142,14 +142,14 @@ context_paths = [
 [envs.anneal-verify]
 dockerfile = "ci/docker/anneal-verify.Dockerfile"
 arch = "x86_64"
-# Strictly excludes dogfood pins, rustfmt-nightly, and Cargo vendor trees so
-# formatting or dependency churn never invalidates the verification image.
+# Strictly excludes dogfood pins, rustfmt-nightly, Cargo vendor trees, flake
+# files, and `trusted/toolchain-epoch-lock.json` so unrelated lock bumps (e.g.,
+# `lean-miri` pins) never invalidate the verification image. Capture rustc
+# alignment against `toolchain-epoch-lock.json` is enforced by
+# `ci/check_verdict_locks.py`.
 context_paths = [
   "ci/docker/anneal-verify.Dockerfile",
   "ci/pins/rust-stable.toml",
-  "flake.nix",
-  "flake.lock",
-  "trusted/toolchain-epoch-lock.json",
   "trusted/lean/lean-toolchain",
   "trusted/lean/foundation-lock.json",
 ]

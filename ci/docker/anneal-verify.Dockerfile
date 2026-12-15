@@ -100,7 +100,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=lean-extract /opt/anneal-lean /opt/anneal-lean
 COPY ci/pins/rust-stable.toml /tmp/rust-stable.toml
-COPY trusted/toolchain-epoch-lock.json /tmp/toolchain-epoch-lock.json
 
 # 1) Install SHA-256-verified rustup & capture nightly (rustc-dev, miri, rust-src, llvm-tools),
 #    verify commit hash, symlink-dedup libLLVM/librustc_driver, and populate /opt/anneal-nix/.
@@ -109,8 +108,6 @@ COPY trusted/toolchain-epoch-lock.json /tmp/toolchain-epoch-lock.json
 # 3) Install SHA-256-verified cargo-nextest 0.9.152.
 RUN set -eux; \
     RUST_STABLE="$(python3 -I -B -c 'import tomllib; print(tomllib.load(open("/tmp/rust-stable.toml", "rb"))["stable"])')"; \
-    python3 -I -B -c 'import json, sys; d = json.load(open(sys.argv[1])); assert sys.argv[2] in json.dumps(d)' \
-      /tmp/toolchain-epoch-lock.json "${CAPTURE_RUSTC_COMMIT}"; \
     curl -fsSL "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
       -o /tmp/rustup-init; \
     printf '%s  %s\n' "${RUSTUP_INIT_SHA256}" /tmp/rustup-init | sha256sum -c -; \
@@ -143,7 +140,7 @@ RUN set -eux; \
     tar -xzf /tmp/nextest.tar.gz -C /usr/local/bin cargo-nextest; \
     chmod 0755 /usr/local/bin/cargo-nextest; \
     chmod -R a+rX /opt/anneal-lean /opt/rustup /opt/cargo /opt/anneal-rust-stable /opt/anneal-rust-stable-rustup /opt/anneal-nix; \
-    rm -rf /tmp/rustup-init /tmp/nextest.tar.gz /tmp/rust-stable.toml /tmp/toolchain-epoch-lock.json \
+    rm -rf /tmp/rustup-init /tmp/nextest.tar.gz /tmp/rust-stable.toml \
       /opt/cargo/registry /opt/cargo/git /opt/anneal-rust-stable/registry /opt/anneal-rust-stable/git /nix; \
     jq --version && cargo-nextest --version && patchelf --version && bwrap --version && python3 -I -B -c "import yaml"; \
     test ! -e /nix; \
