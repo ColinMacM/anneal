@@ -32,6 +32,7 @@ trusted_engine_shas = [
   "ec0dbcdc46f945dd9195f2d1ffb7f2c518261368",
   "e1b95e8eeb8a539465a256929c26f2e4df32924d",
   "569b3c9002d6ad7ee25ec64b025a6f198e9dd7d4",
+  "cefc46bc6d7f0197e6015d8823e8a3ad6c6ffc5f",
 ]
 
 [tcb]
