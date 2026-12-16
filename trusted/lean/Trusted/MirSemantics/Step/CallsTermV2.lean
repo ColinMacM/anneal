@@ -84,7 +84,9 @@ the operands are evaluated:
   `.rawPtrEq`), and the
   reference-taking `MaybeUninit` calls (`.maybeUninitAsPtr`,
   `.maybeUninitAsMutPtr`, `.maybeUninitAssumeInitRead`,
-  `.maybeUninitAssumeInitRef`, `.maybeUninitAssumeInitMut`), which are
+  `.maybeUninitAssumeInitRef`, `.maybeUninitAssumeInitMut`), and the
+  reference-taking `str` and array calls (`.strAsPtr`,
+  `.strTrimEndMatchesChar`, `.arrayCopyClone`), which are
   regular Rust functions
   (`InstanceKind::Item`) where upstream Miri unconditionally writes uninit
   and installs a `Mutable` protector on an `.indirect` destination in
@@ -122,6 +124,10 @@ noncomputable def coreCallOperandsAdmittedV2 (locals : List LocalSlot)
   | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
   | .maybeUninitAssumeInitRead _ | .maybeUninitAssumeInitRef _
   | .maybeUninitAssumeInitMut _ =>
+    moveDefinitelyDisjoint args dst &&
+      !callInPlaceArgsV2 locals args &&
+      !localIsIndirectV2 locals dst.localId
+  | .strAsPtr | .strTrimEndMatchesChar | .arrayCopyClone _ _ =>
     moveDefinitelyDisjoint args dst &&
       !callInPlaceArgsV2 locals args &&
       !localIsIndirectV2 locals dst.localId

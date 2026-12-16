@@ -1153,3 +1153,79 @@ fixture_module = "StepCoreDispatchRefutations"
 theorem_name = "refute_step_v2_ptr_eq_and_dangling_guards"
 sanity_module = "StepCoreDispatchSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_int_from_widen_lossless"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "intWidenLosslessV2 refuses signed-to-unsigned and narrowing From<Src> for Dst pairs"
+anchor = """
+  if srcS == dstS then Nat.ble srcW.bitWidth dstW.bitWidth
+  else !srcS && Nat.blt srcW.bitWidth dstW.bitWidth"""
+replacement = """
+  true"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_int_from_widen_lossless"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_range_inclusive_check_val"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "rangeInclusiveNew checks the built RangeInclusive value against the destination struct"
+anchor = """
+        !isRangeInclusiveTyV2 idx dstTy || !isSupportedV2DataTy idx ||
+        !checkValV2 v dstTy then"""
+replacement = """
+        !isRangeInclusiveTyV2 idx dstTy || !isSupportedV2DataTy idx then"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_range_inclusive_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_str_trim_end_utf8"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "strTrimEndMatchesChar fails closed on str bytes that are not valid UTF-8"
+anchor = """
+          if !validUtf8Bytes bs then
+            .error .unsupported"""
+replacement = """
+          if false then
+            .error .unsupported"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_str_trim_end_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_str_trim_end_strip"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "strTrimEndLenV2 removes every trailing copy of the encoded char needle"
+anchor = """
+    else if bytesEqV2 ((bs.take len).drop (len - n)) needle then
+      strTrimEndLenV2 needle bs fuel (len - n)"""
+replacement = """
+    else if bytesEqV2 ((bs.take len).drop (len - n)) needle then
+      len - n"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_str_trim_end_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_array_copy_clone_dst_ty"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "arrayCopyClone requires the destination type [T; N]"
+anchor = """
+    if !MirTy.beq argTy (.array elem len) || !MirTy.beq dstTy (.array elem len) ||"""
+replacement = """
+    if !MirTy.beq argTy (.array elem len) ||"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_array_copy_clone_dst_ty"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false

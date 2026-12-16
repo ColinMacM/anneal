@@ -2247,3 +2247,33 @@ lean_ctor = "resultIsErr"
 rust_variant = "ResultIsErr"
 reason = "tier1_candidate"
 note = "core::result::Result::is_err discriminant predicate; candidate for Tier-1 MIR lowering."
+
+[[excluded]]
+lean_ctor = "intFromWiden"
+rust_variant = "IntFromWiden"
+reason = "tier1_candidate"
+note = "core::convert::num lossless integer From::from (`small as Self`); candidate for Tier-1 MIR lowering."
+
+[[excluded]]
+lean_ctor = "rangeInclusiveNew"
+rust_variant = "RangeInclusiveNew"
+reason = "tier1_candidate"
+note = "core::ops::range::RangeInclusive::new struct constructor; candidate for Tier-1 MIR lowering."
+
+[[excluded]]
+lean_ctor = "strAsPtr"
+rust_variant = "StrAsPtr"
+reason = "tier1_candidate"
+note = "core::str::<impl str>::as_ptr wide-to-thin pointer cast; candidate for Tier-1 MIR lowering."
+
+[[excluded]]
+lean_ctor = "arrayCopyClone"
+rust_variant = "ArrayCopyClone"
+reason = "tier1_candidate"
+note = "<[T; N] as Clone>::clone TrivialClone copy (SpecArrayClone); candidate for Tier-1 MIR lowering."
+
+[[excluded]]
+lean_ctor = "strTrimEndMatchesChar"
+rust_variant = "StrTrimEndMatchesChar"
+reason = "tier1_candidate"
+note = "core::str::<impl str>::trim_end_matches with a char pattern (CharSearcher); candidate for Tier-1 MIR lowering."

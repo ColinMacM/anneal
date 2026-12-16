@@ -1898,7 +1898,9 @@ theorem termE {tg : LocalId → TagV2} {W : PtrVal → Prop}
     | maybeUninitUninit _ | maybeUninitNew _ | maybeUninitZeroed _
     | maybeUninitWrite _ | maybeUninitAsPtr _ | maybeUninitAsMutPtr _
     | maybeUninitAssumeInit _ | maybeUninitAssumeInitRead _
-    | maybeUninitAssumeInitRef _ | maybeUninitAssumeInitMut _ =>
+    | maybeUninitAssumeInitRef _ | maybeUninitAssumeInitMut _
+    | intFromWiden _ _ _ _ | rangeInclusiveNew _ | strAsPtr | arrayCopyClone _ _
+    | strTrimEndMatchesChar =>
       cases dst with
       | mk k projs => cases projs <;> cases tgt <;> (intro hOk; cases hOk)
     | _ =>

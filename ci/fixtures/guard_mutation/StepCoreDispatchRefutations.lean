@@ -738,4 +738,79 @@ theorem refute_step_v2_ptr_eq_and_dangling_guards :
     execCoreCallOp mem (.nonNullDangling u32Ty) [] (.rawPtr .mut u32Ty) =
       .ok (.ptr ⟨none, 4, .isize⟩) :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Guard `step_v2_core_call_int_from_widen_lossless`: `.intFromWiden` admits
+only lossless widenings, so `i8 -> usize` fails closed with
+`.error .unsupported`, while `u8 -> usize` keeps the value. -/
+theorem refute_step_v2_int_from_widen_lossless :
+    execCoreCallOp MemoryState.empty (.intFromWiden .i8 true .isize false)
+      [(.int .i8 true, .scalar ⟨.i8, true, BitVec.ofNat 128 255⟩)] (.int .isize false) =
+      .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.intFromWiden .i8 false .isize false)
+      [(.int .i8 false, .scalar ⟨.i8, false, BitVec.ofNat 128 200⟩)] (.int .isize false) =
+      .ok (.scalar ⟨.isize, false, BitVec.ofNat 128 200⟩) :=
+  ⟨rfl, rfl⟩
+
+/-- Guard `step_v2_core_call_range_inclusive_check_val`: `.rangeInclusiveNew`
+checks the built `{ start, end, exhausted: false }` against the destination
+struct, so an argument value that is not a valid `Idx` fails closed with
+`.error .unsupported`. A tuple destination is not the synthetic
+`RangeInclusive<Idx>` struct and also fails closed, while the struct
+destination receives `{ start, end, exhausted: false }`. -/
+theorem refute_step_v2_range_inclusive_guards :
+    let usz : MirTy := .int .isize false
+    let rangeTy : MirTy := .struct_ ⟨60, 24, 3, [0, 8, 16]⟩ [usz, usz, .bool]
+    let a : Val := .scalar ⟨.isize, false, BitVec.ofNat 128 1⟩
+    let b : Val := .scalar ⟨.isize, false, BitVec.ofNat 128 5⟩
+    execCoreCallOp MemoryState.empty (.rangeInclusiveNew usz) [(usz, .bool true), (usz, b)]
+      rangeTy = .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.rangeInclusiveNew usz) [(usz, a), (usz, b)]
+      (.tuple [usz, usz, .bool]) = .error .unsupported ∧
+    execCoreCallOp MemoryState.empty (.rangeInclusiveNew usz) [(usz, a), (usz, b)] rangeTy =
+      .ok (.tuple [a, b, .bool false]) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Read-only allocation with id `1` holding `bytes`, for the `str` and array
+`CoreCallOp` refutations. -/
+noncomputable def sharedBytesMem (bytes : List UInt8) : MemoryState :=
+  { allocations := [{
+      allocId := 1
+      alignLog2 := 0
+      mutability := .shared
+      bytes := bytes.map (fun b => .init b none)
+      live := true
+    }], nextAllocId := 2 }
+
+/-- Guards `step_v2_core_call_str_trim_end_utf8` and
+`step_v2_core_call_str_trim_end_strip`: `.strTrimEndMatchesChar` fails closed
+with `.error .unsupported` on bytes that are not valid UTF-8, removes every
+trailing copy of an ASCII needle (`"ab\0\0"` -> `"ab"`), and removes trailing
+copies of a multi-byte needle (`"aéé"` -> `"a"`). -/
+theorem refute_step_v2_str_trim_end_guards :
+    let strRef : MirTy := .ref .shared .str
+    let p : PtrVal := ⟨some 1, 0, .isize⟩
+    execCoreCallOp (sharedBytesMem [0xFF, 0x00]) .strTrimEndMatchesChar
+      [(strRef, .slicePtr p 2), (.char, .char (Char.ofNat 0))] strRef =
+      .error .unsupported ∧
+    execCoreCallOp (sharedBytesMem [0x61, 0x62, 0x00, 0x00]) .strTrimEndMatchesChar
+      [(strRef, .slicePtr p 4), (.char, .char (Char.ofNat 0))] strRef =
+      .ok (.slicePtr p 2) ∧
+    execCoreCallOp (sharedBytesMem [0x61, 0xC3, 0xA9, 0xC3, 0xA9]) .strTrimEndMatchesChar
+      [(strRef, .slicePtr p 5), (.char, .char (Char.ofNat 0xE9))] strRef =
+      .ok (.slicePtr p 1) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Guard `step_v2_core_call_array_copy_clone_dst_ty`: `.arrayCopyClone`
+requires the destination type `[T; N]`, so a `[u8; 3]` destination for a
+`[u8; 4]` clone fails closed with `.error .unsupported`, while `[u8; 4]`
+receives the loaded array. -/
+theorem refute_step_v2_array_copy_clone_dst_ty :
+    let u8Ty : MirTy := .int .i8 false
+    let byte (n : Nat) : Val := .scalar ⟨.i8, false, BitVec.ofNat 128 n⟩
+    let arg : MirTy × Val := (.ref .shared (.array u8Ty 4), .ptr ⟨some 1, 0, .isize⟩)
+    execCoreCallOp (sharedBytesMem [1, 2, 3, 4]) (.arrayCopyClone u8Ty 4) [arg]
+      (.array u8Ty 3) = .error .unsupported ∧
+    execCoreCallOp (sharedBytesMem [1, 2, 3, 4]) (.arrayCopyClone u8Ty 4) [arg]
+      (.array u8Ty 4) = .ok (.array [byte 1, byte 2, byte 3, byte 4]) :=
+  ⟨rfl, rfl⟩
 end GuardMutation

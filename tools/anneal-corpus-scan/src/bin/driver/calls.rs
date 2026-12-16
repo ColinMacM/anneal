@@ -880,8 +880,68 @@ fn core_non_ptr_call_supported<'tcx>(
             (ta(1).is_some_and(is_usz) && classify::is_global_alloc(tcx, gargs, 2))
                 .then_some((AB, false))
         }
+        // Mirrors `trusted/rustc-capture`'s `try_int_from_widen_core_call_op`
+        // (`CoreCallOp::IntFromWiden`): resolved lossless integer
+        // `core::convert::num` `From` impls.
+        _ if path.starts_with("core::convert::num::<impl core::convert::From<")
+            && path.ends_with(">::from") =>
+        {
+            int_from_widen_path_ok(path).then_some((SC, false))
+        }
+        // `CoreCallOp::ArrayCopyClone`: `<[T; N] as Clone>::clone` for
+        // pointer-free `TrivialClone` data `T`.
+        "core::array::<impl core::clone::Clone for [T; N]>::clone" => {
+            let elem = ta(0)?;
+            (has_trivial_clone(tcx, gargs)
+                && !matches!(elem.kind(), ty::FnPtr(..))
+                && walker::is_const_plain_data(tcx, elem, &mut Vec::new(), 0))
+            .then_some((SC, false))
+        }
+        "core::str::<impl str>::as_ptr" => gargs.is_empty().then_some((SC, false)),
+        "core::str::<impl str>::trim_end_matches" => {
+            matches!(ta(0)?.kind(), ty::Char).then_some((SC, false))
+        }
+        "core::ops::range::RangeInclusive::<Idx>::new" => {
+            let idx = ta(0)?;
+            (is_sized_no_ref(tcx, idx, 0) && !classify::has_ty_blockers(tcx, idx))
+                .then_some((SC, false))
+        }
         _ => None,
     }
+}
+
+/// Whether the resolved `core::convert::num::<impl core::convert::From<Src>
+/// for Dst>::from` path names a lossless widening between primitive integers
+/// (mirroring `anneal_rustc_capture::ir::int_widen_lossless`).
+fn int_from_widen_path_ok(path: &str) -> bool {
+    let int = |name: &str| -> Option<(u32, bool)> {
+        Some(match name {
+            "u8" => (8, false),
+            "u16" => (16, false),
+            "u32" => (32, false),
+            "u64" | "usize" => (64, false),
+            "u128" => (128, false),
+            "i8" => (8, true),
+            "i16" => (16, true),
+            "i32" => (32, true),
+            "i64" | "isize" => (64, true),
+            "i128" => (128, true),
+            _ => return None,
+        })
+    };
+    let Some(inner) = path
+        .strip_prefix("core::convert::num::<impl core::convert::From<")
+        .and_then(|rest| rest.strip_suffix(">::from"))
+    else {
+        return false;
+    };
+    let Some((src, dst)) = inner.split_once("> for ") else {
+        return false;
+    };
+    let (Some((src_bits, src_signed)), Some((dst_bits, dst_signed))) = (int(src), int(dst)) else {
+        return false;
+    };
+    if src_signed == dst_signed { src_bits <= dst_bits } else { !src_signed && src_bits < dst_bits }
 }
 
 fn sysroot_special_call<'tcx>(

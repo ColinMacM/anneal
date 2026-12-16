@@ -928,7 +928,9 @@ fn refuses_unsupported_core_scalar_ops() {
             "pub unsafe fn selected<'a>(s: &'a [u16], start: usize, end: usize) -> &'a [u16] {\n\
                  unsafe { s.get_unchecked(start..=end) }\n\
              }\n",
-            "unsupported core/alloc call",
+            // `start..=end` itself captures (`CoreCallOp::RangeInclusiveNew`);
+            // `get_unchecked` with a `RangeInclusive` index stays refused.
+            "unsupported get_unchecked index type",
         ),
         (
             "get-unchecked-mut-index",
@@ -2070,4 +2072,162 @@ fn profile_v2_captures_maybe_uninit_constants() {
             .unwrap();
     let text = cap.to_string();
     assert!(text.contains("\"uninit\""), "expected an uninitialized rodata byte in {text}");
+}
+
+/// Lossless integer `From` widenings, `RangeInclusive::new` (including the
+/// `a..=b` desugaring), `<[T; N] as Clone>::clone` on `TrivialClone` data,
+/// and `str::trim_end_matches` with a `char` pattern capture as
+/// `CoreCallOp`s in Profile v2.
+#[test]
+fn profile_v2_captures_primitive_from_range_clone_and_trim_ops() {
+    let fixture = Capture::new(
+        b"use core::ops::RangeInclusive;\n\
+          pub fn widen_u8_usize(x: u8) -> usize { usize::from(x) }\n\
+          pub fn widen_i16_i64(x: i16) -> i64 { i64::from(x) }\n\
+          pub fn widen_u16_i32(x: u16) -> i32 { i32::from(x) }\n\
+          pub fn inc_range_sugar(a: usize, b: usize) -> RangeInclusive<usize> { a..=b }\n\
+          pub fn inc_range_new(a: u8, b: u8) -> RangeInclusive<u8> { RangeInclusive::new(a, b) }\n\
+          pub fn clone_bytes(a: &[u8; 4]) -> [u8; 4] { a.clone() }\n\
+          pub fn clone_nested(a: &[[u16; 2]; 3]) -> [[u16; 2]; 3] { a.clone() }\n\
+          pub fn trim_nul(s: &str) -> &str { s.trim_end_matches('\\0') }\n\
+          pub fn trim_char(s: &str, c: char) -> &str { s.trim_end_matches(c) }\n",
+    );
+    let out = fixture.command().args(["--scope=crate", "--panic=abort"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "primitive core ops should capture cleanly:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let lean_path = fixture.output.join("Captured.lean");
+    let lean = std::fs::read_to_string(&lean_path).unwrap();
+    for needle in [
+        "(Trusted.MirAst.CoreCallOp.intFromWiden Trusted.MirAst.IntWidth.i8 false \
+         Trusted.MirAst.IntWidth.isize false)",
+        "(Trusted.MirAst.CoreCallOp.intFromWiden Trusted.MirAst.IntWidth.i16 true \
+         Trusted.MirAst.IntWidth.i64 true)",
+        "(Trusted.MirAst.CoreCallOp.intFromWiden Trusted.MirAst.IntWidth.i16 false \
+         Trusted.MirAst.IntWidth.i32 true)",
+        "Trusted.MirAst.CoreCallOp.rangeInclusiveNew",
+        "Trusted.MirAst.CoreCallOp.arrayCopyClone",
+        "Trusted.MirAst.CoreCallOp.strTrimEndMatchesChar",
+    ] {
+        assert!(lean.contains(needle), "missing {needle:?} in:\n{lean}");
+    }
+    let cap: Value =
+        serde_json::from_slice(&std::fs::read(fixture.output.join("capture.json")).unwrap())
+            .unwrap();
+    let bodies = cap["program"]["bodies"].as_array().expect("bodies array");
+    let body = |fn_name: &str| {
+        bodies
+            .iter()
+            .find(|b| b["identity"].as_str().unwrap_or("").ends_with(fn_name))
+            .unwrap_or_else(|| panic!("missing captured body {fn_name}"))
+            .clone()
+    };
+    let core_op = |fn_name: &str, kind: &str| {
+        let b = body(fn_name);
+        b["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|blk| {
+                let term = &blk["terminator"];
+                (term["kind"] == "core_call" && term["op"]["kind"] == kind)
+                    .then(|| term["op"].clone())
+            })
+            .unwrap_or_else(|| panic!("missing {kind} core call in {fn_name}: {b}"))
+    };
+    // `a..=b` desugars to `RangeInclusive::new(a, b)`, whose result is the
+    // `rustc`-verified synthetic struct `{ start, end, exhausted: bool }`.
+    for (fn_name, idx_width, size) in [("inc_range_sugar", "isize", 24), ("inc_range_new", "i8", 3)]
+    {
+        let op = core_op(fn_name, "range_inclusive_new");
+        assert_eq!(op["idx"]["kind"], "int", "{op}");
+        assert_eq!(op["idx"]["width"], idx_width, "{op}");
+        let b = body(fn_name);
+        let ret = &b["local_tys"].as_array().expect("local_tys")[0];
+        assert_eq!(ret["kind"], "struct", "{ret}");
+        assert_eq!(ret["layout"]["size"], size, "{ret}");
+        let fields = ret["fields"].as_array().expect("struct fields");
+        assert_eq!(fields.len(), 3, "{ret}");
+        assert_eq!(fields[0], op["idx"], "{ret}");
+        assert_eq!(fields[1], op["idx"], "{ret}");
+        assert_eq!(fields[2]["kind"], "bool", "{ret}");
+    }
+    let clone_op = core_op("clone_nested", "array_copy_clone");
+    assert_eq!(clone_op["len"], 3, "{clone_op}");
+    assert_eq!(clone_op["elem"]["kind"], "array", "{clone_op}");
+    core_op("clone_bytes", "array_copy_clone");
+    core_op("trim_nul", "str_trim_end_matches_char");
+    core_op("trim_char", "str_trim_end_matches_char");
+    compile_captured_lean_if_trusted_sources_present(&lean_path);
+}
+
+/// Under `--experimental-tree-borrows`, `str::as_ptr` captures as
+/// `CoreCallOp.strAsPtr` (Profile v2 refuses bodies mixing references and raw
+/// pointers), next to `trim_end_matches`.
+#[test]
+fn tree_borrows_captures_str_as_ptr_and_trim_end_matches() {
+    let fixture = Capture::new(
+        b"pub fn selected(s: &str) -> *const u8 {\n\
+              s.trim_end_matches('\\0').as_ptr()\n\
+          }\n",
+    );
+    let out = fixture
+        .selected_command()
+        .arg("--experimental-tree-borrows")
+        .arg("--panic=abort")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "str::as_ptr should capture under Tree Borrows:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let lean = fixture.lean_source();
+    for needle in
+        ["Trusted.MirAst.CoreCallOp.strAsPtr", "Trusted.MirAst.CoreCallOp.strTrimEndMatchesChar"]
+    {
+        assert!(lean.contains(needle), "missing {needle:?} in:\n{lean}");
+    }
+}
+
+/// Non-`char` `trim_end_matches` patterns, array clones of non-`TrivialClone`
+/// elements, and integer `From` calls that are not lossless
+/// `core::convert::num` widenings fail closed with specific errors.
+#[test]
+fn profile_v2_refuses_unmodeled_from_clone_and_trim_calls() {
+    let refused_cases: &[(&str, &[u8], &str)] = &[
+        (
+            "trim_end_matches_str_pattern",
+            b"pub fn selected(s: &str) -> &str { s.trim_end_matches(\"ab\") }\n",
+            "only `char`",
+        ),
+        (
+            "array_clone_non_trivial_clone",
+            b"#[derive(Clone)]\n\
+              pub struct S(pub u8);\n\
+              pub fn selected(a: &[S; 2]) -> [S; 2] { a.clone() }\n",
+            "not `TrivialClone`",
+        ),
+        (
+            "reflexive_int_from",
+            b"pub fn selected(x: u8) -> u8 { u8::from(x) }\n",
+            "only lossless widenings are modeled",
+        ),
+    ];
+    for (name, source, expected) in refused_cases {
+        let fixture = Capture::new(source);
+        let output = fixture.selected_command().arg("--panic=abort").output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        let failure = status(&output);
+        assert_eq!(failure["status"], "unsupported", "{name}: {failure}");
+        assert!(
+            failure.to_string().contains(expected),
+            "{name}: expected {expected:?}, got {failure}"
+        );
+        fixture.assert_no_capture_artifacts();
+    }
 }

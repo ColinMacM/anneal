@@ -709,6 +709,37 @@ pub enum CoreCallOp {
         ok_ty: Ty,
         err_ty: Ty,
     },
+    /// `core::convert::num::<impl From<Src> for Dst>::from(small: Src) -> Dst`
+    /// for a lossless integer widening ([`int_widen_lossless`]).
+    IntFromWiden {
+        src: IntTy,
+        dst: IntTy,
+    },
+    /// `core::ops::range::RangeInclusive::<Idx>::new(start: Idx, end: Idx)`.
+    RangeInclusiveNew {
+        idx: Ty,
+    },
+    /// `core::str::<impl str>::as_ptr(&self) -> *const u8`.
+    StrAsPtr,
+    /// `<[T; N] as core::clone::Clone>::clone(&self) -> [T; N]` for
+    /// pointer-free `TrivialClone` data `T`.
+    ArrayCopyClone {
+        elem: Ty,
+        len: usize,
+    },
+    /// `core::str::<impl str>::trim_end_matches::<char>(&self, pat: char) ->
+    /// &str`.
+    StrTrimEndMatchesChar,
+}
+
+/// Whether every value of `src` is a value of `dst`, so that
+/// `<dst as From<src>>::from` is a lossless widening (matching
+/// `Trusted.MirSemantics.intWidenLosslessV2`): a same-signedness widening
+/// needs at least as many bits, and an unsigned-to-signed widening strictly
+/// more.
+pub fn int_widen_lossless(src: IntTy, dst: IntTy) -> bool {
+    let (src_bits, dst_bits) = (src.width.bits(), dst.width.bits());
+    if src.signed == dst.signed { src_bits <= dst_bits } else { !src.signed && src_bits < dst_bits }
 }
 
 /// A `core::num` arithmetic method that Profile v1 calls through its pinned
@@ -1054,6 +1085,7 @@ impl Terminator {
                     | CoreCallOp::PtrCopy { elem, .. }
                     | CoreCallOp::PtrCopyFrom { elem }
                     | CoreCallOp::ArrayEq { elem, .. }
+                    | CoreCallOp::ArrayCopyClone { elem, .. }
                     | CoreCallOp::VecNew { elem }
                     | CoreCallOp::VecWithCapacity { elem } => 1 + elem.ast_nodes(),
                     CoreCallOp::MemReplace { ty }
@@ -1076,6 +1108,7 @@ impl Terminator {
                     | CoreCallOp::SimdSplat { ty }
                     | CoreCallOp::SimdFromArray { ty }
                     | CoreCallOp::SimdToArray { ty }
+                    | CoreCallOp::RangeInclusiveNew { idx: ty }
                     | CoreCallOp::PtrReadUnaligned { ty, .. }
                     | CoreCallOp::PtrWriteUnaligned { ty }
                     | CoreCallOp::PtrRead { ty, .. }
@@ -1194,7 +1227,10 @@ impl Terminator {
                     | CoreCallOp::UnitPartialEq { .. }
                     | CoreCallOp::AtomicFence
                     | CoreCallOp::AtomicCompilerFence
-                    | CoreCallOp::SpinLoop => 1,
+                    | CoreCallOp::SpinLoop
+                    | CoreCallOp::IntFromWiden { .. }
+                    | CoreCallOp::StrAsPtr
+                    | CoreCallOp::StrTrimEndMatchesChar => 1,
                 };
                 1 + op_nodes + args.iter().map(Operand::ast_nodes).sum::<usize>() + dst.ast_nodes()
             }

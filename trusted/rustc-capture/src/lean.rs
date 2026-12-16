@@ -1329,6 +1329,24 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             ty_at(tys, ok_ty, indent),
             ty_at(tys, err_ty, indent)
         ),
+        CoreCallOp::IntFromWiden { src, dst } => format!(
+            "(Trusted.MirAst.CoreCallOp.intFromWiden Trusted.MirAst.IntWidth.{} {} \
+             Trusted.MirAst.IntWidth.{} {})",
+            src.width.lean_name(),
+            src.signed,
+            dst.width.lean_name(),
+            dst.signed
+        ),
+        CoreCallOp::RangeInclusiveNew { idx } => {
+            format!("(Trusted.MirAst.CoreCallOp.rangeInclusiveNew {})", ty_at(tys, idx, indent))
+        }
+        CoreCallOp::StrAsPtr => "Trusted.MirAst.CoreCallOp.strAsPtr".into(),
+        CoreCallOp::ArrayCopyClone { elem, len } => {
+            format!("(Trusted.MirAst.CoreCallOp.arrayCopyClone {} {len})", ty_at(tys, elem, indent))
+        }
+        CoreCallOp::StrTrimEndMatchesChar => {
+            "Trusted.MirAst.CoreCallOp.strTrimEndMatchesChar".into()
+        }
         CoreCallOp::UsizeUncheckedSub => "Trusted.MirAst.CoreCallOp.usizeUncheckedSub".into(),
         CoreCallOp::IntToLeBytes { int_ty } => format!(
             "(Trusted.MirAst.CoreCallOp.intToLeBytes Trusted.MirAst.IntWidth.{} {})",

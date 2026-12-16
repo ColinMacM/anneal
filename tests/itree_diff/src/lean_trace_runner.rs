@@ -2400,6 +2400,7 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .maybeUninitWrite _ | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
               | .maybeUninitAssumeInitRead _ | .maybeUninitAssumeInitRef _
               | .maybeUninitAssumeInitMut _
+              | .strAsPtr | .arrayCopyClone _ _ | .strTrimEndMatchesChar
               | .atomicLoad _ | .atomicStore _ | .atomicSwap _
               | .atomicCompareExchange _ | .atomicCompareExchangeWeak _
               | .atomicFetchAdd _ | .atomicFetchSub _ | .atomicFetchAnd _
@@ -2423,6 +2424,7 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .manuallyDropNew _ | .manuallyDropIntoInner _
               | .maybeUninitUninit _ | .maybeUninitNew _ | .maybeUninitZeroed _
               | .maybeUninitAssumeInit _
+              | .intFromWiden _ _ _ _ | .rangeInclusiveNew _
               | .unsafeCellNew _ | .unsafeCellIntoInner _
               | .cellNew _ | .cellIntoInner _
               | .atomicNew _ | .atomicIntoInner _

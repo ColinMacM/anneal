@@ -34,7 +34,7 @@ pub use serialize::{
 };
 pub use terminators::{
     AbiKind, AssertKind, CallVia, CoreCallOp, FutexEff, SysrootNumKind, SysrootNumOp, Terminator,
-    UnwindAction, UnwindTerminateReason, VTableDesc, VTableMethodEntry,
+    UnwindAction, UnwindTerminateReason, VTableDesc, VTableMethodEntry, int_widen_lossless,
 };
 #[cfg(test)]
 pub use types::check_use_retag;

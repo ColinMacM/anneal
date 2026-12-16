@@ -354,6 +354,53 @@ Every other external `Call` remains `.unsupported`.
   pointer-free, `Freeze` data type `T = ty`. `MaybeUninit<T>` is the
   `.union_` with fields `[.unit, ManuallyDrop<T>]` and `T`'s layout (see
   `isMaybeUninitTyV2` and `execCoreCallOp`).
+- `.intFromWiden srcWidth srcSigned dstWidth dstSigned` models the lossless
+  integer widenings `core::convert::num::<impl From<Src> for Dst>::from`
+  (`impl_from!`, `library/core/src/convert/num.rs:72-86`, same pin), such as
+  `usize::from(u8)`:
+
+  > "fn from(small: $small) -> Self {"
+  > "    debug_assert!(<$large>::MIN as i128 <= <$small>::MIN as i128);"
+  > "    debug_assert!(<$small>::MAX as u128 <= <$large>::MAX as u128);"
+  > "    small as Self"
+  > "}"
+
+  Narrowing and lossy sign-changing pairs fail closed (`intWidenLosslessV2`).
+- `.rangeInclusiveNew idx` models `core::ops::range::RangeInclusive::<Idx>::new`
+  (`library/core/src/ops/range.rs:390-392`, same pin) for `Idx = idx`. The
+  result is the synthetic `.struct_` lowering of `RangeInclusive<Idx>`, whose
+  fields are `[start, end, exhausted]` (`isRangeInclusiveTyV2`):
+
+  > "pub const fn new(start: Idx, end: Idx) -> Self {"
+  > "    Self { start, end, exhausted: false }"
+  > "}"
+- `.strAsPtr` models `core::str::<impl str>::as_ptr`
+  (`library/core/src/str/mod.rs:574-576`, same pin):
+
+  > "pub const fn as_ptr(&self) -> *const u8 {"
+  > "    self as *const str as *const u8"
+  > "}"
+- `.arrayCopyClone elem len` models `<[T; N] as Clone>::clone` for
+  `T = elem`, `N = len`, when `T` is pointer-free `TrivialClone` data, whose
+  `SpecArrayClone` specialization copies the array
+  (`library/core/src/array/mod.rs:447-451,482-487`, same pin):
+
+  > "fn clone(&self) -> Self {"
+  > "    SpecArrayClone::clone(self)"
+  > "}"
+  > "impl<T: TrivialClone> SpecArrayClone for T {"
+  > "    fn clone<const N: usize>(array: &[T; N]) -> [T; N] {"
+  > "        unsafe { ptr::read(array) }"
+- `.strTrimEndMatchesChar` models `core::str::<impl str>::trim_end_matches`
+  with a `char` pattern (`P = char`, `library/core/src/str/mod.rs:2627-2638`,
+  same pin). Every other `Pattern` stays unsupported:
+
+  > "let mut j = 0;"
+  > "let mut matcher = pat.into_searcher(self);"
+  > "if let Some((_, b)) = matcher.next_reject_back() {"
+  > "    j = b;"
+  > "}"
+  > "unsafe { self.get_unchecked(0..j) }"
 
 Each semantic definition cited above quotes the corresponding `core` safety
 contract at `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`. -/
@@ -535,6 +582,12 @@ inductive CoreCallOp where
   | spinLoop
   | resultIsOk (okTy errTy : MirTy)
   | resultIsErr (okTy errTy : MirTy)
+  | intFromWiden (srcWidth : IntWidth) (srcSigned : Bool) (dstWidth : IntWidth)
+      (dstSigned : Bool)
+  | rangeInclusiveNew (idx : MirTy)
+  | strAsPtr
+  | arrayCopyClone (elem : MirTy) (len : Nat)
+  | strTrimEndMatchesChar
 
 /-- Closed set of `core::num` primitive arithmetic operations supported via
 pinned sysroot-body lowering (verified at capture time against `core`'s

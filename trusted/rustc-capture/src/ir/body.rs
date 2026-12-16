@@ -19,6 +19,7 @@ use super::{
     terminators::{
         AbiKind, AssertKind, CallVia, CoreCallOp, Terminator, UnwindAction, VTableDesc,
         check_move_definitely_disjoint, check_move_disjoint, check_switch_targets,
+        int_widen_lossless,
     },
     types::{
         AdtTagEncoding, IntTy, IntWidth, KeyedEnum, Mutability, StructTy, TbLocalFacts, Ty,
@@ -31,6 +32,19 @@ use super::{
 /// `Trusted.MirSemantics.isMaybeUninitTyV2`).
 fn is_maybe_uninit_ty(mu: &Ty, inner: &Ty) -> bool {
     matches!(mu, Ty::Union(uty) if uty.is_maybe_uninit_of(inner))
+}
+
+/// Whether `ty` is the synthetic struct lowering of
+/// `core::ops::range::RangeInclusive<idx>`, whose fields are
+/// `start: idx, end: idx, exhausted: bool` (matching
+/// `Trusted.MirSemantics.isRangeInclusiveTyV2`).
+fn is_range_inclusive_ty(ty: &Ty, idx: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Struct(sty)
+            if sty.is_synthetic()
+                && matches!(sty.fields(), [start, end, Ty::Bool] if start == idx && end == idx)
+    )
 }
 
 fn is_transparent_1_wrapper(wrapper: &Ty, inner: &Ty) -> bool {
@@ -3612,6 +3626,57 @@ impl Body {
                                     mutability: Mutability::Mut,
                                     pointee: Box::new(ty.clone()),
                                 } => {}
+                        // Lossless `<Dst as From<Src>>::from` widenings
+                        // (`Trusted.MirSemantics.intWidenLosslessV2`).
+                        (CoreCallOp::IntFromWiden { src, dst }, [arg_ty])
+                            if *arg_ty == Ty::Int(*src)
+                                && dst_ty == Ty::Int(*dst)
+                                && int_widen_lossless(*src, *dst) => {}
+                        // `RangeInclusive::<Idx>::new(start, end)` over data
+                        // `Idx`, returning the synthetic range struct.
+                        (CoreCallOp::RangeInclusiveNew { idx }, [start_ty, end_ty])
+                            if *start_ty == *idx
+                                && *end_ty == *idx
+                                && idx.is_supported_v2_data()
+                                && is_range_inclusive_ty(&dst_ty, idx)
+                                && dst_ty.v2_layout().is_some() => {}
+                        // `str::as_ptr(&self) -> *const u8`.
+                        (
+                            CoreCallOp::StrAsPtr,
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if **pointee == Ty::Str
+                            && dst_ty
+                                == Ty::RawPtr {
+                                    mutability: Mutability::Shared,
+                                    pointee: Box::new(Ty::Int(IntTy {
+                                        width: IntWidth::I8,
+                                        signed: false,
+                                    })),
+                                } => {}
+                        // `<[T; N] as Clone>::clone(&self) -> [T; N]` over
+                        // pointer-free data `T` without interior mutability
+                        // or function pointers.
+                        (
+                            CoreCallOp::ArrayCopyClone { elem, len },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if **pointee
+                            == (Ty::Array { elem: Box::new(elem.clone()), len: *len })
+                            && dst_ty == **pointee
+                            && pointee.is_supported_v2_data()
+                            && !elem.contains_unsafe_cell_or_atomic()
+                            && !elem.has_fn_ptr_v2()
+                            && pointee.v2_layout().is_some() => {}
+                        // `str::trim_end_matches::<char>(&self, pat: char) ->
+                        // &str`.
+                        (
+                            CoreCallOp::StrTrimEndMatchesChar,
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }, Ty::Char],
+                        ) if **pointee == Ty::Str
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: Mutability::Shared,
+                                    pointee: Box::new(Ty::Str),
+                                } => {}
                         _ => {
                             return Err(format!(
                                 "invalid CoreCall {op:?} arguments {arg_tys:?} -> {dst_ty:?}"
@@ -3711,6 +3776,13 @@ impl Body {
                         | CoreCallOp::PtrCastConst { .. }
                         | CoreCallOp::NonNullDangling { .. }
                         | CoreCallOp::RawPtrEq { .. } => {
+                            check_move_definitely_disjoint(args, dst.local)?;
+                        }
+                        // Reference-taking `str` and array calls
+                        // (`Trusted.MirSemantics.coreCallOperandsAdmittedV2`).
+                        CoreCallOp::StrAsPtr
+                        | CoreCallOp::StrTrimEndMatchesChar
+                        | CoreCallOp::ArrayCopyClone { .. } => {
                             check_move_definitely_disjoint(args, dst.local)?;
                         }
                         _ => {}
@@ -4628,6 +4700,8 @@ impl Body {
                         | CoreCallOp::MemAlignOfVal { pointee: ty }
                         | CoreCallOp::BoxNew { pointee: ty }
                         | CoreCallOp::ArrayEq { elem: ty, .. }
+                        | CoreCallOp::ArrayCopyClone { elem: ty, .. }
+                        | CoreCallOp::RangeInclusiveNew { idx: ty }
                         | CoreCallOp::SliceIndexRange { elem: ty, .. }
                         | CoreCallOp::SliceIndexRangeFrom { elem: ty, .. }
                         | CoreCallOp::SliceIndexRangeTo { elem: ty, .. }
@@ -4751,7 +4825,10 @@ impl Body {
                         | CoreCallOp::UnitPartialEq { .. }
                         | CoreCallOp::AtomicFence
                         | CoreCallOp::AtomicCompilerFence
-                        | CoreCallOp::SpinLoop => {}
+                        | CoreCallOp::SpinLoop
+                        | CoreCallOp::IntFromWiden { .. }
+                        | CoreCallOp::StrAsPtr
+                        | CoreCallOp::StrTrimEndMatchesChar => {}
                     }
                     for a in args {
                         a.for_each_ty(f);

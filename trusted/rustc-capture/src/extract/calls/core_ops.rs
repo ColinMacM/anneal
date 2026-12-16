@@ -520,6 +520,12 @@ pub(in crate::extract) fn core_call_op<'tcx>(
     if let Some(op) = try_maybe_uninit_core_call_op(tcx, typing_env, def_id, fn_args)? {
         return Ok(op);
     }
+    if let Some(op) = try_int_from_widen_core_call_op(tcx, typing_env, def_id, fn_args)? {
+        return Ok(op);
+    }
+    if let Some(op) = try_array_copy_clone_core_call_op(tcx, typing_env, def_id, fn_args)? {
+        return Ok(op);
+    }
     if let Some(op) = try_verify_sysroot_fmt_write_str_call(tcx, typing_env, def_id, fn_args)? {
         return Ok(op);
     }
@@ -1757,8 +1763,134 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 _ => unreachable!(),
             }
         }
+        // `self as *const str as *const u8`.
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/str/mod.rs#L574-L576
+        "core::str::<impl str>::as_ptr" => Ok(ir::CoreCallOp::StrAsPtr),
+        // `trim_end_matches::<P: Pattern>` is modeled only for `P = char`
+        // (`CharSearcher`); every other pattern stays refused.
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/str/mod.rs#L2627-L2638
+        "core::str::<impl str>::trim_end_matches" => {
+            match fn_args.first().and_then(|a| a.as_type()).map(|t| t.kind()) {
+                Some(ty::Char) => Ok(ir::CoreCallOp::StrTrimEndMatchesChar),
+                _ => Err(format!("unsupported `{path}` pattern type in {fn_args:?}: only `char`")),
+            }
+        }
+        // `Self { start, end, exhausted: false }` for data `Idx`, whose
+        // `RangeInclusive<Idx>` lowers to a `rustc`-verified synthetic struct
+        // (`extract::types`).
+        // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/ops/range.rs#L390-L392
+        "core::ops::range::RangeInclusive::<Idx>::new" => {
+            let idx_raw = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing index type argument in {path}"))?;
+            let idx = ty(tcx, idx_raw)?;
+            if !idx.is_supported_v2_data() {
+                return Err(format!("unsupported {path} index type {idx:?}"));
+            }
+            verify_v2_layout_matches(tcx, typing_env, &path, idx_raw, &idx, "index")?;
+            Ok(ir::CoreCallOp::RangeInclusiveNew { idx })
+        }
         _ => Err(format!("unsupported core/alloc call `{path}`")),
     }
+}
+
+/// Classify `<Dst as core::convert::From<Src>>::from` for primitive integers
+/// `Src` and `Dst` into [`ir::CoreCallOp::IntFromWiden`] when the call
+/// resolves to one of the lossless `impl_from!` impls in sysroot
+/// `core::convert::num` and the pair is a lossless widening
+/// ([`ir::int_widen_lossless`]). Every other integer `From` call (such as the
+/// reflexive `impl<T> From<T> for T`) fails closed.
+/// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/convert/num.rs#L72-L130
+fn try_int_from_widen_core_call_op<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    def_id: DefId,
+    fn_args: ty::GenericArgsRef<'tcx>,
+) -> Result<Option<ir::CoreCallOp>> {
+    if core_def_path(tcx, def_id).as_deref() != Some("core::convert::From::from") {
+        return Ok(None);
+    }
+    let (Some(dst_raw), Some(src_raw)) = (
+        fn_args.first().and_then(|a| a.as_type()),
+        fn_args.get(1).and_then(|a| a.as_type()),
+    ) else {
+        return Ok(None);
+    };
+    let is_int = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Int(_) | ty::Uint(_));
+    if !is_int(dst_raw) || !is_int(src_raw) {
+        return Ok(None);
+    }
+    let (ir::Ty::Int(dst), ir::Ty::Int(src)) = (ty(tcx, dst_raw)?, ty(tcx, src_raw)?) else {
+        return Err(format!("unsupported integer `From` conversion {src_raw:?} -> {dst_raw:?}"));
+    };
+    let resolved = match ty::Instance::try_resolve(tcx, typing_env, def_id, fn_args) {
+        Ok(Some(inst)) => core_def_path(tcx, inst.def_id()),
+        _ => None,
+    };
+    if !resolved.as_deref().is_some_and(|p| p.starts_with("core::convert::num::"))
+        || !ir::int_widen_lossless(src, dst)
+    {
+        return Err(format!(
+            "unsupported integer `From` conversion {src_raw:?} -> {dst_raw:?} \
+             (resolved to {resolved:?}): only lossless widenings are modeled"
+        ));
+    }
+    Ok(Some(ir::CoreCallOp::IntFromWiden { src, dst }))
+}
+
+/// Classify `<[T; N] as core::clone::Clone>::clone` into
+/// [`ir::CoreCallOp::ArrayCopyClone`] when the call resolves to sysroot
+/// `core::array`'s impl and `T` is `TrivialClone`
+/// ([`implements_trivial_clone`]), so `SpecArrayClone` copies the array
+/// (`ptr::read(array)`), and when
+/// `[T; N]` is pointer-free data without interior mutability or function
+/// pointers whose modeled layout matches `rustc`'s. Other element types fail
+/// closed: their `clone` may run arbitrary `T::clone` code.
+/// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/array/mod.rs#L447-L488
+fn try_array_copy_clone_core_call_op<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    def_id: DefId,
+    fn_args: ty::GenericArgsRef<'tcx>,
+) -> Result<Option<ir::CoreCallOp>> {
+    if core_def_path(tcx, def_id).as_deref() != Some("core::clone::Clone::clone") {
+        return Ok(None);
+    }
+    let Some(self_raw) = fn_args.first().and_then(|a| a.as_type()) else {
+        return Ok(None);
+    };
+    let ty::Array(elem_raw, _) = *self_raw.kind() else {
+        return Ok(None);
+    };
+    let resolved = match ty::Instance::try_resolve(tcx, typing_env, def_id, fn_args) {
+        Ok(Some(inst)) => core_def_path(tcx, inst.def_id()),
+        _ => None,
+    };
+    if !resolved.as_deref().is_some_and(|p| p.starts_with("core::array::")) {
+        return Err(format!(
+            "unsupported array `Clone::clone` on {self_raw:?} (resolved to {resolved:?})"
+        ));
+    }
+    let Some(trivial_clone) = tcx.lang_items().get(rustc_hir::LangItem::TrivialClone) else {
+        return Err("missing `TrivialClone` lang item for array `Clone::clone`".into());
+    };
+    if !implements_trivial_clone(tcx, trivial_clone, elem_raw) {
+        return Err(format!(
+            "array `Clone::clone` on element type {elem_raw:?}, which is not `TrivialClone`, \
+             is unsupported"
+        ));
+    }
+    let ir::Ty::Array { elem, len } = ty(tcx, self_raw)? else {
+        return Err(format!("unsupported array `Clone::clone` type {self_raw:?}"));
+    };
+    let arr = ir::Ty::Array { elem: elem.clone(), len };
+    if !arr.is_supported_v2_data() || elem.contains_unsafe_cell_or_atomic() || elem.has_fn_ptr_v2()
+    {
+        return Err(format!("unsupported array `Clone::clone` type {arr:?}"));
+    }
+    verify_v2_layout_matches(tcx, typing_env, "array Clone::clone", self_raw, &arr, "array")?;
+    Ok(Some(ir::CoreCallOp::ArrayCopyClone { elem: *elem, len }))
 }
 
 /// `<Vec<T, A> as Index<I>>` is generic over every `I: SliceIndex<[T]>`

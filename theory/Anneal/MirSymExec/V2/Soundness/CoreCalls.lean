@@ -226,6 +226,11 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .cellReplace _ => false
   | .cellGetMut _ => false
   | .cellIntoInner _ => false
+  | .intFromWiden _ _ _ _ => false
+  | .rangeInclusiveNew _ => false
+  | .strAsPtr => false
+  | .arrayCopyClone _ _ => false
+  | .strTrimEndMatchesChar => false
 
 private theorem symEvalIntToBytesArg?_sound (args : List Val)
     (base : MemoryState) {endian : TargetEndian} {w : IntWidth} {s : Bool}
@@ -757,6 +762,8 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | maybeUninitWrite _ | maybeUninitAsPtr _ | maybeUninitAsMutPtr _
   | maybeUninitAssumeInit _ | maybeUninitAssumeInitRead _
   | maybeUninitAssumeInitRef _ | maybeUninitAssumeInitMut _ => cases hCore
+  | intFromWiden _ _ _ _ | rangeInclusiveNew _ | strAsPtr | arrayCopyClone _ _
+  | strTrimEndMatchesChar => cases hCore
 
 end Anneal.MirSymExec.V2
 

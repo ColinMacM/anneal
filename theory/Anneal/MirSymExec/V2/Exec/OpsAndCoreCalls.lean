@@ -453,6 +453,8 @@ matching `projectValFieldV2`. -/
   | .maybeUninitWrite _ | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
   | .maybeUninitAssumeInit _ | .maybeUninitAssumeInitRead _
   | .maybeUninitAssumeInitRef _ | .maybeUninitAssumeInitMut _ => none
+  | .intFromWiden _ _ _ _ | .rangeInclusiveNew _ | .strAsPtr | .arrayCopyClone _ _
+  | .strTrimEndMatchesChar => none
 
 /-- Check whether `evalConstLit` / empty-decode evaluates `.constant c` cleanly
 (`0` `_sparseCasesOn`). -/

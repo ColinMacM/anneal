@@ -3606,3 +3606,323 @@ fn c_void_and_maybe_uninit_byte_array_pointees_validate() {
     )
     .expect("write_unaligned::<[MaybeUninit<u8>; 8]>");
 }
+
+#[test]
+fn primitive_core_calls_validate_signatures_and_operands() {
+    let int = |width: IntWidth, signed: bool| IntTy { width, signed };
+    let u8_i = int(IntWidth::I8, false);
+    let u16_i = int(IntWidth::I16, false);
+    let u32_i = int(IntWidth::I32, false);
+    let i8_i = int(IntWidth::I8, true);
+    let i16_i = int(IntWidth::I16, true);
+    let i32_i = int(IntWidth::I32, true);
+    let usize_i = int(IntWidth::Isize, false);
+    let isize_i = int(IntWidth::Isize, true);
+    let shared = |t: Ty| Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(t) };
+    let mutable = |t: Ty| Ty::Ref { mutability: Mutability::Mut, pointee: Box::new(t) };
+    let raw = |m: Mutability, t: Ty| Ty::RawPtr { mutability: m, pointee: Box::new(t) };
+    let arr = |elem: Ty, len: usize| Ty::Array { elem: Box::new(elem), len };
+    let range_inc = |idx: Ty, size: usize, align_log2: u32, offsets: Vec<usize>, key: &str| {
+        Ty::Struct(
+            StructTy::try_new_synthetic(
+                key.into(),
+                size,
+                align_log2,
+                offsets,
+                vec![idx.clone(), idx, Ty::Bool],
+            )
+            .expect("synthetic RangeInclusive"),
+        )
+    };
+    let ri_usize = range_inc(
+        usize_ty(),
+        24,
+        3,
+        vec![0, 8, 16],
+        "anneal:adt:v1:core::ops::range::RangeInclusive<usize>",
+    );
+    let ri_u8 = range_inc(
+        u8_ty(),
+        3,
+        0,
+        vec![0, 1, 2],
+        "anneal:adt:v1:core::ops::range::RangeInclusive<u8>",
+    );
+    // Same layout as `RangeInclusive<usize>`, but crate-local (not synthetic).
+    let local_triple = Ty::Struct(
+        StructTy::try_new(91, 24, 3, vec![0, 8, 16], vec![usize_ty(), usize_ty(), Ty::Bool])
+            .unwrap(),
+    );
+    // Synthetic, but with the `bool` first.
+    let ri_swapped = Ty::Struct(
+        StructTy::try_new_synthetic(
+            "anneal:adt:v1:swapped_range".into(),
+            24,
+            3,
+            vec![16, 0, 8],
+            vec![Ty::Bool, usize_ty(), usize_ty()],
+        )
+        .expect("swapped struct"),
+    );
+
+    // `StrAsPtr` returns a raw pointer from a reference, which Profile v2's
+    // no-mix rule refuses, so raw-pointer results are checked under Tree
+    // Borrows (Profile v3).
+    let call_body_n =
+        |arg_count: usize, dst_ty: Ty, arg_tys: Vec<Ty>, args: Vec<Operand>, op: CoreCallOp| {
+            let mode = if matches!(dst_ty, Ty::RawPtr { .. }) {
+                AliasingMode::TreeBorrowsV3
+            } else {
+                AliasingMode::NoAliasingV2
+            };
+            let mut locals = vec![dst_ty];
+            locals.extend(arg_tys);
+            Body::try_new_with_mode(
+                arg_count,
+                true,
+                locals,
+                vec![
+                    Block {
+                        statements: vec![],
+                        terminator: Terminator::CoreCall {
+                            op,
+                            args,
+                            dst: place(0, vec![]),
+                            target: Some(1),
+                            unwind: UnwindAction::Continue,
+                        },
+                        cleanup: false,
+                    },
+                    Block { statements: vec![], terminator: Terminator::Ret, cleanup: false },
+                ],
+                "rust-path-v1::primitive_core_call_sig_guard".into(),
+                BTreeSet::new(),
+                AbiKind::Rust,
+                mode,
+            )
+        };
+    let call_body = |dst_ty: Ty, arg_tys: Vec<Ty>, args: Vec<Operand>, op: CoreCallOp| {
+        call_body_n(arg_tys.len(), dst_ty, arg_tys, args, op)
+    };
+    let copies = |n: usize| (0..n).map(|i| Operand::Copy { local: (i + 1) as u32 }).collect();
+    let ok = |label: &str, dst_ty: Ty, arg_tys: Vec<Ty>, op: CoreCallOp| {
+        let n = arg_tys.len();
+        if let Err(err) = call_body(dst_ty, arg_tys, copies(n), op) {
+            panic!("{label}: expected admission, got `{err}`");
+        }
+    };
+    let invalid = |label: &str, dst_ty: Ty, arg_tys: Vec<Ty>, op: CoreCallOp| {
+        let n = arg_tys.len();
+        let err = call_body(dst_ty, arg_tys, copies(n), op)
+            .expect_err(&format!("{label}: expected CoreCall rejection"));
+        assert!(err.contains("invalid CoreCall"), "{label}: unexpected error `{err}`");
+    };
+
+    // `int_widen_lossless` admits exactly the lossless pairs.
+    for (src, dst, expected) in [
+        (u8_i, usize_i, true),
+        (u8_i, u16_i, true),
+        (u16_i, usize_i, true),
+        (u8_i, isize_i, true),
+        (u8_i, i16_i, true),
+        (i8_i, i32_i, true),
+        (i16_i, isize_i, true),
+        (u32_i, u32_i, true),
+        (u16_i, u8_i, false),
+        (usize_i, u32_i, false),
+        (i8_i, u16_i, false),
+        (i8_i, usize_i, false),
+        (u8_i, i8_i, false),
+        (u32_i, i32_i, false),
+    ] {
+        assert_eq!(crate::ir::int_widen_lossless(src, dst), expected, "{src:?} -> {dst:?}");
+    }
+
+    let shared_str = shared(Ty::Str);
+    let ok_cases = vec![
+        (
+            "int_from_widen_u8_usize",
+            usize_ty(),
+            vec![u8_ty()],
+            CoreCallOp::IntFromWiden { src: u8_i, dst: usize_i },
+        ),
+        (
+            "int_from_widen_i8_i32",
+            Ty::Int(i32_i),
+            vec![Ty::Int(i8_i)],
+            CoreCallOp::IntFromWiden { src: i8_i, dst: i32_i },
+        ),
+        (
+            "range_inclusive_new_usize",
+            ri_usize.clone(),
+            vec![usize_ty(), usize_ty()],
+            CoreCallOp::RangeInclusiveNew { idx: usize_ty() },
+        ),
+        (
+            "range_inclusive_new_u8",
+            ri_u8.clone(),
+            vec![u8_ty(), u8_ty()],
+            CoreCallOp::RangeInclusiveNew { idx: u8_ty() },
+        ),
+        (
+            "str_as_ptr",
+            raw(Mutability::Shared, u8_ty()),
+            vec![shared_str.clone()],
+            CoreCallOp::StrAsPtr,
+        ),
+        (
+            "array_copy_clone_u8_4",
+            arr(u8_ty(), 4),
+            vec![shared(arr(u8_ty(), 4))],
+            CoreCallOp::ArrayCopyClone { elem: u8_ty(), len: 4 },
+        ),
+        (
+            "array_copy_clone_nested",
+            arr(arr(u32_ty(), 2), 3),
+            vec![shared(arr(arr(u32_ty(), 2), 3))],
+            CoreCallOp::ArrayCopyClone { elem: arr(u32_ty(), 2), len: 3 },
+        ),
+        (
+            "str_trim_end_matches_char",
+            shared_str.clone(),
+            vec![shared_str.clone(), Ty::Char],
+            CoreCallOp::StrTrimEndMatchesChar,
+        ),
+    ];
+    for (label, dst_ty, arg_tys, op) in ok_cases {
+        ok(label, dst_ty, arg_tys, op);
+    }
+
+    let invalid_cases = vec![
+        (
+            "int_from_widen_narrowing",
+            u8_ty(),
+            vec![usize_ty()],
+            CoreCallOp::IntFromWiden { src: usize_i, dst: u8_i },
+        ),
+        (
+            "int_from_widen_signed_to_unsigned",
+            usize_ty(),
+            vec![Ty::Int(i8_i)],
+            CoreCallOp::IntFromWiden { src: i8_i, dst: usize_i },
+        ),
+        (
+            "int_from_widen_arg_mismatch",
+            usize_ty(),
+            vec![u32_ty()],
+            CoreCallOp::IntFromWiden { src: u8_i, dst: usize_i },
+        ),
+        (
+            "int_from_widen_dst_mismatch",
+            Ty::Int(u16_i),
+            vec![u8_ty()],
+            CoreCallOp::IntFromWiden { src: u8_i, dst: usize_i },
+        ),
+        (
+            "range_inclusive_new_local_struct",
+            local_triple,
+            vec![usize_ty(), usize_ty()],
+            CoreCallOp::RangeInclusiveNew { idx: usize_ty() },
+        ),
+        (
+            "range_inclusive_new_swapped_fields",
+            ri_swapped,
+            vec![usize_ty(), usize_ty()],
+            CoreCallOp::RangeInclusiveNew { idx: usize_ty() },
+        ),
+        (
+            "range_inclusive_new_idx_mismatch",
+            ri_usize.clone(),
+            vec![u8_ty(), u8_ty()],
+            CoreCallOp::RangeInclusiveNew { idx: usize_ty() },
+        ),
+        (
+            "range_inclusive_new_wrong_struct_idx",
+            ri_u8,
+            vec![usize_ty(), usize_ty()],
+            CoreCallOp::RangeInclusiveNew { idx: usize_ty() },
+        ),
+        (
+            "range_inclusive_new_one_arg",
+            ri_usize,
+            vec![usize_ty()],
+            CoreCallOp::RangeInclusiveNew { idx: usize_ty() },
+        ),
+        (
+            "str_as_ptr_mut_dst",
+            raw(Mutability::Mut, u8_ty()),
+            vec![shared_str.clone()],
+            CoreCallOp::StrAsPtr,
+        ),
+        (
+            "str_as_ptr_slice_arg",
+            raw(Mutability::Shared, u8_ty()),
+            vec![shared(Ty::Slice { elem: Box::new(u8_ty()) })],
+            CoreCallOp::StrAsPtr,
+        ),
+        (
+            "array_copy_clone_mut_self",
+            arr(u8_ty(), 4),
+            vec![mutable(arr(u8_ty(), 4))],
+            CoreCallOp::ArrayCopyClone { elem: u8_ty(), len: 4 },
+        ),
+        (
+            "array_copy_clone_len_mismatch",
+            arr(u8_ty(), 4),
+            vec![shared(arr(u8_ty(), 3))],
+            CoreCallOp::ArrayCopyClone { elem: u8_ty(), len: 4 },
+        ),
+        (
+            "array_copy_clone_dst_mismatch",
+            arr(u8_ty(), 3),
+            vec![shared(arr(u8_ty(), 4))],
+            CoreCallOp::ArrayCopyClone { elem: u8_ty(), len: 4 },
+        ),
+        (
+            "array_copy_clone_elem_mismatch",
+            arr(u32_ty(), 4),
+            vec![shared(arr(u32_ty(), 4))],
+            CoreCallOp::ArrayCopyClone { elem: u8_ty(), len: 4 },
+        ),
+        (
+            "str_trim_end_matches_str_pattern",
+            shared_str.clone(),
+            vec![shared_str.clone(), shared_str.clone()],
+            CoreCallOp::StrTrimEndMatchesChar,
+        ),
+        (
+            "str_trim_end_matches_bad_dst",
+            shared(Ty::Slice { elem: Box::new(u8_ty()) }),
+            vec![shared_str.clone(), Ty::Char],
+            CoreCallOp::StrTrimEndMatchesChar,
+        ),
+    ];
+    for (label, dst_ty, arg_tys, op) in invalid_cases {
+        invalid(label, dst_ty, arg_tys, op);
+    }
+
+    // The reference-taking calls refuse a projected `MovePlace` operand
+    // (`moveDefinitelyDisjoint`). The operand moves field `.0` out of a
+    // `struct(&[u8; 4])`.
+    let holder = Ty::Struct(
+        StructTy::try_new_synthetic_ptr_or_ref(
+            "anneal:adt:v1:holder".into(),
+            8,
+            3,
+            vec![0],
+            vec![shared(arr(u8_ty(), 4))],
+        )
+        .expect("holder struct"),
+    );
+    let err = call_body_n(
+        0,
+        arr(u8_ty(), 4),
+        vec![holder],
+        vec![Operand::MovePlace {
+            place: place(1, vec![PlaceElem::Field { index: 0, ty: shared(arr(u8_ty(), 4)) }]),
+        }],
+        CoreCallOp::ArrayCopyClone { elem: u8_ty(), len: 4 },
+    )
+    .expect_err("array clone: projected MovePlace must be refused");
+    assert!(err.contains("projected MovePlace"), "unexpected error `{err}`");
+}
