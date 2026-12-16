@@ -979,6 +979,18 @@ pub(super) fn check_cast_types_for_mode(
                 )),
             }
         }
+        // Under Tree Borrows, pointer-bearing byte reinterpretations (for
+        // example `MaybeUninit<S> -> S`, or between two `#[repr(C)]` structs
+        // with raw pointers at the same offsets) execute via
+        // `Trusted.MirSemantics.evalPtrTransmuteTb`, keeping provenance and
+        // per-byte-offset tags (`isPtrTransmutePairTb`). Capture additionally
+        // checks `rustc`'s layout of both sides
+        // (`extract::rvalues::mir_transmute_repr_witness_check`).
+        (CastKind::Transmute, s, d)
+            if mode == AliasingMode::TreeBorrowsV3 && Ty::is_ptr_transmute_pair_tb(s, d) =>
+        {
+            Ok(())
+        }
         (
             CastKind::Transmute,
             Ty::RawPtr {

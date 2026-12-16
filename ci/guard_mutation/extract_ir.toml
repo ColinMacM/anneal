@@ -91,7 +91,9 @@ anchor = """
                             ) if **s_pt == *elem
                                 && **d_pt == *elem
                                 && elem.is_sized()
-                                && elem.is_supported_v2_pointee()
+                                && (elem.is_supported_v2_pointee()
+                                    || (mode == AliasingMode::TreeBorrowsV3
+                                        && elem.is_ptr_copy_elem_tb()))
                                 && count_ty == usize_ty => {}"""
 replacement = """
                             ) if true => {

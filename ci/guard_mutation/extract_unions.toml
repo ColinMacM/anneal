@@ -6,8 +6,10 @@
 # This file may not be copied, modified, or distributed except according to
 # those terms.
 
-# Guards for pointer-free crate-local unions (`MirTy.union_`, `UnionTy`) and
-# raw-pointer aggregates (`Rvalue::AggregateRawPtr`).
+# Guards for crate-local unions (`MirTy.union_`, `UnionTy`; pointer-free in
+# Profile v2, optionally pointer-bearing under Profile v3 Tree Borrows),
+# pointer-bearing transmutes, and raw-pointer aggregates
+# (`Rvalue::AggregateRawPtr`).
 
 [[guards]]
 guard_id = "extract_union_drop_refused"
@@ -57,17 +59,19 @@ expected_baseline_diagnostic = "packed, simd, or scalable union representations 
 guard_id = "ir_union_data_field_only"
 target_file = "trusted/rustc-capture/src/ir/types.rs"
 mode = "unit"
-description = "UnionTy::try_new refuses union fields outside the pointer-free Profile v2 data fragment"
+description = "UnionTy::try_new refuses union fields outside the Profile v2 data fragment that are not pointer-bearing union fields"
 anchor = """
-            if !field.is_supported_v2_data() {
+            if !field.is_supported_v2_data() && !field.is_ptr_union_field_tb() {
                 return Err(format!(
-                    "union field {idx} of type {field:?} is outside the Profile v2 data fragment"
+                    "union field {idx} of type {field:?} is outside the Profile v2 data fragment \\
+                     and is not a pointer-bearing union field"
                 ));
             }"""
 replacement = """
-            if false && !field.is_supported_v2_data() {
+            if false && !field.is_supported_v2_data() && !field.is_ptr_union_field_tb() {
                 return Err(format!(
-                    "union field {idx} of type {field:?} is outside the Profile v2 data fragment"
+                    "union field {idx} of type {field:?} is outside the Profile v2 data fragment \\
+                     and is not a pointer-bearing union field"
                 ));
             }"""
 unit_test_name = "ir::tests::body_places::union_and_raw_ptr_aggregates_are_validated"
@@ -90,3 +94,45 @@ replacement = """
                                 );
                             }"""
 unit_test_name = "ir::tests::body_places::union_and_raw_ptr_aggregates_are_validated"
+
+[[guards]]
+guard_id = "ir_ptr_union_excludes_data_unions"
+target_file = "trusted/rustc-capture/src/ir/types.rs"
+mode = "unit"
+description = "Ty::is_ptr_union_tb excludes unions whose fields are all Profile v2 data, which keep provenance-free byte semantics"
+anchor = """
+                    && uty.fields().iter().all(Self::is_ptr_union_field_tb)
+                    && !uty.fields().iter().all(Self::is_supported_v2_data)"""
+replacement = """
+                    && uty.fields().iter().all(Self::is_ptr_union_field_tb)"""
+unit_test_name = "ir::tests::core_calls::pointer_bearing_unions_copies_and_transmutes_mirror_tree_borrows_predicates"
+
+[[guards]]
+guard_id = "ir_ptr_transmute_pair_requires_equal_layout"
+target_file = "trusted/rustc-capture/src/ir/types.rs"
+mode = "unit"
+description = "Ty::is_ptr_transmute_pair_tb requires equal Profile v2 size and alignment on both sides"
+anchor = """
+            && matches!(
+                (src.v2_layout(), dst.v2_layout()),
+                (Some(s), Some(d)) if s == d
+            )"""
+replacement = """
+            && matches!(
+                (src.v2_layout(), dst.v2_layout()),
+                (Some(_), Some(_))
+            )"""
+unit_test_name = "ir::tests::core_calls::pointer_bearing_unions_copies_and_transmutes_mirror_tree_borrows_predicates"
+
+[[guards]]
+guard_id = "ir_ptr_transmute_tree_borrows_only"
+target_file = "trusted/rustc-capture/src/ir/rvalues.rs"
+mode = "unit"
+description = "check_cast_types_for_mode admits pointer-bearing transmutes only under Tree Borrows"
+anchor = """
+        (CastKind::Transmute, s, d)
+            if mode == AliasingMode::TreeBorrowsV3 && Ty::is_ptr_transmute_pair_tb(s, d) =>"""
+replacement = """
+        (CastKind::Transmute, s, d)
+            if Ty::is_ptr_transmute_pair_tb(s, d) =>"""
+unit_test_name = "ir::tests::core_calls::pointer_bearing_unions_copies_and_transmutes_mirror_tree_borrows_predicates"

@@ -731,12 +731,15 @@ impl TbLocalFacts {
     }
 }
 
-/// Validated pointer-free union type matching `Trusted.MirAst.MirTy.union_`.
+/// Validated union type matching `Trusted.MirAst.MirTy.union_`.
 ///
 /// Private fields enforce the layout invariants mirrored in
 /// `Trusted.MirSemantics.layoutOfArrayV2` and `unionFieldSpansOkV2`: at least
 /// one field, every field in the pointer-free Profile v2 data fragment
-/// ([`Ty::is_supported_v2_data`]), all field offsets `0`, every field's size
+/// ([`Ty::is_supported_v2_data`]) or a pointer-bearing union field
+/// ([`Ty::is_ptr_union_field_tb`], admitted as a local only under Profile v3
+/// Tree Borrows by [`Ty::is_supported_tb_local`]), all field offsets `0`,
+/// every field's size
 /// and alignment within the union's, alignment at most `2^29`, and size a
 /// multiple of alignment below `2^61`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -769,9 +772,10 @@ impl UnionTy {
             return Err(format!("union size {size} is not a multiple of its alignment {align}"));
         }
         for (idx, field) in fields.iter().enumerate() {
-            if !field.is_supported_v2_data() {
+            if !field.is_supported_v2_data() && !field.is_ptr_union_field_tb() {
                 return Err(format!(
-                    "union field {idx} of type {field:?} is outside the Profile v2 data fragment"
+                    "union field {idx} of type {field:?} is outside the Profile v2 data fragment \
+                     and is not a pointer-bearing union field"
                 ));
             }
             let Some((field_size, field_align_log2)) = field.v2_layout() else {
@@ -835,8 +839,9 @@ impl UnionTy {
     /// `Trusted.MirSemantics.isMaybeUninitTyV2`: fields `[(), ManuallyDrop<T>]`
     /// with the second a transparent wrapper of `inner`, `inner` sized,
     /// inhabited, and free of `UnsafeCell`/atomics, the union in the Profile
-    /// v2 data fragment, and the union's size and alignment equal to
-    /// `inner`'s.
+    /// v2 data fragment or a pointer-bearing union ([`Ty::is_supported_union`];
+    /// the latter is admitted as a local only under Profile v3 Tree Borrows),
+    /// and the union's size and alignment equal to `inner`'s.
     pub fn is_maybe_uninit_of(&self, inner: &Ty) -> bool {
         let [Ty::Unit, Ty::Struct(md)] = self.fields.as_slice() else {
             return false;
@@ -845,7 +850,7 @@ impl UnionTy {
             && inner.is_sized()
             && inner.is_inhabited_v2()
             && !inner.contains_unsafe_cell_or_atomic()
-            && Ty::Union(self.clone()).is_supported_v2_data()
+            && Ty::Union(self.clone()).is_supported_union()
             && inner.v2_layout() == Some((self.layout.size, self.layout.align_log2))
     }
 }
@@ -2334,17 +2339,136 @@ impl Ty {
     }
 
     /// Local type admission under Profile v3 Tree Borrows
-    /// (`Trusted.MirSemantics.isSupportedTbLocalTy`).
+    /// (`Trusted.MirSemantics.isSupportedTbLocalTy`): Profile v2 locals,
+    /// Tree Borrows structs ([`Self::is_supported_tb_struct`]),
+    /// pointer-bearing unions ([`Self::is_ptr_union_tb`]), and references and
+    /// raw pointers to either (raw pointers only to heap-handle-free structs).
     pub fn is_supported_tb_local(&self) -> bool {
         self.is_supported_v2_local()
             || match self {
                 Self::Struct(_) => self.is_supported_tb_struct(),
-                Self::Ref { pointee, .. } => pointee.is_supported_tb_struct(),
+                Self::Union(_) => self.is_ptr_union_tb(),
+                Self::Ref { pointee, .. } => {
+                    pointee.is_supported_tb_struct() || pointee.is_ptr_union_tb()
+                }
                 Self::RawPtr { pointee, .. } => {
-                    pointee.is_supported_tb_struct() && !pointee.has_heap_handle_v2()
+                    (pointee.is_supported_tb_struct() && !pointee.has_heap_handle_v2())
+                        || pointee.is_ptr_union_tb()
                 }
                 _ => false,
             }
+    }
+
+    /// Whether `self` is `Slice`, `Str`, or `DynTrait`
+    /// (`Trusted.MirAst.isUnsizedTy`, which inspects only the outermost
+    /// constructor).
+    fn is_unsized_head(&self) -> bool {
+        matches!(self, Self::Slice { .. } | Self::Str | Self::DynTrait { .. })
+    }
+
+    /// Field type admitted inside a pointer-bearing union
+    /// (`Trusted.MirSemantics.isPtrUnionFieldTyTb`): a thin raw pointer to a
+    /// sized, heap-handle-free Profile v2 pointee, a struct or fixed-size
+    /// array of such fields, or function-pointer-free Profile v2 data.
+    pub fn is_ptr_union_field_tb(&self) -> bool {
+        match self {
+            Self::RawPtr { pointee, .. } => {
+                !pointee.is_unsized_head()
+                    && pointee.is_supported_v2_pointee()
+                    && !pointee.has_heap_handle_v2()
+            }
+            Self::Struct(sty) => sty.fields().iter().all(Self::is_ptr_union_field_tb),
+            Self::Array { elem, .. } => elem.is_ptr_union_field_tb(),
+            other => other.is_supported_v2_data() && !other.has_fn_ptr_v2(),
+        }
+    }
+
+    /// Whether `self` is a union holding a raw pointer, admitted only under
+    /// Profile v3 Tree Borrows (`Trusted.MirSemantics.isPtrUnionTyTb`): at
+    /// least one field, every field [`Self::is_ptr_union_field_tb`], and not
+    /// every field Profile v2 data (so a data union is never also a
+    /// pointer-bearing union). Profile v2 never admits such a union, since
+    /// [`Self::is_supported_v2_data`] excludes raw pointers.
+    pub fn is_ptr_union_tb(&self) -> bool {
+        match self {
+            Self::Union(uty) => {
+                !uty.fields().is_empty()
+                    && uty.fields().iter().all(Self::is_ptr_union_field_tb)
+                    && !uty.fields().iter().all(Self::is_supported_v2_data)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `self` is a union with a modeled byte image
+    /// (`Trusted.MirSemantics.isSupportedUnionTy`): a Profile v2 data union
+    /// or a pointer-bearing union ([`Self::is_ptr_union_tb`]).
+    pub fn is_supported_union(&self) -> bool {
+        matches!(self, Self::Union(_)) && (self.is_supported_v2_data() || self.is_ptr_union_tb())
+    }
+
+    /// Types admitted on either side of a pointer-bearing `CastKind::Transmute`
+    /// under Tree Borrows (`Trusted.MirSemantics.isPtrTransmuteTyTb`): Tree
+    /// Borrows structs, pointer-bearing union fields
+    /// ([`Self::is_ptr_union_field_tb`]), and pointer-bearing unions, all
+    /// sized and free of references and heap handles.
+    pub fn is_ptr_transmute_tb(&self) -> bool {
+        (self.is_supported_tb_struct() || self.is_ptr_union_field_tb() || self.is_ptr_union_tb())
+            && !self.has_ref_v2()
+            && !self.has_heap_handle_v2()
+            && !self.is_unsized_head()
+    }
+
+    /// Element types whose bytes `copy_nonoverlapping` copies under Tree
+    /// Borrows, keeping provenance (`Trusted.MirSemantics.isPtrCopyElemTyTb`):
+    /// sized Profile v2 pointees, pointer-bearing union fields
+    /// ([`Self::is_ptr_union_field_tb`]), and pointer-bearing unions.
+    pub fn is_ptr_copy_elem_tb(&self) -> bool {
+        !self.is_unsized_head()
+            && (self.is_supported_v2_pointee()
+                || self.is_ptr_union_field_tb()
+                || self.is_ptr_union_tb())
+    }
+
+    /// Whether `CastKind::Transmute` from `src` to `dst` is a same-width
+    /// raw-pointer reinterpretation that does not upgrade `*const` to `*mut`
+    /// (`Trusted.MirSemantics.isRawPtrTransmutePairV2`).
+    pub fn is_raw_ptr_transmute_pair_v2(src: &Self, dst: &Self) -> bool {
+        let (
+            Self::RawPtr { mutability: src_mut, pointee: src_pt },
+            Self::RawPtr { mutability: dst_mut, pointee: dst_pt },
+        ) = (src, dst)
+        else {
+            return false;
+        };
+        if *src_mut == Mutability::Shared && *dst_mut == Mutability::Mut {
+            return false;
+        }
+        let plain = |t: &Self| !t.is_unsized_head() && !matches!(t, Self::OverflowPair(_));
+        match (&**src_pt, &**dst_pt) {
+            (Self::Slice { elem: s }, Self::Slice { elem: d }) => plain(s) && plain(d),
+            (Self::Slice { elem }, Self::Str) | (Self::Str, Self::Slice { elem }) => plain(elem),
+            (Self::Str, Self::Str) => true,
+            (s, d) => plain(s) && plain(d),
+        }
+    }
+
+    /// Whether `CastKind::Transmute` from `src` to `dst` is a pointer-bearing
+    /// byte reinterpretation executed under Tree Borrows
+    /// (`Trusted.MirSemantics.isPtrTransmutePairTb`): both sides
+    /// [`Self::is_ptr_transmute_tb`], at least one holding a raw pointer
+    /// ([`Self::has_raw_ptr_tb`]), not a pair of raw pointers
+    /// ([`Self::is_raw_ptr_transmute_pair_v2`]), and equal Profile v2 size and
+    /// alignment.
+    pub fn is_ptr_transmute_pair_tb(src: &Self, dst: &Self) -> bool {
+        src.is_ptr_transmute_tb()
+            && dst.is_ptr_transmute_tb()
+            && (src.has_raw_ptr_tb() || dst.has_raw_ptr_tb())
+            && !Self::is_raw_ptr_transmute_pair_v2(src, dst)
+            && matches!(
+                (src.v2_layout(), dst.v2_layout()),
+                (Some(s), Some(d)) if s == d
+            )
     }
 
     /// Whether a value of this type has drop glue, mirroring
@@ -2765,7 +2889,8 @@ impl Ty {
             Self::Array { elem, len } => *len == 0 || elem.is_inhabited_v2(),
             Self::Tuple { fields } => fields.iter().all(Self::is_inhabited_v2),
             Self::Struct(sty) => sty.fields().iter().all(Self::is_inhabited_v2),
-            Self::Union(uty) => uty.fields().iter().any(Self::is_inhabited_v2),
+            // `rustc`'s `layout_of_union` never marks a union uninhabited.
+            Self::Union(_) => true,
             Self::AdtEnum(aty) => aty.variants().iter().any(Self::is_inhabited_v2),
             Self::RecAdt { defn, .. } => defn.is_inhabited_v2(),
             Self::UnsafeCell { inner } | Self::Atomic { inner } => inner.is_inhabited_v2(),

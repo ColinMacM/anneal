@@ -3291,3 +3291,126 @@ fn maybe_uninit_core_calls_validate_signatures_and_operands() {
     assert!(mu_i32.is_transmute_data_v2());
     assert!(!mu_cell.is_transmute_data_v2());
 }
+
+/// Pointer-bearing unions (`Trusted.MirSemantics.isPtrUnionTyTb`), their
+/// `MaybeUninit<T>` shape, `copy_nonoverlapping` element admission
+/// (`isPtrCopyElemTyTb`), and pointer-bearing transmutes
+/// (`isPtrTransmutePairTb`), which `check_cast_types_for_mode` admits only
+/// under Tree Borrows.
+#[test]
+fn pointer_bearing_unions_copies_and_transmutes_mirror_tree_borrows_predicates() {
+    let u8_t = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
+    let usize_t = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
+    let raw = |m: Mutability, t: Ty| Ty::RawPtr { mutability: m, pointee: Box::new(t) };
+    let ptr_u8 = raw(Mutability::Mut, u8_t.clone());
+    let struct_of = |key: &str, offsets: Vec<usize>, fields: Vec<Ty>| {
+        Ty::Struct(
+            StructTy::try_new_synthetic_ptr_or_ref(key.into(), 16, 3, offsets, fields)
+                .expect("16-byte struct"),
+        )
+    };
+    // `S { p: *mut u8, n: usize }` and the same fields swapped.
+    let s_ty = struct_of("anneal:test:S", vec![0, 8], vec![ptr_u8.clone(), usize_t.clone()]);
+    let s_swapped = struct_of("anneal:test:S2", vec![0, 8], vec![usize_t.clone(), ptr_u8.clone()]);
+    assert!(ptr_u8.is_ptr_union_field_tb());
+    assert!(s_ty.is_ptr_union_field_tb());
+    assert!(usize_t.is_ptr_union_field_tb());
+    // Raw pointers to unsized or heap-handle pointees, references, and
+    // function pointers stay outside pointer-bearing unions.
+    assert!(
+        !raw(Mutability::Mut, Ty::Slice { elem: Box::new(u8_t.clone()) }).is_ptr_union_field_tb()
+    );
+    assert!(
+        !raw(Mutability::Mut, Ty::Vec { elem: Box::new(u8_t.clone()) }).is_ptr_union_field_tb()
+    );
+    let ref_u8 = Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(u8_t.clone()) };
+    assert!(!ref_u8.is_ptr_union_field_tb());
+    let fn_ptr = Ty::FnPtr { id: 22 };
+    assert!(!fn_ptr.is_ptr_union_field_tb());
+
+    // `union U { p: *mut u8, n: usize }` is pointer-bearing; a data union is
+    // not; a union with a reference field does not construct.
+    let u_ty = Ty::Union(
+        UnionTy::try_new(92, 8, 3, vec![ptr_u8.clone(), usize_t.clone()])
+            .expect("pointer-bearing union"),
+    );
+    assert!(u_ty.is_ptr_union_tb() && u_ty.is_supported_union());
+    assert!(!u_ty.is_supported_v2_data() && !u_ty.is_supported_v2_local());
+    assert!(u_ty.is_supported_tb_local());
+    assert!(raw(Mutability::Mut, u_ty.clone()).is_supported_tb_local());
+    let data_union =
+        Ty::Union(UnionTy::try_new(93, 8, 3, vec![usize_t.clone()]).expect("data union"));
+    assert!(!data_union.is_ptr_union_tb() && data_union.is_supported_union());
+    assert!(UnionTy::try_new(94, 8, 3, vec![ref_u8.clone()]).is_err());
+    // A union holding a function pointer constructs (as in Profile v2) but has
+    // no modeled byte image.
+    let fn_union =
+        Ty::Union(UnionTy::try_new(94, 8, 3, vec![fn_ptr.clone()]).expect("fn-pointer union"));
+    assert!(!fn_union.is_supported_union() && !fn_union.is_supported_tb_local());
+    let fn_ptr_union = Ty::Union(
+        UnionTy::try_new(95, 8, 3, vec![fn_ptr.clone(), ptr_u8.clone()])
+            .expect("fn-pointer and raw-pointer union"),
+    );
+    assert!(!fn_ptr_union.is_ptr_union_tb());
+
+    // `MaybeUninit<S>` (fields `[(), ManuallyDrop<S>]`) is a pointer-bearing
+    // union of `S`'s layout.
+    let md_s = Ty::Struct(
+        StructTy::try_new_synthetic_ptr_or_ref(
+            "anneal:test:ManuallyDrop<S>".into(),
+            16,
+            3,
+            vec![0],
+            vec![s_ty.clone()],
+        )
+        .expect("ManuallyDrop<S>"),
+    );
+    let mu_s = Ty::Union(
+        UnionTy::try_new_synthetic(
+            "anneal:test:MaybeUninit<S>".into(),
+            16,
+            3,
+            vec![Ty::Unit, md_s.clone()],
+        )
+        .expect("MaybeUninit<S>"),
+    );
+    assert!(matches!(&mu_s, Ty::Union(u) if u.is_maybe_uninit_of(&s_ty)));
+    assert!(mu_s.is_ptr_union_tb() && mu_s.is_supported_tb_local());
+
+    // `copy_nonoverlapping` elements.
+    assert!(s_ty.is_ptr_copy_elem_tb() && u_ty.is_ptr_copy_elem_tb());
+    assert!(ptr_u8.is_ptr_copy_elem_tb() && mu_s.is_ptr_copy_elem_tb());
+    assert!(!ref_u8.is_ptr_copy_elem_tb());
+
+    // Pointer-bearing transmutes: equal layout, some raw pointer, no
+    // references or heap handles, and not a raw-pointer pair.
+    assert!(Ty::is_ptr_transmute_pair_tb(&mu_s, &s_ty));
+    assert!(Ty::is_ptr_transmute_pair_tb(&s_ty, &s_swapped));
+    assert!(Ty::is_ptr_transmute_pair_tb(&usize_t, &ptr_u8));
+    assert!(!Ty::is_ptr_transmute_pair_tb(&ptr_u8, &raw(Mutability::Mut, usize_t.clone())));
+    assert!(!Ty::is_ptr_transmute_pair_tb(&s_ty, &u_ty), "sizes differ");
+    assert!(!Ty::is_ptr_transmute_pair_tb(&usize_t, &usize_t), "no raw pointer");
+    assert!(!Ty::is_ptr_transmute_pair_tb(&ref_u8, &ptr_u8), "reference");
+    assert!(Ty::is_raw_ptr_transmute_pair_v2(&ptr_u8, &raw(Mutability::Shared, u8_t.clone())));
+    assert!(!Ty::is_raw_ptr_transmute_pair_v2(&raw(Mutability::Shared, u8_t.clone()), &ptr_u8));
+
+    for (src, dst) in [(&mu_s, &s_ty), (&s_ty, &s_swapped)] {
+        assert!(
+            check_cast_types_for_mode(
+                CastKind::Transmute,
+                src,
+                dst,
+                dst,
+                AliasingMode::TreeBorrowsV3
+            )
+            .is_ok(),
+            "{src:?} -> {dst:?}"
+        );
+        for mode in [AliasingMode::NoAliasingV2, AliasingMode::ConcurrentV2] {
+            assert!(
+                check_cast_types_for_mode(CastKind::Transmute, src, dst, dst, mode).is_err(),
+                "{mode:?}: {src:?} -> {dst:?}"
+            );
+        }
+    }
+}

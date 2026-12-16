@@ -55,8 +55,37 @@ pub(in crate::extract) fn verify_pointee_v2_layout<'tcx>(
     raw_ty: ty::Ty<'tcx>,
     path: &str,
 ) -> Result<ir::Ty> {
+    verify_admitted_pointee_layout(tcx, typing_env, raw_ty, path, ir::Ty::is_supported_v2_pointee)
+}
+
+/// [`verify_pointee_v2_layout`] for the element type of `copy_nonoverlapping`
+/// (the `CoreCallOp`s and `NonDivergingIntrinsic::CopyNonOverlapping`): under
+/// Profile v3 Tree Borrows it also admits pointer-bearing elements
+/// ([`ir::Ty::is_ptr_copy_elem_tb`], mirroring
+/// `Trusted.MirSemantics.isPtrCopyElemTyTb`), whose bytes the model copies
+/// with their provenance and tags (`execPtrCopyBytesTb`).
+pub(in crate::extract) fn verify_ptr_copy_elem_layout<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    raw_ty: ty::Ty<'tcx>,
+    path: &str,
+) -> Result<ir::Ty> {
+    if current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3 {
+        verify_admitted_pointee_layout(tcx, typing_env, raw_ty, path, ir::Ty::is_ptr_copy_elem_tb)
+    } else {
+        verify_pointee_v2_layout(tcx, typing_env, raw_ty, path)
+    }
+}
+
+fn verify_admitted_pointee_layout<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    raw_ty: ty::Ty<'tcx>,
+    path: &str,
+    admitted: fn(&ir::Ty) -> bool,
+) -> Result<ir::Ty> {
     let ty_ir = ty(tcx, raw_ty)?;
-    if !ty_ir.is_sized() || !ty_ir.is_supported_v2_pointee() {
+    if !ty_ir.is_sized() || !admitted(&ty_ir) {
         return Err(format!("unsupported {path} pointee type {ty_ir:?}"));
     }
     let Some((expected_size, expected_align_log2)) = ty_ir.v2_layout() else {
@@ -198,9 +227,10 @@ fn try_manually_drop_core_call_op<'tcx>(
 /// zeroed, write, as_ptr, as_mut_ptr, assume_init, assume_init_read,
 /// assume_init_ref, assume_init_mut}` calls into
 /// [`ir::CoreCallOp`], failing closed on every other inherent
-/// `MaybeUninit` method and on payloads that are not pointer-free data (the
+/// `MaybeUninit` method and on payloads outside the admitted fragment (the
 /// `MaybeUninit<T>` type must lower through [`crate::extract::types`]'s
-/// pointer-free check and satisfy [`ir::UnionTy::is_maybe_uninit_of`]).
+/// payload check, pointer-free data or, under Profile v3 Tree Borrows, raw
+/// pointers and data, and satisfy [`ir::UnionTy::is_maybe_uninit_of`]).
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/mem/maybe_uninit.rs#L384-L1017
 fn try_maybe_uninit_core_call_op<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -1225,7 +1255,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing element type in {path}"))?;
             Ok(ir::CoreCallOp::PtrCopyNonoverlapping {
                 src_mutability,
-                elem: verify_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
+                elem: verify_ptr_copy_elem_layout(tcx, typing_env, elem_ty, &path)?,
             })
         }
         "core::ptr::mut_ptr::<impl *mut T>::copy_from_nonoverlapping" => {
@@ -1234,7 +1264,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing element type in {path}"))?;
             Ok(ir::CoreCallOp::PtrCopyFromNonoverlapping {
-                elem: verify_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
+                elem: verify_ptr_copy_elem_layout(tcx, typing_env, elem_ty, &path)?,
             })
         }
         "core::ptr::read"

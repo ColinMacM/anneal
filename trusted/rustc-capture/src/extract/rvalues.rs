@@ -6,7 +6,7 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-use rustc_abi::{Endian, HasDataLayout, Size};
+use rustc_abi::{Endian, FieldsShape, HasDataLayout, Size};
 use rustc_middle::mir;
 use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
@@ -24,10 +24,13 @@ use super::atomic::mentions_core_atomic;
 use super::calls::{
     CoreRange, check_non_null_rvalue, core_def_path, core_or_alloc_def_path, core_range,
     is_core_option, is_global_allocator, is_nonnull_ptr_ty, is_unique_ptr_ty,
-    resolve_reifiable_fn_callee, verify_pointee_v2_layout,
+    resolve_reifiable_fn_callee, verify_ptr_copy_elem_layout,
 };
 use super::places::place;
-use super::types::{adt_enum_aggregate, current_aliasing_mode, int_ty, ty};
+use super::types::{
+    adt_enum_aggregate, current_aliasing_mode, int_ty, is_core_phantom_data_adt, ty,
+};
+use crate::mir_shared::{is_core_manually_drop_adt, is_core_maybe_uninit_adt};
 
 // RUSTC-WORKAROUND(#4369): `Const::eval` ICEs on non-value `Const::Ty`.
 /// Evaluate an operand or `required_consts` constant under `typing_env`.
@@ -418,10 +421,21 @@ pub(super) fn rvalue_with_fn_ptrs<'tcx>(
                     ty: ty(tcx, *target_ty)?,
                 }
             } else {
+                let dst_ir = ty(tcx, *target_ty)?;
+                if current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3 {
+                    let src_raw = value.ty(local_decls, tcx);
+                    // A source type that does not lower is refused with its
+                    // operand below.
+                    if let Ok(src_ir) = ty(tcx, src_raw)
+                        && ir::Ty::is_ptr_transmute_pair_tb(&src_ir, &dst_ir)
+                    {
+                        mir_transmute_repr_witness_check(tcx, typing_env, src_raw, *target_ty)?;
+                    }
+                }
                 ir::Rvalue::Cast {
                     cast_kind: cast_kind(mir::CastKind::Transmute)?,
                     operand: operand_with_fn_ptrs(tcx, typing_env, value, fn_ptrs.as_deref_mut())?,
-                    ty: ty(tcx, *target_ty)?,
+                    ty: dst_ir,
                 }
             }
         }
@@ -1181,13 +1195,13 @@ pub(super) fn statement_with_fn_ptrs<'tcx>(
                          src={src_elem:?}, dst={dst_elem:?}"
                     ));
                 }
-                let elem = verify_pointee_v2_layout(
+                let elem = verify_ptr_copy_elem_layout(
                     tcx,
                     typing_env,
                     src_elem,
                     "NonDivergingIntrinsic::CopyNonOverlapping",
                 )?;
-                let dst_elem_ir = verify_pointee_v2_layout(
+                let dst_elem_ir = verify_ptr_copy_elem_layout(
                     tcx,
                     typing_env,
                     dst_elem,
@@ -1328,4 +1342,164 @@ pub(super) fn try_peel_box_raw_ptr_transmute<'tcx>(
         (true, true) => ir::Operand::Move { local: peeled_ir.local },
         (true, false) => ir::Operand::MovePlace { place: peeled_ir },
     }))
+}
+
+/// Upper bound on the raw-pointer spans [`mir_transmute_repr_witness_check`]
+/// collects per side (bounding the work on large pointer arrays).
+const TRANSMUTE_PTR_SPAN_LIMIT: u64 = 1 << 16;
+
+/// Capture-time layout witness for a pointer-bearing `CastKind::Transmute`
+/// (`ir::Ty::is_ptr_transmute_pair_tb`, executed under Tree Borrows by
+/// `Trusted.MirSemantics.evalPtrTransmuteTb`).
+///
+/// The model reinterprets the source's bytes at the target type using the
+/// field offsets that capture took from this compilation's `tcx.layout_of`.
+/// A `#[repr(Rust)]` layout is unspecified and may differ in another
+/// compilation (`compiler/rustc_abi/src/layout.rs` reorders fields), so a
+/// result proved about the captured layout would not carry over. This check
+/// therefore requires that:
+///
+/// - every ADT on either side is `#[repr(C)]` or `#[repr(transparent)]`
+///   (sysroot `MaybeUninit` and `ManuallyDrop` are `#[repr(transparent)]`,
+///   `PhantomData` is a ZST), every enum has `#[repr(C)]` or a primitive
+///   representation and holds no pointer, and no non-empty tuple appears;
+/// - both sides have the same `rustc` size and alignment; and
+/// - both sides hold raw pointers at exactly the same byte offsets and widths
+///   (thin pointers only).
+pub(super) fn mir_transmute_repr_witness_check<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    src_raw: ty::Ty<'tcx>,
+    dst_raw: ty::Ty<'tcx>,
+) -> Result<()> {
+    let src = tcx.erase_and_anonymize_regions(src_raw);
+    let dst = tcx.erase_and_anonymize_regions(dst_raw);
+    let layout = |t: ty::Ty<'tcx>| {
+        tcx.layout_of(typing_env.as_query_input(t))
+            .map_err(|err| format!("failed to compute transmute layout of {t:?}: {err}"))
+    };
+    let (src_layout, dst_layout) = (layout(src)?, layout(dst)?);
+    if src_layout.is_unsized()
+        || dst_layout.is_unsized()
+        || src_layout.size != dst_layout.size
+        || src_layout.align.abi != dst_layout.align.abi
+    {
+        return Err(format!(
+            "pointer-bearing transmute from {src:?} to {dst:?} requires equal rustc size and \
+             alignment"
+        ));
+    }
+    let mut src_spans = Vec::new();
+    let mut dst_spans = Vec::new();
+    transmute_ptr_spans(tcx, typing_env, src, 0, 0, &mut src_spans)
+        .map_err(|reason| format!("pointer-bearing transmute source {src:?}: {reason}"))?;
+    transmute_ptr_spans(tcx, typing_env, dst, 0, 0, &mut dst_spans)
+        .map_err(|reason| format!("pointer-bearing transmute target {dst:?}: {reason}"))?;
+    src_spans.sort_unstable();
+    src_spans.dedup();
+    dst_spans.sort_unstable();
+    dst_spans.dedup();
+    if src_spans != dst_spans {
+        return Err(format!(
+            "pointer-bearing transmute from {src:?} to {dst:?} moves raw pointers: source \
+             pointer (offset, width) spans {src_spans:?} differ from target spans {dst_spans:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Append to `out` the `(offset, width)` byte spans, relative to `base`, of
+/// every raw pointer inside a value of type `t`, refusing types whose layout
+/// is unspecified (see [`mir_transmute_repr_witness_check`]). Union fields all
+/// sit at offset `0`, so a union contributes every field's spans.
+fn transmute_ptr_spans<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    t: ty::Ty<'tcx>,
+    base: u64,
+    depth: u32,
+    out: &mut Vec<(u64, u64)>,
+) -> Result<()> {
+    if depth > 64 {
+        return Err(format!("type nesting is too deep at {t:?}"));
+    }
+    if out.len() as u64 > TRANSMUTE_PTR_SPAN_LIMIT {
+        return Err(format!("more than {TRANSMUTE_PTR_SPAN_LIMIT} raw pointers"));
+    }
+    let layout = tcx
+        .layout_of(typing_env.as_query_input(t))
+        .map_err(|err| format!("failed to compute layout of {t:?}: {err}"))?;
+    match t.kind() {
+        ty::RawPtr(pointee, _) => {
+            if !pointee.is_sized(tcx, typing_env) {
+                return Err(format!("wide raw pointer {t:?} is unsupported"));
+            }
+            out.push((base, layout.size.bytes()));
+            Ok(())
+        }
+        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Never => Ok(()),
+        ty::Tuple(fields) if fields.is_empty() => Ok(()),
+        ty::Array(elem, _) => {
+            let FieldsShape::Array { stride, count } = layout.fields else {
+                return Err(format!("unexpected array layout of {t:?}"));
+            };
+            let mut elem_spans = Vec::new();
+            transmute_ptr_spans(tcx, typing_env, *elem, 0, depth + 1, &mut elem_spans)?;
+            if elem_spans.is_empty() {
+                return Ok(());
+            }
+            let total = count.checked_mul(elem_spans.len() as u64);
+            if total.is_none_or(|n| n > TRANSMUTE_PTR_SPAN_LIMIT) {
+                return Err(format!("more than {TRANSMUTE_PTR_SPAN_LIMIT} raw pointers in {t:?}"));
+            }
+            for i in 0..count {
+                for (off, width) in &elem_spans {
+                    out.push((base + i * stride.bytes() + off, *width));
+                }
+            }
+            Ok(())
+        }
+        ty::Adt(adt, _) if is_core_phantom_data_adt(tcx, *adt) => Ok(()),
+        ty::Adt(adt, args) => {
+            let repr = adt.repr();
+            if adt.is_enum() {
+                if !repr.c() && repr.int.is_none() {
+                    return Err(format!(
+                        "enum {t:?} has no `#[repr(C)]` or primitive representation, so its \
+                         layout is unspecified"
+                    ));
+                }
+                let mut walk = t.walk();
+                while let Some(arg) = walk.next() {
+                    if let Some(inner) = arg.as_type() {
+                        match inner.kind() {
+                            ty::FnDef(..) | ty::FnPtr(..) => walk.skip_current_subtree(),
+                            ty::RawPtr(..) | ty::Ref(..) => {
+                                return Err(format!("enum {t:?} holds a pointer"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            let sysroot_wrapper =
+                is_core_maybe_uninit_adt(tcx, *adt) || is_core_manually_drop_adt(tcx, *adt);
+            if !repr.c() && !repr.transparent() && !sysroot_wrapper {
+                return Err(format!(
+                    "{t:?} is `#[repr(Rust)]`, whose layout is unspecified; a pointer-bearing \
+                     transmute requires `#[repr(C)]` or `#[repr(transparent)]`"
+                ));
+            }
+            for (index, field) in adt.non_enum_variant().fields.iter_enumerated() {
+                let field_raw = tcx
+                    .try_normalize_erasing_regions(typing_env, field.ty(tcx, args))
+                    .map_err(|_| format!("unnormalizable field {index:?} in {t:?}"))?;
+                let offset = layout.fields.offset(index.as_usize()).bytes();
+                transmute_ptr_spans(tcx, typing_env, field_raw, base + offset, depth + 1, out)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("{t:?} has no layout witness for a pointer-bearing transmute")),
+    }
 }
