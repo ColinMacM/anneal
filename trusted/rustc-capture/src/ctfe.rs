@@ -86,7 +86,7 @@ use rustc_middle::{
             AllocId, ConstAllocation, EvalStaticInitializerRawResult, EvalToAllocationRawResult,
             EvalToConstValueResult, GlobalAlloc, GlobalId, Scalar,
         },
-        visit::{MutatingUseContext, PlaceContext, Visitor as MirVisitor},
+        visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor as MirVisitor},
     },
     ty::{self, TyCtxt, TypeVisitableExt, TypingEnv},
     util::Providers,
@@ -253,6 +253,12 @@ struct CtfeBodySummary {
     /// Callable `const fn`, trait-impl, `const Drop`, closure, shim, and
     /// `const` bodies are always `false`.
     is_static_initializer: bool,
+    /// True when every `ViolationKind::StaticRef` in this body comes from
+    /// taking the address of a place inside a `static` (`&STATIC[0]`), so
+    /// executing the body cannot read the `static`; also true for a
+    /// trivial constant, which executes no MIR. Selected-unit captures may
+    /// exempt such a body (see [`selected_static_ref_exempt`]).
+    static_refs_address_only: bool,
     violations: Vec<CtfeViolation>,
     callees: Vec<BodyKey>,
 }
@@ -269,7 +275,22 @@ struct CtfeAuditState {
     dynamic_ctfe_bodies: BTreeSet<BodyKey>,
     body_summaries: BTreeMap<BodyKey, CtfeBodySummary>,
     hook_violations: BTreeSet<CtfeViolation>,
+    /// `ViolationKind::StaticRef` violations found in the value that a
+    /// non-`static` CTFE evaluation returned, keyed by the evaluated body so
+    /// selected-unit captures can attribute them (see
+    /// [`selected_static_ref_exempt`]).
+    eval_static_ref_violations: BTreeMap<BodyKey, BTreeSet<CtfeViolation>>,
     selected_violations: BTreeSet<String>,
+    /// True for a `--select`/`--instantiate` capture of a normal crate (never
+    /// `--stdlib-crate=core`, whole-crate scope, or direct `TyCtxt` library
+    /// sessions), set by [`configure_capture_scope`].
+    selected_unit_scope: bool,
+    /// Crate-local bodies the selected-unit capture extracted, recorded by
+    /// [`record_selected_body`].
+    selected_body_defs: BTreeSet<BodyKey>,
+    /// Promoted fragments of `selected_body_defs`, expanded by
+    /// [`audit_after_analysis`].
+    selected_body_roots: BTreeSet<BodyKey>,
     local_consts_seeded: bool,
     after_analysis_started: bool,
     after_analysis_completed: bool,
@@ -889,9 +910,42 @@ struct CtfeMirScanner<'a, 'tcx> {
     owner_path: &'a str,
     body: &'a mir::Body<'tcx>,
     summary: CtfeBodySummary,
+    /// Locals assigned a constant pointer into a `static`
+    /// ([`static_ptr_locals`]).
+    static_ptr_locals: BTreeSet<mir::Local>,
+    /// Whether a static pointer is used other than to take the address of a
+    /// place inside the `static` (see [`CtfeBodySummary`]).
+    static_ref_escapes: bool,
+    /// Set while visiting the constant operand assigned to a
+    /// `static_ptr_locals` local.
+    in_static_ptr_assign: bool,
+}
+
+/// The locals of `body` that some statement assigns a constant pointer into
+/// a `static` item, as `rustc` lowers `&STATIC` (`_l = const {alloc}`).
+fn static_ptr_locals<'tcx>(tcx: TyCtxt<'tcx>, body: &mir::Body<'tcx>) -> BTreeSet<mir::Local> {
+    let mut locals = BTreeSet::new();
+    for stmt in body.basic_blocks.iter().flat_map(|bb| &bb.statements) {
+        if let mir::StatementKind::Assign(assign) = &stmt.kind
+            && let (place, mir::Rvalue::Use(mir::Operand::Constant(c), _)) = &**assign
+            && place.projection.is_empty()
+            && let mir::Const::Val(ConstValue::Scalar(Scalar::Ptr(ptr, _)), _) = c.const_
+            && matches!(
+                tcx.global_alloc(ptr.prov_and_relative_offset().0.alloc_id()),
+                GlobalAlloc::Static(_)
+            )
+        {
+            locals.insert(place.local);
+        }
+    }
+    locals
 }
 
 impl<'tcx> CtfeMirScanner<'_, 'tcx> {
+    fn static_ref_count(&self) -> usize {
+        self.summary.violations.iter().filter(|v| v.kind == ViolationKind::StaticRef).count()
+    }
+
     fn scan_mir_const(&mut self, constant: mir::Const<'tcx>) {
         scan_ty(self.tcx, self.owner_def, self.owner_path, constant.ty(), &mut self.summary);
         match constant {
@@ -926,7 +980,54 @@ impl<'tcx> MirVisitor<'tcx> for CtfeMirScanner<'_, 'tcx> {
     }
 
     fn visit_const_operand(&mut self, constant: &mir::ConstOperand<'tcx>, _loc: mir::Location) {
+        let static_refs_before = self.static_ref_count();
         self.scan_mir_const(constant.const_);
+        if !self.in_static_ptr_assign && self.static_ref_count() > static_refs_before {
+            self.static_ref_escapes = true;
+        }
+    }
+
+    fn visit_assign(
+        &mut self,
+        place: &mir::Place<'tcx>,
+        rvalue: &mir::Rvalue<'tcx>,
+        location: mir::Location,
+    ) {
+        self.in_static_ptr_assign = place.projection.is_empty()
+            && self.static_ptr_locals.contains(&place.local)
+            && matches!(rvalue, mir::Rvalue::Use(mir::Operand::Constant(_), _));
+        self.super_assign(place, rvalue, location);
+        self.in_static_ptr_assign = false;
+    }
+
+    fn visit_place(
+        &mut self,
+        place: &mir::Place<'tcx>,
+        context: PlaceContext,
+        location: mir::Location,
+    ) {
+        if self.static_ptr_locals.contains(&place.local) {
+            // Only storing the pointer and borrowing a place behind it are
+            // address-only; reading through it, copying it, or passing it
+            // on may read the `static` during CTFE.
+            let address_only = match place.projection.first() {
+                None => matches!(
+                    context,
+                    PlaceContext::MutatingUse(MutatingUseContext::Store) | PlaceContext::NonUse(_)
+                ),
+                Some(mir::ProjectionElem::Deref) => matches!(
+                    context,
+                    PlaceContext::NonMutatingUse(
+                        NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::RawBorrow
+                    ) | PlaceContext::NonUse(_)
+                ),
+                Some(_) => false,
+            };
+            if !address_only {
+                self.static_ref_escapes = true;
+            }
+        }
+        self.super_place(place, context, location);
     }
 
     fn visit_rvalue(&mut self, rvalue: &mir::Rvalue<'tcx>, location: mir::Location) {
@@ -1063,13 +1164,27 @@ fn summarize_mir_body<'tcx>(
         allow_owner_track_caller,
         &mut summary.violations,
     );
-    let mut scanner = CtfeMirScanner { tcx, owner_def, owner_path: &owner_path, body, summary };
+    let mut scanner = CtfeMirScanner {
+        tcx,
+        owner_def,
+        owner_path: &owner_path,
+        body,
+        summary,
+        static_ptr_locals: static_ptr_locals(tcx, body),
+        static_ref_escapes: false,
+        in_static_ptr_assign: false,
+    };
     scanner.visit_body(body);
     if let Some(required_consts) = body.required_consts.as_deref() {
+        let static_refs_before = scanner.static_ref_count();
         for req in required_consts {
             scanner.scan_mir_const(req.const_);
         }
+        if scanner.static_ref_count() > static_refs_before {
+            scanner.static_ref_escapes = true;
+        }
     }
+    scanner.summary.static_refs_address_only = !scanner.static_ref_escapes;
     scanner.summary.callees.sort();
     scanner.summary.callees.dedup();
     scanner.summary.violations.sort();
@@ -1081,6 +1196,21 @@ fn summarize_mir_body<'tcx>(
 
 fn orig_providers() -> &'static OrigProviders {
     ORIG.get().expect("CTFE query hooks installed before queries")
+}
+
+/// Record the scan of the value a CTFE evaluation of `key` returned.
+///
+/// A `ViolationKind::StaticRef` violation is attributed to `key` rather than
+/// recorded globally, so selected-unit captures can exempt it along with
+/// `key`'s body summary (see [`selected_static_ref_exempt`]); whole-crate
+/// and `--stdlib-crate=core` captures still check every one.
+fn record_eval_result_summary(key: BodyKey, summary: CtfeBodySummary, to_eval_roots: bool) {
+    let (static_refs, others): (Vec<_>, Vec<_>) =
+        summary.violations.into_iter().partition(|v| v.kind == ViolationKind::StaticRef);
+    if !static_refs.is_empty() {
+        with_state(|s| s.eval_static_ref_violations.entry(key).or_default().extend(static_refs));
+    }
+    record_hook_summary(CtfeBodySummary { violations: others, ..summary }, to_eval_roots);
 }
 
 fn record_hook_summary(summary: CtfeBodySummary, to_eval_roots: bool) {
@@ -1137,7 +1267,7 @@ fn hook_eval_alloc<'tcx>(
             is_static,
             &mut summary,
         );
-        record_hook_summary(summary, !is_static);
+        record_eval_result_summary(BodyKey::new(def_id, promoted), summary, !is_static);
     }
     res
 }
@@ -1173,7 +1303,7 @@ fn hook_eval_const_val<'tcx>(
     if let Ok(cv) = &res {
         let mut summary = CtfeBodySummary::default();
         scan_const_val(tcx, def_id, &owner_path, *cv, is_static, &mut summary);
-        record_hook_summary(summary, !is_static);
+        record_eval_result_summary(BodyKey::new(def_id, promoted), summary, !is_static);
     }
     res
 }
@@ -1415,6 +1545,28 @@ pub(crate) fn record_selected_const_root(def_id: DefId, promoted: Option<mir::Pr
     });
 }
 
+/// Record the capture scope before the first [`check_current_violations`].
+///
+/// A `--select`/`--instantiate` capture of a normal crate exempts a `const`
+/// that only takes the address of a place in a `static` (such as
+/// `&CRC32_BYTE_TABLE[0]`) when neither the extracted bodies nor any other
+/// CTFE body use it (see [`selected_static_ref_exempt`]). Every other
+/// violation is still checked across the whole crate, and
+/// `--stdlib-crate=core` keeps its own strict audit.
+pub(crate) fn configure_capture_scope(scope: &ir::Scope, stdlib_crate: Option<ir::StdlibCrate>) {
+    let selected = matches!(scope, ir::Scope::SelectedUnit { .. }) && stdlib_crate.is_none();
+    with_state(|s| s.selected_unit_scope = selected);
+}
+
+/// Record a crate-local body extracted by a selected-unit capture. The
+/// promoted fragments it owns become `ViolationKind::StaticRef` reachability
+/// roots once [`audit_after_analysis`] runs.
+pub(crate) fn record_selected_body(def_id: DefId) {
+    with_state(|s| {
+        s.selected_body_defs.insert(BodyKey::new(def_id, None));
+    });
+}
+
 /// Evaluate and strictly audit a MIR constant operand or `required_consts`
 /// entry on a selected/extracted body.
 ///
@@ -1650,6 +1802,9 @@ pub(crate) fn audit_after_analysis(tcx: TyCtxt<'_>, stdlib_crate: Option<ir::Std
             s.local_consts_seeded = true;
         });
     }
+    if stdlib_crate.is_none() {
+        expand_selected_body_roots(tcx);
+    }
 
     let mut worklist: VecDeque<BodyKey> = with_state(|s| {
         s.eval_roots
@@ -1657,6 +1812,7 @@ pub(crate) fn audit_after_analysis(tcx: TyCtxt<'_>, stdlib_crate: Option<ir::Std
             .chain(s.local_const_roots.iter())
             .chain(s.static_roots.iter())
             .chain(s.selected_const_roots.iter())
+            .chain(s.selected_body_roots.iter())
             .copied()
             .collect()
     });
@@ -1683,7 +1839,10 @@ pub(crate) fn audit_after_analysis(tcx: TyCtxt<'_>, stdlib_crate: Option<ir::Std
                 {
                     // RUSTC-WORKAROUND(#4503): trivial_const omits CTFE MIR.
                     let owner_path = tcx.def_path_str(def_id);
-                    let mut summary = CtfeBodySummary::default();
+                    let mut summary = CtfeBodySummary {
+                        static_refs_address_only: true,
+                        ..CtfeBodySummary::default()
+                    };
                     check_def_identity(tcx, def_id, &owner_path, def_id, &mut summary.violations);
                     scan_ty(
                         tcx,
@@ -1719,6 +1878,65 @@ pub(crate) fn audit_after_analysis(tcx: TyCtxt<'_>, stdlib_crate: Option<ir::Std
     with_state(|s| s.after_analysis_completed = true);
 }
 
+/// Add the promoted fragments of every body recorded by
+/// [`record_selected_body`] to `selected_body_roots`. Only crate-local bodies
+/// with a HIR body are expanded, matching the whole-crate seeding above.
+fn expand_selected_body_roots(tcx: TyCtxt<'_>) {
+    let defs: Vec<BodyKey> = with_state(|s| s.selected_body_defs.iter().copied().collect());
+    let mut roots = Vec::new();
+    for key in defs {
+        let did = key.def_id();
+        let Some(local) = did.as_local() else { continue };
+        if tcx.hir_maybe_body_owned_by(local).is_none()
+            || tcx.is_trivial_const(did)
+            || tcx.is_type_const(did)
+        {
+            continue;
+        }
+        let promoted = tcx.promoted_mir(did);
+        roots.extend(promoted.indices().map(|p| BodyKey::new(did, Some(p.as_u32()))));
+    }
+    with_state(|s| s.selected_body_roots.extend(roots));
+}
+
+/// The bodies whose `ViolationKind::StaticRef` violations a selected-unit
+/// capture exempts, or `None` when every body is checked.
+///
+/// A `StaticRef` violation means a body's value, or a constant it mentions,
+/// points at a `static`. A pointer alone is a limit of what the model can
+/// represent rather than ambient compile-time input, so it matters only to
+/// a body whose constants the capture lowers. A body is exempt when
+/// executing it cannot read the `static` (`static_refs_address_only`), no
+/// other CTFE body uses it (and so cannot read through its value), and no
+/// extracted body references it (`selected_const_roots`) or owns it as a
+/// promoted fragment (`selected_body_roots`). Values folded into types,
+/// patterns, and array lengths are valtrees, which `rustc` refuses to build
+/// from a constant that points at a `static`.
+fn selected_static_ref_exempt(state: &CtfeAuditState) -> Option<BTreeSet<BodyKey>> {
+    if !state.selected_unit_scope {
+        return None;
+    }
+    let consumed: BTreeSet<BodyKey> = state
+        .body_summaries
+        .iter()
+        .flat_map(|(owner, summary)| summary.callees.iter().filter(move |c| *c != owner))
+        .copied()
+        .collect();
+    Some(
+        state
+            .body_summaries
+            .iter()
+            .filter(|&(key, summary)| {
+                summary.static_refs_address_only
+                    && !consumed.contains(key)
+                    && !state.selected_const_roots.contains(key)
+                    && !state.selected_body_roots.contains(key)
+            })
+            .map(|(key, _)| *key)
+            .collect(),
+    )
+}
+
 fn violation_matches(
     kind: ViolationKind,
     allow_static_ref: bool,
@@ -1740,13 +1958,15 @@ fn collect_bfs_violations(
 ) {
     let mut queue: VecDeque<BodyKey> = roots.into_iter().collect();
     let mut visited = BTreeSet::new();
+    let static_ref_exempt = selected_static_ref_exempt(state);
     while let Some(key) = queue.pop_front() {
         if !visited.insert(key) {
             continue;
         }
         if let Some(summary) = state.body_summaries.get(&key) {
-            let allow_static_ref =
-                allow_static_ref_on_static_bodies && summary.is_static_initializer;
+            let allow_static_ref = (allow_static_ref_on_static_bodies
+                && summary.is_static_initializer)
+                || static_ref_exempt.as_ref().is_some_and(|exempt| exempt.contains(&key));
             for v in &summary.violations {
                 if violation_matches(v.kind, allow_static_ref, allow_core_guaranteed_cmp) {
                     out.insert(v.message.clone());
@@ -1780,6 +2000,12 @@ pub(crate) fn check_current_violations(
         for v in &s.hook_violations {
             if violation_matches(v.kind, false, false) {
                 found.insert(v.message.clone());
+            }
+        }
+        let static_ref_exempt = selected_static_ref_exempt(s);
+        for (key, vs) in &s.eval_static_ref_violations {
+            if !static_ref_exempt.as_ref().is_some_and(|exempt| exempt.contains(key)) {
+                found.extend(vs.iter().map(|v| v.message.clone()));
             }
         }
         if is_core {

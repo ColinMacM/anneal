@@ -3516,6 +3516,43 @@ pub(super) fn rodata_adt_variant_is_heap_free_owned(ty: &Ty, bytes: &[RodataByte
     })
 }
 
+/// Whether `elem` may be the element type of a `.rodata` slice constant: an
+/// integer or a struct of plain Profile v2 data (such as the
+/// `&'static [Value]` tables of zlib-rs's `StaticTreeDesc`), whose bytes
+/// `Trusted.MirSemantics.refValidInMem` validates element by element.
+fn rodata_slice_elem_ok(elem: &Ty) -> bool {
+    match elem {
+        Ty::Int(_) => true,
+        Ty::Struct(_) => elem.is_supported_v2_data(),
+        _ => false,
+    }
+}
+
+/// Check that `span_bytes` bytes at `offset_bytes` lie within a `.rodata`
+/// allocation of `alloc_len` bytes aligned to `2^alloc_align_log2`, at an
+/// offset aligned to `2^elem_align_log2`.
+fn check_rodata_ref_span(
+    alloc_len: usize,
+    alloc_align_log2: u32,
+    offset_bytes: usize,
+    span_bytes: usize,
+    elem_align_log2: u32,
+) -> Result<(), String> {
+    let end = offset_bytes
+        .checked_add(span_bytes)
+        .ok_or_else(|| "rodata slice offset overflow".to_string())?;
+    if end > alloc_len {
+        return Err(format!(
+            "rodata slice range [{offset_bytes}..{end}) exceeds rodata size {alloc_len}"
+        ));
+    }
+    let align_bytes = 1usize.checked_shl(elem_align_log2).unwrap_or(usize::MAX);
+    if alloc_align_log2 < elem_align_log2 || offset_bytes % align_bytes != 0 {
+        return Err("rodata slice reference is misaligned".into());
+    }
+    Ok(())
+}
+
 /// Validate a typed constant literal against `evalConstLit` / Profile v2
 /// `.rodata` invariants.
 pub fn validate_constant(ty: &Ty, lit: &ConstLit) -> Result<(), String> {
@@ -3757,31 +3794,55 @@ pub fn validate_constant(ty: &Ty, lit: &ConstLit) -> Result<(), String> {
             Ok(())
         }
         (
+            Ty::Ref { mutability: Mutability::Mut, pointee },
+            ConstLit::RodataRef { bytes, align_log2, offset_bytes, slice_len },
+        ) => match (&**pointee, slice_len) {
+            // The promoted `&mut []` (`rustc_mir_transform::promote_consts`:
+            // "`&mut []` is allowed") as `&mut [T; 0]` and, unsized, as
+            // `&mut [T]` of length zero, mirroring the zero-sized arms of
+            // `Trusted.MirSemantics.evalRodataRefConstV2`. A zero-byte
+            // mutable reference may point into read-only memory because it
+            // can neither read nor write a byte; every other mutable
+            // constant reference stays refused.
+            (Ty::Array { elem, len: 0 }, None) => {
+                if !pointee.is_supported_v2_data() {
+                    return Err(format!("unsupported element type {elem:?} in `&mut []`"));
+                }
+                let Some((0, pt_align_log2)) = pointee.v2_layout() else {
+                    return Err(format!("`&mut []` pointee {pointee:?} is not zero-sized"));
+                };
+                check_rodata_ref_span(bytes.len(), *align_log2, *offset_bytes, 0, pt_align_log2)
+            }
+            (Ty::Slice { elem }, Some(0)) if rodata_slice_elem_ok(elem) => {
+                let Some((_, elem_align_log2)) = elem.v2_layout() else {
+                    return Err(format!("slice element type {elem:?} lacks layout"));
+                };
+                check_rodata_ref_span(bytes.len(), *align_log2, *offset_bytes, 0, elem_align_log2)
+            }
+            _ => Err(format!(
+                "mutable constant reference {pointee:?} / slice_len {slice_len:?} must be a \
+                 zero-sized promoted `&mut []`"
+            )),
+        },
+        (
             Ty::Ref { mutability: Mutability::Shared, pointee }
             | Ty::RawPtr { mutability: Mutability::Shared, pointee },
             ConstLit::RodataRef { bytes, align_log2, offset_bytes, slice_len },
         ) => match (&**pointee, slice_len) {
-            (Ty::Slice { elem }, Some(len)) if matches!(&**elem, Ty::Int(_)) => {
+            (Ty::Slice { elem }, Some(len)) if rodata_slice_elem_ok(elem) => {
                 let Some((elem_size, elem_align_log2)) = elem.v2_layout() else {
                     return Err(format!("slice element type {elem:?} lacks layout"));
                 };
                 let slice_bytes = len
                     .checked_mul(elem_size)
                     .ok_or_else(|| "rodata slice byte size overflow".to_string())?;
-                let end = offset_bytes
-                    .checked_add(slice_bytes)
-                    .ok_or_else(|| "rodata slice offset overflow".to_string())?;
-                if end > bytes.len() {
-                    return Err(format!(
-                        "rodata slice range [{offset_bytes}..{end}) exceeds rodata size {}",
-                        bytes.len()
-                    ));
-                }
-                let align_bytes = 1usize.checked_shl(elem_align_log2).unwrap_or(usize::MAX);
-                if *align_log2 < elem_align_log2 || *offset_bytes % align_bytes != 0 {
-                    return Err("rodata slice reference is misaligned".into());
-                }
-                Ok(())
+                check_rodata_ref_span(
+                    bytes.len(),
+                    *align_log2,
+                    *offset_bytes,
+                    slice_bytes,
+                    elem_align_log2,
+                )
             }
             (Ty::Str, Some(len))
                 if matches!(ty, Ty::Ref { mutability: Mutability::Shared, .. }) =>

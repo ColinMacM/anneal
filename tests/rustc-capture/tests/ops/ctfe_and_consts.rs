@@ -321,6 +321,93 @@ fn immutable_provenance_free_static_read_captures_as_rodata_ref() {
 }
 
 #[test]
+fn selected_unit_exempts_unused_static_address_consts() {
+    // A `const` holding a pointer into a `static` (`&CRC32_BYTE_TABLE[0]`) is
+    // outside the model, but it no longer refuses selected-unit captures when
+    // no body uses it. Promoted `.rodata` fragments of a `const` table
+    // (`&TABLE[1]`) capture, while a used `const` or promoted fragment that
+    // points at a `static`, and a direct reference to a static whose bytes
+    // hold provenance, stay refused.
+    let source = br#"
+pub static CRC32_BYTE_TABLE: [u32; 4] = [1, 2, 3, 4];
+pub const FIRST: &u32 = &CRC32_BYTE_TABLE[0];
+pub static P: &u8 = &1;
+pub const TABLE: [u32; 4] = [5, 6, 7, 8];
+pub fn selected(x: usize) -> usize { x.wrapping_add(1) }
+pub fn promoted_table() -> u32 { let t: &u32 = &TABLE[1]; *t }
+pub fn reads_first() -> u32 { *FIRST }
+pub fn provenance_static() -> u8 { **(&P) }
+"#;
+    for root in ["selected", "promoted_table"] {
+        let fixture = Capture::new(source);
+        let output = fixture.command().arg(format!("--select={root}")).output().unwrap();
+        assert!(output.status.success(), "{root}: {} {}", stdout(&output), stderr(&output));
+        if root == "promoted_table" {
+            assert!(fixture.lean_source().contains("ConstLit.rodataRef"), "{root}");
+        }
+    }
+    // `promoted_first`'s promoted `&FIRST` is a CTFE body that uses `FIRST`.
+    let promoted_source =
+        [&source[..], b"pub fn promoted_first() -> u32 { let r: &&u32 = &FIRST; **r }\n"].concat();
+    for (root, needle) in [
+        ("reads_first", "references to static `CRC32_BYTE_TABLE`"),
+        ("promoted_first", "references to static `CRC32_BYTE_TABLE`"),
+        ("provenance_static", "references to static `P`"),
+    ] {
+        let src = if root == "promoted_first" { &promoted_source[..] } else { &source[..] };
+        let fixture = Capture::new(src);
+        let output = fixture.command().arg(format!("--select={root}")).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{root}: {output:?}");
+        let failure = status(&output);
+        assert_eq!(failure["status"], "unsupported", "{root}: {failure}");
+        assert!(failure.to_string().contains(needle), "{root}: {failure}");
+        fixture.assert_no_capture_artifacts();
+    }
+    // Whole-crate scope still checks every constant.
+    let fixture = Capture::new(source);
+    let output = fixture.command().arg("--scope=crate").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        status(&output).to_string().contains("references to static `CRC32_BYTE_TABLE` in `FIRST`"),
+        "{output:?}"
+    );
+    fixture.assert_no_capture_artifacts();
+
+    // The exemption covers only a `const` that takes an address and that no
+    // other CTFE body uses: an unselected `const` that reads a `static`
+    // directly, or reads it through `FIRST`, still refuses the capture.
+    for (label, extra) in [
+        ("direct_read", "#[allow(dead_code)]\nconst K: u32 = CRC32_BYTE_TABLE[1];\n"),
+        ("read_through_const", "#[allow(dead_code)]\nconst K: u32 = *FIRST;\n"),
+    ] {
+        let combined = format!("{}{extra}", std::str::from_utf8(source).unwrap());
+        let fixture = Capture::new(combined.as_bytes());
+        let output = fixture.command().arg("--select=selected").output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{label}: {output:?}");
+        let failure = status(&output).to_string();
+        assert!(failure.contains("references to static `CRC32_BYTE_TABLE`"), "{label}: {failure}");
+        fixture.assert_no_capture_artifacts();
+    }
+
+    // Only `StaticRef` is exempt: an unrelated `const`
+    // that calls `Location::caller()` still refuses a selected-unit capture.
+    let caller_source = br#"
+pub static CRC32_BYTE_TABLE: [u32; 4] = [1, 2, 3, 4];
+pub const FIRST: &u32 = &CRC32_BYTE_TABLE[0];
+#[allow(dead_code)]
+const LINE: u32 = core::panic::Location::caller().line();
+pub fn selected(x: usize) -> usize { x.wrapping_add(1) }
+"#;
+    let fixture = Capture::new(caller_source);
+    let output = fixture.command().arg("--select=selected").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let failure = status(&output).to_string();
+    assert!(failure.contains("core::panic::Location"), "{failure}");
+    assert!(!failure.contains("CRC32_BYTE_TABLE"), "{failure}");
+    fixture.assert_no_capture_artifacts();
+}
+
+#[test]
 fn pure_local_track_caller_const_fn_and_promoted_consts_capture() {
     let crate_scope_source = br#"
 #[track_caller]

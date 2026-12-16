@@ -1094,3 +1094,38 @@ fn exclude_trait_refuses_nonlocal_callee_predicates_and_promoted_mir() {
     assert_refused("promoted MIR excluded item", &promoted_const, &out, "promoted");
     assert!(status(&out).to_string().contains("excluded"), "{out:?}");
 }
+
+/// Trait associated constants of type `&'static [T]` capture as `.rodata`
+/// slices whether a body names the impl directly or reaches it through a
+/// monomorphized generic call.
+#[test]
+fn trait_static_slice_assoc_consts_capture_as_rodata_slices() {
+    let source = br#"
+pub trait Tables {
+    const TABLE: &'static [u16];
+    const VALUES: &'static [Value];
+}
+#[derive(Clone, Copy)]
+pub struct Value { pub a: u16, pub b: u16 }
+pub struct Fixed;
+impl Tables for Fixed {
+    const TABLE: &'static [u16] = &[10, 20, 30];
+    const VALUES: &'static [Value] = &[Value { a: 1, b: 2 }];
+}
+pub fn second() -> u16 { <Fixed as Tables>::TABLE[1] }
+pub fn value_b() -> u16 { <Fixed as Tables>::VALUES[0].b }
+pub fn generic_len<T: Tables>() -> usize { T::TABLE.len() }
+pub fn fixed_len() -> usize { generic_len::<Fixed>() }
+"#;
+    for (root, needle) in [
+        ("second", "] 1 0 (some 3))"),
+        ("value_b", "] 1 0 (some 1))"),
+        ("fixed_len", "] 1 0 (some 3))"),
+    ] {
+        let fixture = Capture::new(source);
+        let out = fixture.command().arg(format!("--select={root}")).output().unwrap();
+        assert!(out.status.success(), "{root}: {}\n{}", stdout(&out), stderr(&out));
+        let lean = fixture.lean_source();
+        assert!(lean.contains(needle), "{root}: {lean}");
+    }
+}

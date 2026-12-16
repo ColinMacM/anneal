@@ -184,6 +184,66 @@ fn profile_v2_admits_scalar_slices_and_metadata_only_slice_len() {
     }
 }
 
+/// `&'static [T]` associated constants, which `rustc` returns as an indirect
+/// `(data pointer, length)` pair, capture as `.rodata` slices of integers or
+/// plain data structs (including empty ones, as in zlib-rs's
+/// `StaticTreeDesc::EMPTY`), and the promoted zero-sized `&mut []` captures
+/// as a mutable `&mut [T; 0]` over an empty `.rodata` allocation. Slices of
+/// references and structs holding slice references stay refused.
+#[test]
+fn captures_static_slice_assoc_consts_and_promoted_empty_mut_slices() {
+    let source = br#"
+#[derive(Clone, Copy)]
+pub struct Value { pub a: u16, pub b: u16 }
+pub struct StaticTreeDesc { pub static_tree: &'static [Value], pub elems: usize }
+impl StaticTreeDesc {
+    pub const EMPTY: Self = Self { static_tree: &[], elems: 0 };
+}
+pub struct Tbl;
+impl Tbl {
+    pub const INTS: &'static [u16] = &[1, 2, 3];
+    pub const VALS: &'static [Value] = &[Value { a: 1, b: 2 }, Value { a: 3, b: 4 }];
+    pub const NONE: &'static [Value] = &[];
+    pub const REFS: &'static [&'static u8] = &[&1];
+}
+pub fn ints() -> u16 { Tbl::INTS[2] }
+pub fn vals() -> u16 { Tbl::VALS[1].b }
+pub fn none() -> usize { Tbl::NONE.len() }
+pub fn empty_tree() -> usize { StaticTreeDesc::EMPTY.static_tree.len() }
+pub fn refs() -> u8 { *Tbl::REFS[0] }
+pub fn take(s: &mut [u8]) -> usize { s.len() }
+pub fn promoted_empty() -> usize { take(&mut []) }
+"#;
+    for (root, needle) in [
+        ("ints", "(Trusted.MirAst.ConstLit.rodataRef [(Trusted.MirAst.RodataByte.init 1), "),
+        ("vals", "] 1 0 (some 2))"),
+        ("none", "(Trusted.MirAst.ConstLit.rodataRef [] 1 0 (some 0))"),
+        (
+            "promoted_empty",
+            "(Trusted.MirAst.MirTy.ref Trusted.MirAst.Mutability.mut \
+             (Trusted.MirAst.MirTy.array (Trusted.MirAst.MirTy.int Trusted.MirAst.IntWidth.i8 \
+             false) 0)) (Trusted.MirAst.ConstLit.rodataRef [] 0 0 none)",
+        ),
+    ] {
+        let fixture = Capture::new(source);
+        let out = fixture.command().arg(format!("--select={root}")).output().unwrap();
+        assert!(out.status.success(), "{root}: {}\n{}", stdout(&out), stderr(&out));
+        let lean = fixture.lean_source();
+        assert!(lean.contains(needle), "{root}: {lean}");
+    }
+    for (root, needle) in [
+        ("empty_tree", "provenance-bearing global allocation constants are unsupported"),
+        ("refs", "outside the Profile v2 type fragment"),
+    ] {
+        let fixture = Capture::new(source);
+        let out = fixture.command().arg(format!("--select={root}")).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{root}: {out:?}");
+        let failure = status(&out).to_string();
+        assert!(failure.contains(needle), "{root}: {failure}");
+        fixture.assert_no_capture_artifacts();
+    }
+}
+
 /// An array whose elements own heap buffers, such as Starnix eBPF's
 /// `registers: [Type; 10]`, is owned data: it may be a struct field or a
 /// local, and its elements are projected and laid out at `rustc`'s stride.

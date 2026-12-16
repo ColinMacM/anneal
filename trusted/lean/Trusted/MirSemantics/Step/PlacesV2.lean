@@ -1682,6 +1682,14 @@ for reference types. Mutable `&mut`/`*mut` constants into read-only memory and
 out-of-range sizes, alignments, offsets, or lengths fail closed with
 `.unsupported`.
 
+The one mutable constant admitted is the zero-sized `&mut []` that `rustc`
+promotes (`compiler/rustc_mir_transform/src/promote_consts.rs:414-418`,
+`rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), typed
+`&mut [T; 0]` or, once unsized, `&mut [T]` of length zero. It is checked by
+`refValidInMem` at `.mut`, which accepts a zero-byte span in a `.shared`
+allocation because such a reference can neither read nor write a byte; every
+non-zero-sized `&mut` constant still fails closed.
+
 A shared `&str` constant must additionally hold valid UTF-8
 (`strSliceUtf8InMem`). The Reference requires only that a `str` value be
 initialized (`src/behavior-considered-undefined.md:180-181`,
@@ -1702,6 +1710,19 @@ noncomputable def evalRodataRefConstV2 (ty : MirTy) (bytes : List RodataByte)
     let (mem1, aid) := allocRodataMemory mem allocBytes alignLog2
     let ptr : PtrVal := ⟨some aid, UInt64.ofNat offsetBytes, .isize⟩
     match ty, sliceLen with
+    | .ref .mut (.slice elem), some 0 =>
+      let v : Val := .slicePtr ptr 0
+      match refValidInMem mem1 .mut (.slice elem) v with
+      | .error k => .error k
+      | .ok () => .ok (ty, some v, locals, mem1)
+    | .ref .mut (.array elem 0), none =>
+      if !rodataPointeeOkV2 (.array elem 0) allocBytes offsetBytes then
+        .error .unsupported
+      else
+        let v : Val := .ptr ptr
+        match refValidInMem mem1 .mut (.array elem 0) v with
+        | .error k => .error k
+        | .ok () => .ok (ty, some v, locals, mem1)
     | .ref reqMut (.slice elem), some len =>
       if !Nat.blt len (Nat.pow 2 64) then
         .error .unsupported

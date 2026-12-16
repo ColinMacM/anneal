@@ -403,6 +403,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
         return Err(Failure::unsupported(reason));
     }
     check_no_ambient_builtin_macros(tcx)?;
+    ctfe::configure_capture_scope(scope, stdlib_crate);
     if stdlib_crate.is_none() {
         ctfe::audit_after_analysis(tcx, None);
         ctfe::check_current_violations(None)?;
@@ -1841,6 +1842,9 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
     }
     if !state.unsupported.is_empty() {
         return Err(Failure::unsupported_items(state.unsupported));
+    }
+    for (def, _, _) in &state.raw_bodies {
+        ctfe::record_selected_body(def.to_def_id());
     }
     ctfe::audit_after_analysis(tcx, stdlib_crate);
     let body_indices = state.body_indices;

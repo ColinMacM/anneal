@@ -1766,3 +1766,65 @@ fn extern_mode_answers_every_undeclared_text_read_as_a_snippet_probe() {
     assert_eq!(reads.refusals.len(), 1, "{:?}", reads.refusals);
     assert_eq!(reads.files.len(), 1);
 }
+
+#[test]
+fn validate_constant_admits_plain_struct_slices_and_only_zero_sized_mut_refs() {
+    use ir::{ConstLit, IntTy, IntWidth, Mutability, RodataByte, StructTy, Ty};
+
+    let u8_ty = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
+    let u16_ty = Ty::Int(IntTy { width: IntWidth::I16, signed: false });
+    // `struct Value { a: u16, b: u16 }`, as in zlib-rs's `&'static [Value]`.
+    let value_ty = Ty::Struct(
+        StructTy::try_new(9301, 4, 1, vec![0, 2], vec![u16_ty.clone(), u16_ty]).unwrap(),
+    );
+    let rodata = |bytes: Vec<u8>, align_log2, offset_bytes, slice_len| ConstLit::RodataRef {
+        bytes: bytes.into_iter().map(|byte| RodataByte::Init { byte }).collect(),
+        align_log2,
+        offset_bytes,
+        slice_len,
+    };
+    let reference = |mutability, pointee| Ty::Ref { mutability, pointee: Box::new(pointee) };
+    let slice_of = |elem: &Ty| Ty::Slice { elem: Box::new(elem.clone()) };
+    let empty_array_of = |elem: &Ty| Ty::Array { elem: Box::new(elem.clone()), len: 0 };
+
+    // Shared `&[Value]`: in-bounds, empty, and dangling-empty slices pass;
+    // out-of-range and misaligned slices fail closed.
+    let values = reference(Mutability::Shared, slice_of(&value_ty));
+    ir::validate_constant(&values, &rodata(vec![1, 0, 2, 0, 3, 0, 4, 0], 1, 0, Some(2))).unwrap();
+    ir::validate_constant(&values, &rodata(vec![1, 0, 2, 0], 1, 4, Some(0))).unwrap();
+    ir::validate_constant(&values, &rodata(vec![], 1, 0, Some(0))).unwrap();
+    assert!(ir::validate_constant(&values, &rodata(vec![1, 0, 2, 0], 1, 0, Some(2))).is_err());
+    assert!(ir::validate_constant(&values, &rodata(vec![0; 8], 1, 1, Some(1))).is_err());
+    assert!(ir::validate_constant(&values, &rodata(vec![0; 8], 0, 0, Some(1))).is_err());
+    // A slice of references stays refused.
+    let ref_elem = reference(Mutability::Shared, u8_ty.clone());
+    let refs = reference(Mutability::Shared, slice_of(&ref_elem));
+    assert!(ir::validate_constant(&refs, &rodata(vec![], 3, 0, Some(0))).is_err());
+
+    // The promoted `&mut []`: `&mut [T; 0]` and length-zero `&mut [T]` pass.
+    for elem in [&u8_ty, &value_ty] {
+        let mut_array = reference(Mutability::Mut, empty_array_of(elem));
+        ir::validate_constant(&mut_array, &rodata(vec![], 1, 0, None)).unwrap();
+        let mut_slice = reference(Mutability::Mut, slice_of(elem));
+        ir::validate_constant(&mut_slice, &rodata(vec![], 1, 0, Some(0))).unwrap();
+        // Zero bytes past the end of the allocation are out of range.
+        assert!(ir::validate_constant(&mut_slice, &rodata(vec![], 1, 2, Some(0))).is_err());
+        // A non-empty `&mut [T]` constant is refused.
+        assert!(ir::validate_constant(&mut_slice, &rodata(vec![0; 4], 1, 0, Some(1))).is_err());
+    }
+    // Every non-zero-sized `&mut` constant stays refused: `&mut [u8; 1]`,
+    // `&mut u8`, and `&mut str`, as are `*mut [u8; 0]` and `*mut [u8]`.
+    let refused = [
+        (reference(Mutability::Mut, Ty::Array { elem: Box::new(u8_ty.clone()), len: 1 }), None),
+        (reference(Mutability::Mut, u8_ty.clone()), None),
+        (reference(Mutability::Mut, Ty::Str), Some(0)),
+        (
+            Ty::RawPtr { mutability: Mutability::Mut, pointee: Box::new(empty_array_of(&u8_ty)) },
+            None,
+        ),
+        (Ty::RawPtr { mutability: Mutability::Mut, pointee: Box::new(slice_of(&u8_ty)) }, Some(0)),
+    ];
+    for (ty, slice_len) in refused {
+        assert!(ir::validate_constant(&ty, &rodata(vec![7], 0, 0, slice_len)).is_err(), "{ty:?}");
+    }
+}

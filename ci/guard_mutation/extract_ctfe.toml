@@ -385,3 +385,34 @@ description = "eval_mir_const_audited rejects non-value Const::Ty variants (Cons
 anchor = "        mir::Const::Ty(_, ct) if matches!(ct.kind(), ty::ConstKind::Value(_)) => constant"
 replacement = "        mir::Const::Ty(_, _) => constant"
 unit_test_name = "ctfe::tests::eval_mir_const_audited_rejects_const_kind_expr_and_placeholder"
+
+[[guards]]
+guard_id = "ctfe_selected_static_ref_exempt_address_only"
+target_file = "trusted/rustc-capture/src/ctfe.rs"
+mode = "capture"
+description = "summarize_mir_body marks a CTFE body that reads a static as not address-only, so selected-unit captures keep refusing an unselected const that reads a static"
+anchor = "    scanner.summary.static_refs_address_only = !scanner.static_ref_escapes;"
+replacement = "    scanner.summary.static_refs_address_only = true;"
+negative_source = """
+static A: u8 = 7;
+#[allow(dead_code)]
+const K: u8 = A;
+pub fn selected(x: u32) -> u32 { x }
+"""
+expected_baseline_diagnostic = "static `A`"
+
+[[guards]]
+guard_id = "ctfe_selected_static_ref_exempt_unconsumed"
+target_file = "trusted/rustc-capture/src/ctfe.rs"
+mode = "capture"
+description = "selected_static_ref_exempt never exempts a const that another CTFE body uses, which could read the static through its value"
+anchor = "                    && !consumed.contains(key)"
+replacement = "                    && true"
+negative_source = """
+pub static TABLE: [u32; 4] = [1, 2, 3, 4];
+const FIRST: &u32 = &TABLE[0];
+#[allow(dead_code)]
+const OUTER: u32 = *FIRST;
+pub fn selected(x: u32) -> u32 { x }
+"""
+expected_baseline_diagnostic = "static `TABLE`"

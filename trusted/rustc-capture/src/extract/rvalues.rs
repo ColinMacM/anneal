@@ -8,7 +8,7 @@
 
 use rustc_abi::{Endian, HasDataLayout, Size};
 use rustc_middle::mir;
-use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
+use rustc_middle::mir::interpret::{AllocRange, GlobalAlloc, Scalar};
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_middle::ty::adjustment::PointerCoercion;
 
@@ -18,6 +18,7 @@ pub(super) use crate::mir_shared::{
     bin_op, cast_kind, decode_rodata_ref_lit, decode_scalar_bits, read_rodata_bytes_from_alloc,
     un_op,
 };
+use crate::mir_shared::read_rodata_scalar_from_alloc;
 
 use super::{FnPtrCollector, Result};
 use super::atomic::mentions_core_atomic;
@@ -199,12 +200,21 @@ pub(super) fn operand_with_fn_ptrs<'tcx>(
                     return Ok(ir::Operand::Constant { ty: t, lit });
                 }
                 ir::Ty::Ref { mutability, .. } | ir::Ty::RawPtr { mutability, .. } => {
-                    if *mutability != ir::Mutability::Shared {
+                    // The one mutable constant reference admitted is the
+                    // zero-sized `&mut []` that `rustc` promotes
+                    // (`promote_consts.rs`: "`&mut []` is allowed");
+                    // `validate_constant` checks that it spans no bytes.
+                    if *mutability != ir::Mutability::Shared && !is_empty_mut_slice_ref_ty(&t) {
                         return Err(format!(
                             "mutable constant references/pointers of type {t:?} are unsupported"
                         ));
                     }
-                    let lit = decode_rodata_ref_lit(tcx, const_val, &t)?;
+                    let lit = match const_val {
+                        mir::ConstValue::Indirect { .. } => {
+                            decode_indirect_rodata_slice_lit(tcx, const_val, &t)?
+                        }
+                        _ => decode_rodata_ref_lit(tcx, const_val, &t)?,
+                    };
                     ir::validate_constant(&t, &lit)?;
                     return Ok(ir::Operand::Constant { ty: t, lit });
                 }
@@ -309,6 +319,69 @@ pub(super) fn operand_with_fn_ptrs<'tcx>(
                 lit,
             })
         }
+    }
+}
+
+/// Whether `ty` is `&mut [T; 0]` or `&mut [T]`, the types of a promoted
+/// `&mut []` constant before and after unsizing.
+fn is_empty_mut_slice_ref_ty(ty: &ir::Ty) -> bool {
+    match ty {
+        ir::Ty::Ref { mutability: ir::Mutability::Mut, pointee } => {
+            matches!(&**pointee, ir::Ty::Array { len: 0, .. } | ir::Ty::Slice { .. })
+        }
+        _ => false,
+    }
+}
+
+/// Decode a shared `&[T]` or `&str` constant that `rustc` returns as
+/// `ConstValue::Indirect`, as it does for `&'static [T]` associated constants:
+/// the allocation holds the `(data pointer, length)` pair rather than the
+/// slice contents.
+///
+/// The data pointer is decoded like a thin reference constant (see
+/// [`decode_rodata_ref_lit`]), so its target must be provenance-free
+/// read-only memory, or a non-null aligned dangling pointer when the length is
+/// zero. The length must be an initialized provenance-free `usize`.
+fn decode_indirect_rodata_slice_lit<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    value: mir::ConstValue,
+    ty_ir: &ir::Ty,
+) -> Result<ConstLit> {
+    let mir::ConstValue::Indirect { alloc_id, offset } = value else {
+        return Err(format!("expected an indirect slice constant, found {value:?}"));
+    };
+    if !matches!(
+        ty_ir,
+        ir::Ty::Ref { mutability: ir::Mutability::Shared, pointee }
+            if matches!(&**pointee, ir::Ty::Slice { .. } | ir::Ty::Str)
+    ) {
+        return Err(format!("indirect constant reference of type {ty_ir:?} is unsupported"));
+    }
+    let GlobalAlloc::Memory(pair_alloc) = tcx.global_alloc(alloc_id) else {
+        return Err("non-memory global allocations are unsupported in slice constants".into());
+    };
+    let pair = pair_alloc.inner();
+    let ptr_size = tcx.data_layout.pointer_size();
+    if ptr_size.bits() != 64 {
+        return Err("indirect slice constants require 64-bit pointers".into());
+    }
+    // The length is read first: it rejects a mutable, big-endian, or
+    // out-of-bounds pair allocation before the data pointer is read.
+    let len_bits = read_rodata_scalar_from_alloc(&tcx, pair, offset + ptr_size, 64)?;
+    let slice_len = usize::try_from(len_bits)
+        .map_err(|_| format!("rodata slice length {len_bits} overflows usize"))?;
+    let data = pair
+        .read_scalar(&tcx, AllocRange { start: offset, size: ptr_size }, true)
+        .map_err(|err| format!("unreadable slice constant data pointer: {err:?}"))?;
+    match decode_rodata_ref_lit(tcx, mir::ConstValue::Scalar(data), ty_ir)? {
+        // A dangling data pointer stands only for an empty slice.
+        ConstLit::RodataRef { slice_len: Some(_), .. } if slice_len != 0 => {
+            Err("dangling data pointer in a non-empty slice constant".into())
+        }
+        ConstLit::RodataRef { bytes, align_log2, offset_bytes, slice_len: _ } => {
+            Ok(ConstLit::RodataRef { bytes, align_log2, offset_bytes, slice_len: Some(slice_len) })
+        }
+        other => Err(format!("unexpected slice constant data pointer literal {other:?}")),
     }
 }
 
