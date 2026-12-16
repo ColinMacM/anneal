@@ -2499,3 +2499,393 @@ fn main() {}
         },
     );
 }
+
+#[test]
+fn phantom_data_lowers_to_unit_preserving_enclosing_freeze_and_unpin_invariants() {
+    let src = r#"
+use core::cell::UnsafeCell;
+use core::marker::{PhantomData, PhantomPinned};
+
+pub struct WithCellMarker {
+    pub a: u8,
+    pub _p: PhantomData<UnsafeCell<u8>>,
+}
+
+pub struct WithMutPtrMarker {
+    pub a: u32,
+    pub _p: PhantomData<*mut u8>,
+}
+
+pub struct WithMutRefMarker<'a> {
+    pub a: u16,
+    pub _p: PhantomData<&'a mut u8>,
+}
+
+pub struct WithSelfMarker {
+    pub a: u8,
+    pub _p: PhantomData<Self>,
+}
+
+pub struct WithVecAndBoxMarker {
+    pub v: alloc::vec::Vec<u8>,
+    pub _p: PhantomData<alloc::boxed::Box<u8>>,
+}
+
+pub union UnionWithPtrMarker {
+    pub a: u8,
+    pub p: PhantomData<*mut u8>,
+}
+
+pub struct Pinned {
+    pub a: u8,
+    pub _p: PhantomData<PhantomPinned>,
+}
+
+pub struct ExplicitUnpinPinned {
+    pub a: u8,
+    pub _p: PhantomData<PhantomPinned>,
+}
+impl Unpin for ExplicitUnpinPinned {}
+
+pub struct RealCell {
+    pub a: u8,
+    pub c: UnsafeCell<u8>,
+}
+
+pub struct Uninstantiated<T>(pub PhantomData<T>);
+
+pub mod fake_marker {
+    pub struct PhantomData<T>(pub core::cell::UnsafeCell<T>);
+}
+
+pub fn pd_u8(_p: PhantomData<u8>) {}
+pub fn pd_cell(_p: PhantomData<UnsafeCell<u8>>) {}
+pub fn pd_mut_ptr(_p: PhantomData<*mut u8>) {}
+pub fn pd_mut_ref<'a>(_p: PhantomData<&'a mut u8>) {}
+pub fn pd_mut_cell_ref<'a>(_p: PhantomData<&'a mut UnsafeCell<u8>>) {}
+pub fn pd_ptr_pinned(_p: PhantomData<*mut PhantomPinned>) {}
+pub fn pd_fn_pinned(_p: PhantomData<fn() -> PhantomPinned>) {}
+pub fn pd_slice(_p: PhantomData<[u8]>) {}
+pub fn pd_str(_p: PhantomData<str>) {}
+pub fn pd_infallible(_p: PhantomData<core::convert::Infallible>) {}
+pub fn pd_pinned(_p: PhantomData<PhantomPinned>) {}
+pub fn pd_pinned_tuple(_p: (u8, PhantomData<PhantomPinned>)) {}
+pub fn pd_fake(_p: fake_marker::PhantomData<u8>) {}
+
+pub fn read_cell_marker(s: WithCellMarker) -> u8 { s.a }
+pub fn copy_mut_ptr_marker(a: u32, _p: PhantomData<*mut u8>) -> WithMutPtrMarker {
+    WithMutPtrMarker { a, _p }
+}
+pub fn read_lt_marker<'a>(s: &WithMutRefMarker<'a>) -> u16 { s.a }
+pub fn drop_vec_marker(s: WithVecAndBoxMarker) -> usize { s.v.len() }
+"#;
+    let src_with_alloc = format!("extern crate alloc;\n{src}");
+    crate::family::lower::tests::run_unit_tcx_with(
+        "phantom_data_unit_lowering",
+        &src_with_alloc,
+        |opts| {
+            opts.edition = rustc_span::edition::Edition::Edition2024;
+            opts.cg.panic = Some(rustc_target::spec::PanicStrategy::Abort);
+            opts.unstable_opts.mir_preserve_ub = true;
+            opts.unstable_opts.mir_opt_level = Some(0);
+        },
+        |tcx| {
+            let find_def = |name: &str| {
+                tcx.hir_crate_items(())
+                    .definitions()
+                    .find(|d| tcx.def_path_str(d.to_def_id()) == name)
+                    .unwrap_or_else(|| panic!("find {name}"))
+            };
+            let first_arg_ty = |fn_name: &str| {
+                let def = find_def(fn_name);
+                let sig = tcx.instantiate_bound_regions_with_erased(
+                    tcx.fn_sig(def).instantiate_identity().skip_norm_wip(),
+                );
+                sig.inputs()[0]
+            };
+
+            // Direct `PhantomData<T>` types for supported `Unpin` arguments all
+            // lower to `ir::Ty::Unit`.
+            for fn_name in [
+                "pd_u8",
+                "pd_cell",
+                "pd_mut_ptr",
+                "pd_mut_ref",
+                "pd_mut_cell_ref",
+                "pd_ptr_pinned",
+                "pd_fn_pinned",
+                "pd_slice",
+                "pd_str",
+                "pd_infallible",
+            ] {
+                let raw = first_arg_ty(fn_name);
+                let lowered = super::types::ty(tcx, raw)
+                    .unwrap_or_else(|err| panic!("{fn_name} ({raw:?}) failed: {err}"));
+                assert_eq!(lowered, ir::Ty::Unit, "{fn_name}");
+            }
+
+            // Enclosing `Freeze + Unpin` structs and unions admit `PhantomData`
+            // fields as `ir::Ty::Unit` while remaining owned data.
+            for struct_name in [
+                "WithCellMarker",
+                "WithMutPtrMarker",
+                "WithMutRefMarker",
+                "WithSelfMarker",
+                "WithVecAndBoxMarker",
+            ] {
+                let raw = tcx.type_of(find_def(struct_name)).instantiate_identity().skip_norm_wip();
+                let lowered = super::types::ty(tcx, raw)
+                    .unwrap_or_else(|err| panic!("{struct_name} ({raw:?}) failed: {err}"));
+                let ir::Ty::Struct(sty) = &lowered else {
+                    panic!("{struct_name}: expected Struct, got {lowered:?}");
+                };
+                assert_eq!(sty.fields().last(), Some(&ir::Ty::Unit), "{struct_name}: {sty:?}");
+                assert!(lowered.is_owned_data(), "{struct_name} must stay owned data");
+            }
+            let union_raw =
+                tcx.type_of(find_def("UnionWithPtrMarker")).instantiate_identity().skip_norm_wip();
+            let union_ty = super::types::ty(tcx, union_raw).expect("UnionWithPtrMarker");
+            assert!(matches!(union_ty, ir::Ty::Union(_)), "{union_ty:?}");
+
+            // Full body extraction succeeds for structs using `PhantomData`
+            // fields, including drop elaboration when another field owns a
+            // `Vec`.
+            for fn_name in
+                ["read_cell_marker", "copy_mut_ptr_marker", "read_lt_marker", "drop_vec_marker"]
+            {
+                let def = find_def(fn_name);
+                let mir_body = tcx.mir_drops_elaborated_and_const_checked(def).borrow();
+                super::extract_body_with_aliasing(
+                    tcx,
+                    def,
+                    &mir_body,
+                    crate::capture::FeaturePolicy::Normal(&[]),
+                    false,
+                    ir::AliasingMode::NoAliasingV2,
+                )
+                .unwrap_or_else(|err| panic!("{fn_name} body extract failed: {err}"));
+            }
+
+            // Negative cases: `!Unpin` (`PhantomPinned`), real `UnsafeCell`
+            // under sequential Profile v2, uninstantiated generic params, and
+            // local look-alikes must all fail closed.
+            for (label, raw, needle) in [
+                (
+                    "struct-pinned",
+                    tcx.type_of(find_def("Pinned")).instantiate_identity().skip_norm_wip(),
+                    "!Unpin structs",
+                ),
+                (
+                    "struct-explicit-unpin-pinned-field",
+                    tcx.type_of(find_def("ExplicitUnpinPinned"))
+                        .instantiate_identity()
+                        .skip_norm_wip(),
+                    "!Unpin PhantomData",
+                ),
+                ("standalone-pd-pinned", first_arg_ty("pd_pinned"), "!Unpin PhantomData"),
+                ("tuple-pd-pinned", first_arg_ty("pd_pinned_tuple"), "!Unpin PhantomData"),
+                (
+                    "real-unsafe-cell",
+                    tcx.type_of(find_def("RealCell")).instantiate_identity().skip_norm_wip(),
+                    "interior-mutable",
+                ),
+                (
+                    "uninstantiated-generic-pd",
+                    tcx.type_of(find_def("Uninstantiated")).instantiate_identity().skip_norm_wip(),
+                    "non-concrete",
+                ),
+                ("local-spoof-phantom-data", first_arg_ty("pd_fake"), "interior-mutable"),
+            ] {
+                let err = super::types::ty(tcx, raw)
+                    .expect_err(&format!("{label} ({raw:?}) must fail closed"));
+                assert!(err.contains(needle), "{label}: expected {needle:?} in {err:?}");
+            }
+
+            // `Pinned` must also fail closed under `TreeBorrowsV3`.
+            super::types::with_aliasing_mode(ir::AliasingMode::TreeBorrowsV3, || {
+                let pinned_raw =
+                    tcx.type_of(find_def("Pinned")).instantiate_identity().skip_norm_wip();
+                let err = super::types::ty(tcx, pinned_raw)
+                    .expect_err("Pinned must fail closed under TreeBorrowsV3");
+                assert!(err.contains("!Unpin"), "{err}");
+            });
+        },
+    );
+}
+
+#[test]
+fn lifetime_only_local_enums_admit_supported_fields_and_refuse_unsupported() {
+    let src = r#"
+use core::cell::UnsafeCell;
+use core::marker::{PhantomData, PhantomPinned};
+
+pub enum SharedRefEnum<'a> {
+    Borrowed(&'a u8),
+    Empty,
+}
+
+pub enum OutlivesEnum<'a, 'b: 'a> {
+    A(&'a u8),
+    B(&'b u16),
+}
+
+pub enum PhantomMarkerEnum<'a> {
+    Tagged(u32, PhantomData<&'a mut u8>),
+    Plain(u8),
+}
+
+pub enum SingleZstLt<'a> {
+    Only(PhantomData<&'a ()>),
+}
+
+pub enum MutRefEnum<'a> {
+    A(&'a mut u8),
+    B,
+}
+
+pub enum RawPtrLtEnum<'a> {
+    A(*const u8, PhantomData<&'a ()>),
+    B,
+}
+
+pub enum NestedRefLtEnum<'a> {
+    A(&'a &'a u8),
+    B,
+}
+
+pub enum PinnedLtEnum<'a> {
+    A(&'a u8, PhantomData<PhantomPinned>),
+    B,
+}
+
+pub enum CellLtEnum<'a> {
+    A(&'a u8, UnsafeCell<u8>),
+    B,
+}
+
+pub enum UninstantiatedGeneric<'a, T> {
+    A(&'a T),
+    B,
+}
+
+pub enum UninstantiatedConst<'a, const N: usize> {
+    A(&'a [u8; N]),
+    B,
+}
+
+pub trait Marker {}
+impl Marker for u8 {}
+pub enum BoundedLt<'a>
+where
+    u8: Marker,
+{
+    A(&'a u8),
+    B,
+}
+
+pub fn make_shared<'a>(x: &'a u8, pick: bool) -> SharedRefEnum<'a> {
+    if pick { SharedRefEnum::Borrowed(x) } else { SharedRefEnum::Empty }
+}
+
+pub fn match_shared<'a>(e: SharedRefEnum<'a>) -> u8 {
+    match e {
+        SharedRefEnum::Borrowed(x) => *x,
+        SharedRefEnum::Empty => 0,
+    }
+}
+
+pub fn match_outlives<'a>(e: OutlivesEnum<'a, 'a>) -> u16 {
+    match e {
+        OutlivesEnum::A(x) => *x as u16,
+        OutlivesEnum::B(y) => *y,
+    }
+}
+
+pub fn match_phantom_enum<'a>(e: &PhantomMarkerEnum<'a>) -> u32 {
+    match e {
+        PhantomMarkerEnum::Tagged(v, _) => *v,
+        PhantomMarkerEnum::Plain(v) => *v as u32,
+    }
+}
+
+pub fn match_single_zst<'a>(e: SingleZstLt<'a>) -> u8 {
+    match e {
+        SingleZstLt::Only(_) => 1,
+    }
+}
+"#;
+    crate::family::lower::tests::run_unit_tcx_with(
+        "lifetime_only_local_enums",
+        src,
+        |opts| {
+            opts.edition = rustc_span::edition::Edition::Edition2024;
+            opts.cg.panic = Some(rustc_target::spec::PanicStrategy::Abort);
+            opts.unstable_opts.mir_preserve_ub = true;
+            opts.unstable_opts.mir_opt_level = Some(0);
+        },
+        |tcx| {
+            let find_def = |name: &str| {
+                tcx.hir_crate_items(())
+                    .definitions()
+                    .find(|d| tcx.def_path_str(d.to_def_id()) == name)
+                    .unwrap_or_else(|| panic!("find {name}"))
+            };
+
+            let shared_raw =
+                tcx.type_of(find_def("SharedRefEnum")).instantiate_identity().skip_norm_wip();
+            let shared_ir = super::types::ty(tcx, shared_raw).expect("SharedRefEnum");
+            assert!(shared_ir.is_ref_enum_v2(), "{shared_ir:?}");
+
+            let outlives_raw =
+                tcx.type_of(find_def("OutlivesEnum")).instantiate_identity().skip_norm_wip();
+            let outlives_ir = super::types::ty(tcx, outlives_raw).expect("OutlivesEnum");
+            assert!(outlives_ir.is_ref_enum_v2(), "{outlives_ir:?}");
+
+            let phantom_raw =
+                tcx.type_of(find_def("PhantomMarkerEnum")).instantiate_identity().skip_norm_wip();
+            let phantom_ir = super::types::ty(tcx, phantom_raw).expect("PhantomMarkerEnum");
+            assert!(phantom_ir.is_owned_data(), "{phantom_ir:?}");
+
+            let single_raw =
+                tcx.type_of(find_def("SingleZstLt")).instantiate_identity().skip_norm_wip();
+            let single_ir = super::types::ty(tcx, single_raw).expect("SingleZstLt");
+            assert!(single_ir.is_owned_data(), "{single_ir:?}");
+
+            for fn_name in [
+                "make_shared",
+                "match_shared",
+                "match_outlives",
+                "match_phantom_enum",
+                "match_single_zst",
+            ] {
+                let def = find_def(fn_name);
+                let mir_body = tcx.mir_drops_elaborated_and_const_checked(def).borrow();
+                super::extract_body_with_aliasing(
+                    tcx,
+                    def,
+                    &mir_body,
+                    crate::capture::FeaturePolicy::Normal(&[]),
+                    false,
+                    ir::AliasingMode::NoAliasingV2,
+                )
+                .unwrap_or_else(|err| panic!("{fn_name} body extract failed: {err}"));
+            }
+
+            for (name, needle) in [
+                ("MutRefEnum", "contains a reference or raw pointer"),
+                ("RawPtrLtEnum", "contains a reference or raw pointer"),
+                ("NestedRefLtEnum", "contains a reference or raw pointer"),
+                ("PinnedLtEnum", "!Unpin enums"),
+                ("CellLtEnum", "interior-mutable"),
+                ("UninstantiatedGeneric", "non-concrete"),
+                ("UninstantiatedConst", "non-concrete"),
+                ("BoundedLt", "unsupported type"),
+            ] {
+                let raw = tcx.type_of(find_def(name)).instantiate_identity().skip_norm_wip();
+                let err =
+                    super::types::ty(tcx, raw).expect_err(&format!("{name} ({raw:?}) must fail"));
+                assert!(err.contains(needle), "{name}: expected {needle:?} in {err:?}");
+            }
+        },
+    );
+}

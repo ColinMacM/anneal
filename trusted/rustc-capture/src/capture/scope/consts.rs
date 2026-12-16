@@ -32,8 +32,9 @@ use crate::{extract, ir, tripwires};
 /// Check that a non-generic `Const`/`AssocConst` type contains only pure
 /// immutable value data (scalars, `Ordering`, tuples, arrays, local plain
 /// structs, non-`usize` pure-value `core::ops::{Range, RangeTo, RangeFrom}<I>`
-/// lowered to synthetic structs, or local/`core::result::Result` enums without
-/// `UnsafeCell`, unsafe fields, heap handles, or unmodeled
+/// lowered to synthetic structs, `core::marker::PhantomData<T>` markers that
+/// `extract::ty` lowers to `MirTy.unit`, or local/`core::result::Result` enums
+/// without `UnsafeCell`, unsafe fields, heap handles, or unmodeled
 /// representations/attributes). A `Drop` impl does not affect compile-time
 /// constant value representation; any runtime drop is checked on the using
 /// body's MIR `Drop` terminator.
@@ -72,6 +73,23 @@ pub(in crate::capture) fn const_ty_is_pure_value<'tcx>(
             match args[0].as_type().map(|inner| inner.kind()) {
                 Some(ty::Int(_) | ty::Uint(_)) => Ok(()),
                 _ => Err(format!("{context}: unsupported NonZero constant element type {ty:?}")),
+            }
+        }
+        ty::Adt(adt, args)
+            if args.len() == 1
+                && adt.is_struct()
+                && adt.is_phantom_data()
+                && extract::core_def_path(tcx, adt.did()).as_deref()
+                    == Some("core::marker::PhantomData") =>
+        {
+            // A `PhantomData<T>` value stores no bytes, so `T` (even
+            // `UnsafeCell<_>` or a pointer) contributes no runtime data.
+            // `extract::ty` lowers it to `MirTy.unit` only after checking that
+            // `PhantomData<T>` is concrete, `Freeze`, `Unpin`, `Drop`-free, and
+            // a 1-aligned ZST; anything else fails closed here.
+            match extract::ty(tcx, ty)? {
+                ir::Ty::Unit => Ok(()),
+                _ => Err(format!("{context}: unsupported PhantomData constant type {ty:?}")),
             }
         }
         ty::Adt(adt, args)

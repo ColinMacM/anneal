@@ -1673,6 +1673,7 @@ pub enum BoolConstEnum<const F: bool> { A(u8), B }
 pub enum CellEnum { A(Cell<u8>), B }
 pub enum UnsafeCellEnum { A(UnsafeCell<u16>), B }
 pub enum LtEnum<'a> { A(&'a u8), B }
+pub enum LtMutEnum<'a> { A(&'a mut u8), B }
 pub enum PinnedEnum { A(PhantomPinned), B }
 
 pub fn ok_gen_enum(e: GenEnum<u32>) -> u32 {
@@ -1689,7 +1690,8 @@ pub fn ok_bool_const_enum(e: BoolConstEnum<true>) -> u8 {
 pub fn ok_cell_enum(e: CellEnum) -> CellEnum { e }
 pub fn ok_unsafe_cell_enum(e: UnsafeCellEnum) -> UnsafeCellEnum { e }
 pub fn bad_open_gen_enum<T>(e: GenEnum<T>) -> GenEnum<T> { e }
-pub fn bad_lt_enum<'a>(e: LtEnum<'a>) -> LtEnum<'a> { e }
+pub fn ok_lt_enum<'a>(e: LtEnum<'a>) -> LtEnum<'a> { e }
+pub fn bad_lt_mut_enum<'a>(e: LtMutEnum<'a>) -> LtMutEnum<'a> { e }
 pub fn bad_pinned_enum(e: PinnedEnum) -> PinnedEnum { e }
 "#;
     let rep = x.lib(src, &["-Cpanic=abort"]);
@@ -1719,6 +1721,7 @@ pub fn bad_pinned_enum(e: PinnedEnum) -> PinnedEnum { e }
         "ok_bool_const_enum",
         "ok_cell_enum",
         "ok_unsafe_cell_enum",
+        "ok_lt_enum",
     ] {
         let f = get(ok);
         assert!(f.direct_blockers.is_empty(), "{ok} direct: {:?}", f.direct_blockers);
@@ -1753,7 +1756,7 @@ pub fn bad_pinned_enum(e: PinnedEnum) -> PinnedEnum { e }
         ("bad_opt_ref_struct_field", "ty_enum_with_payload_or_uninhabited_or_overaligned"),
         ("bad_open_gen_enum", "ty_param_const_generic"),
         ("bad_open_gen_enum", "ty_enum_with_payload_or_uninhabited_or_overaligned"),
-        ("bad_lt_enum", "ty_enum_with_payload_or_uninhabited_or_overaligned"),
+        ("bad_lt_mut_enum", "ty_enum_with_payload_or_uninhabited_or_overaligned"),
         ("bad_pinned_enum", "ty_enum_with_payload_or_uninhabited_or_overaligned"),
     ] {
         assert!(

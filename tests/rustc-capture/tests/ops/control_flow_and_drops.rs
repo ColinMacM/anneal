@@ -1659,6 +1659,11 @@ fn no_drop_glue_drop_elides_to_goto_and_refuses_drop_manually_drop_and_wrappers(
             "manually-drop-vec",
             r#"{"path":"drop_val","args":["core::mem::ManuallyDrop<alloc::vec::Vec<u8, alloc::alloc::Global>>"]}"#,
         ),
+        ("phantom-data-u8", r#"{"path":"drop_val","args":["core::marker::PhantomData<u8>"]}"#),
+        (
+            "phantom-data-unsafe-cell",
+            r#"{"path":"drop_val","args":["core::marker::PhantomData<core::cell::UnsafeCell<u8>>"]}"#,
+        ),
     ] {
         let cap = Capture::new(src);
         let out =
@@ -1681,8 +1686,9 @@ fn no_drop_glue_drop_elides_to_goto_and_refuses_drop_manually_drop_and_wrappers(
     }
 
     // Negative cases: `Box`/`Vec` carrying user `Drop` or drop-bearing
-    // `ManuallyDrop` payloads, `ManuallyDrop::drop`, `PhantomData`, `Wrapping`,
-    // `Saturating`, and `async fn` / coroutines stay strictly refused.
+    // `ManuallyDrop` payloads, `ManuallyDrop::drop`, `!Unpin` `PhantomData`,
+    // `Wrapping`, `Saturating`, and `async fn` / coroutines stay strictly
+    // refused.
     for (name, bad_src, inst_opt, expected_needle) in [
         (
             "box-custom-drop-generic",
@@ -1716,10 +1722,12 @@ fn no_drop_glue_drop_elides_to_goto_and_refuses_drop_manually_drop_and_wrappers(
             "ManuallyDrop",
         ),
         (
-            "phantom-data-u8",
+            "phantom-data-pinned",
             &b"pub fn drop_val<T>(_x: T) {}\n"[..],
-            Some(r#"{"path":"drop_val","args":["core::marker::PhantomData<u8>"]}"#),
-            "PhantomData",
+            Some(
+                r#"{"path":"drop_val","args":["core::marker::PhantomData<core::marker::PhantomPinned>"]}"#,
+            ),
+            "!Unpin",
         ),
         (
             "wrapping-u8",

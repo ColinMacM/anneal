@@ -244,16 +244,92 @@ fn fn_ptr_ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty> {
     })
 }
 
+/// Whether `adt` is the authenticated sysroot `core::marker::PhantomData`
+/// (`#[lang = "phantom_data"]`), pinned to the sysroot `core` crate via
+/// [`core_def_path`].
+fn is_core_phantom_data_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+    adt.is_struct()
+        && adt.is_phantom_data()
+        && core_def_path(tcx, adt.did()).as_deref() == Some("core::marker::PhantomData")
+}
+
+/// Lower authenticated sysroot `core::marker::PhantomData<T>` to
+/// [`ir::Ty::Unit`] (`MirTy.unit`) for any concrete type argument `T`
+/// (including `!Freeze`, raw-pointer, reference, or otherwise unmodeled marker
+/// arguments), after verifying that `PhantomData<T>` itself is concrete,
+/// `Freeze`, `Unpin`, `Drop`-free, fieldless, inhabited, and a 1-aligned ZST
+/// in `rustc`'s layout.
+///
+/// Enclosing ADTs (`struct_ty_with_args`, `adt_enum_ty`, `union_ty_with_args`)
+/// run `rustc`'s `is_freeze`, `is_unpin`, and `has_dtor` / `needs_drop` checks
+/// on the enclosing type before translating field types, so
+/// `PhantomData<UnsafeCell<u8>>` inside a struct preserves `Freeze` and lowers
+/// to `MirTy.unit`, while `!Unpin` markers such as
+/// `PhantomData<core::marker::PhantomPinned>` fail closed both on enclosing
+/// ADTs and as standalone `PhantomData` types.
+fn phantom_data_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Result<ir::Ty> {
+    if args.len() != 1 || args[0].as_type().is_none() {
+        return Err(format!("unsupported PhantomData generic arguments: {t:?}"));
+    }
+    if adt.has_dtor(tcx) || !adt.non_enum_variant().fields.is_empty() {
+        return Err(format!("unexpected PhantomData definition shape: {t:?}"));
+    }
+    let typing_env = TypingEnv::fully_monomorphized();
+    let norm = tcx
+        .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(t))
+        .map_err(|_| format!("unnormalizable PhantomData type: {t:?}"))?;
+    if norm.has_non_region_param()
+        || norm.has_aliases()
+        || norm.has_non_region_infer()
+        || norm.has_placeholders()
+        || norm.has_escaping_bound_vars()
+        || norm.references_error()
+    {
+        return Err(format!("non-concrete PhantomData type is unsupported: {t:?}"));
+    }
+    if norm.has_unsafe_fields() || !norm.is_freeze(tcx, typing_env) {
+        return Err(format!("interior-mutable or unsafe-field PhantomData is unsupported: {t:?}"));
+    }
+    if !norm.is_unpin(tcx, typing_env) {
+        return Err(format!("!Unpin PhantomData is unsupported: {t:?}"));
+    }
+    let layout = tcx
+        .layout_of(typing_env.as_query_input(norm))
+        .map_err(|err| format!("failed to compute PhantomData layout for {t:?}: {err}"))?;
+    if layout.is_unsized()
+        || layout.is_uninhabited()
+        || layout.size.bytes() != 0
+        || layout.align.abi.bytes() != 1
+    {
+        return Err(format!(
+            "PhantomData layout (size {}, align {}, unsized {}, uninhabited {}) disagrees with \
+             1-aligned ZST: {t:?}",
+            layout.size.bytes(),
+            layout.align.abi.bytes(),
+            layout.is_unsized(),
+            layout.is_uninhabited(),
+        ));
+    }
+    Ok(ir::Ty::Unit)
+}
+
 /// Whether `t` contains a runtime reference or raw pointer value, skipping
-/// inside `ty::FnDef` and `ty::FnPtr` signatures/arguments because a function
-/// item or function pointer value does not store any reference or raw pointer
-/// in memory.
-fn contains_value_ptr_or_ref(t: ty::Ty<'_>) -> bool {
+/// inside `ty::FnDef`, `ty::FnPtr`, and `core::marker::PhantomData` arguments
+/// because none of those store any reference or raw pointer in memory.
+fn contains_value_ptr_or_ref<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
     let mut walk = t.walk();
     while let Some(arg) = walk.next() {
         if let Some(inner) = arg.as_type() {
             match inner.kind() {
                 ty::FnDef(..) | ty::FnPtr(..) => {
+                    walk.skip_current_subtree();
+                }
+                ty::Adt(adt, _) if is_core_phantom_data_adt(tcx, *adt) => {
                     walk.skip_current_subtree();
                 }
                 ty::Ref(..) | ty::RawPtr(..) => return true,
@@ -976,6 +1052,14 @@ pub(super) fn ty_in<'tcx>(
         {
             manually_drop_ty(tcx, t, adt, args, visiting)
         }
+        // `core::marker::PhantomData<T>` (`#[lang = "phantom_data"]`) lowers to
+        // `MirTy.unit` after verifying concreteness, `Freeze`, `Unpin`, and a
+        // 1-aligned ZST layout. Enclosing ADTs check `is_freeze`, `is_unpin`,
+        // and destructor invariants on the outer type before translating
+        // fields.
+        ty::Adt(adt, args) if args.len() == 1 && is_core_phantom_data_adt(tcx, adt) => {
+            phantom_data_ty(tcx, t, adt, args)
+        }
         // A static closure is the struct of its upvars
         // ([`super::closures::closure_ty`]).
         ty::Closure(def, args) => super::closures::closure_ty(tcx, t, def, args, visiting),
@@ -1140,15 +1224,29 @@ pub(super) fn ty_in<'tcx>(
         // `Trusted.MirAst.EnumTy` keys nominal enum identity by the `u32` that
         // `enum_id` derives from the enum's semantic path, so the key does not
         // move when unrelated items shift compiler indices. This arm admits
-        // non-generic (`args.is_empty()`) enums "defined in the crate currently
-        // being compiled" (`is_local()`). Their paths are crate-relative,
-        // generic instantiations take the instance arm below, and `capture.rs`
-        // refuses any emitted key shared by two local enum definitions.
-        // Crate-local `Drop`-free zero-variant enums lower to [`ir::Ty::Never`]
-        // via [`empty_enum_ty`] after layout verification (`Variants::Empty`,
-        // uninhabited, size 0, align 1).
+        // non-type/const-generic (`args` has at most lifetime regions, and
+        // `predicates_of` has at most region-outlives clauses) enums "defined
+        // in the crate currently being compiled" (`is_local()`). Their paths
+        // are crate-relative, type/const generic instantiations take the
+        // instance arm below, and `capture.rs` refuses any emitted key shared
+        // by two local enum definitions. Crate-local `Drop`-free zero-variant
+        // enums lower to [`ir::Ty::Never`] via [`empty_enum_ty`] after layout
+        // verification (`Variants::Empty`, uninhabited, size 0, align 1).
         // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_span/src/def_id.rs#L291-L295
-        ty::Adt(adt, args) if adt.did().is_local() && adt.is_enum() && args.is_empty() => {
+        ty::Adt(adt, args)
+            if adt.did().is_local()
+                && adt.is_enum()
+                && (args.is_empty() || tcx.as_lang_item(adt.did()).is_none())
+                && args.iter().all(|a| a.as_region().is_some())
+                && tcx
+                    .generics_of(adt.did())
+                    .own_params
+                    .iter()
+                    .all(|p| matches!(p.kind, ty::GenericParamDefKind::Lifetime))
+                && tcx.predicates_of(adt.did()).predicates.iter().all(|(clause, _)| {
+                    matches!(clause.kind().skip_binder(), ty::ClauseKind::RegionOutlives(_))
+                }) =>
+        {
             if adt.variants().is_empty() {
                 return empty_enum_ty(tcx, t, adt);
             }
@@ -1175,11 +1273,16 @@ pub(super) fn ty_in<'tcx>(
                 let result = adt_enum_ty(tcx, t, adt, args, id, true, visiting);
                 let back_edge = visiting.pop().is_some_and(|v| v.back_edge);
                 let aty = result?;
-                return Ok(if back_edge {
-                    ir::Ty::RecAdt { id, defn: Box::new(aty) }
-                } else {
-                    aty
-                });
+                if back_edge {
+                    if !aty.is_owned_data() {
+                        return Err(format!(
+                            "recursive payload enums cannot carry borrowed references or raw \
+                             pointers: {t:?}"
+                        ));
+                    }
+                    return Ok(ir::Ty::RecAdt { id, defn: Box::new(aty) });
+                }
+                return Ok(aty);
             }
             if adt.repr().align.is_some()
                 && enum_tag_repr(tcx, t, adt.variants().len()).is_err()
@@ -1983,7 +2086,7 @@ fn union_ty_with_args<'tcx>(
         let field_raw = tcx
             .try_normalize_erasing_regions(typing_env, field.ty(tcx, args))
             .map_err(|_| format!("unnormalizable field {index:?} in {t:?}"))?;
-        if contains_value_ptr_or_ref(field_raw) {
+        if contains_value_ptr_or_ref(tcx, field_raw) {
             return Err(format!(
                 "union field {index:?} of type {field_raw:?} contains a reference or raw pointer: {t:?}"
             ));
@@ -2379,7 +2482,7 @@ pub(super) fn adt_enum_ty<'tcx>(
             // pass this shallow walk and are then rejected fail-closed by
             // [`StructTy::try_new_variant`] / [`Ty::is_owned_data`] /
             // [`Ty::is_ref_enum_field_v2`].
-            let no_ptr = |t: ty::Ty<'tcx>| !contains_value_ptr_or_ref(t);
+            let no_ptr = |t: ty::Ty<'tcx>| !contains_value_ptr_or_ref(tcx, t);
             let shared_ref_field = matches!(
                 field_raw.kind(),
                 ty::Ref(_, pointee, Mutability::Not) if no_ptr(*pointee)
@@ -2780,6 +2883,9 @@ pub(super) fn struct_ty_with_args<'tcx>(
                 if let Some(inner) = arg.as_type() {
                     match inner.kind() {
                         ty::FnDef(..) | ty::FnPtr(..) => walk.skip_current_subtree(),
+                        ty::Adt(fadt, _) if is_core_phantom_data_adt(tcx, *fadt) => {
+                            walk.skip_current_subtree();
+                        }
                         ty::Ref(..) => {
                             has_disallowed = true;
                             break;

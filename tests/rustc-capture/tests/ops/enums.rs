@@ -905,7 +905,7 @@ fn profile_v2_captures_mut_borrows_of_niche_untagged_variants() {
 /// enum's fields lie outside its tag, so `Result<u32, u16>` is borrowed
 /// mutably), a write through a downcast, recursion other than through a
 /// direct `Box<Self>` or `Vec<Self>` field, mutual recursion with a struct,
-/// and a reference in a variant.
+/// and a mutable reference in a variant.
 #[test]
 fn profile_v2_refuses_unmodeled_payload_enums() {
     for (name, source, needle) in [
@@ -929,10 +929,10 @@ fn profile_v2_refuses_unmodeled_payload_enums() {
             "mutually recursive struct types are unsupported",
         ),
         (
-            "ref-field",
-            &b"pub enum R<'a> { A(&'a u8), B }\n\
+            "mut-ref-field",
+            &b"pub enum R<'a> { A(&'a mut u8), B }\n\
                pub fn f(r: R<'_>) -> u8 { match r { R::A(x) => *x, R::B => 0 } }\n"[..],
-            "unsupported",
+            "contains a reference or raw pointer",
         ),
         (
             "multi-field-downcast-move",
@@ -1349,6 +1349,142 @@ fn zero_variant_enums_capture_as_never_and_fail_closed_on_drop_and_uninhabited_a
         assert!(
             fail.to_string().contains(needle),
             "{name}: expected {needle:?} in {fail}"
+        );
+        bad.assert_no_capture_artifacts();
+    }
+}
+
+#[test]
+fn profile_v2_admits_lifetime_only_local_enums_and_refuses_unsupported() {
+    let src = br#"
+        use core::marker::PhantomData;
+
+        pub enum Borrowed<'a> {
+            Ref(&'a u8),
+            Empty,
+        }
+
+        pub enum Outlives<'a, 'b: 'a> {
+            A(&'a u8),
+            B(&'b u16),
+        }
+
+        pub enum Tagged<'a> {
+            Val(u32, PhantomData<&'a mut u8>),
+            None,
+        }
+
+        pub fn make_borrowed<'a>(x: &'a u8, pick: bool) -> Borrowed<'a> {
+            if pick { Borrowed::Ref(x) } else { Borrowed::Empty }
+        }
+
+        pub fn match_borrowed<'a>(b: Borrowed<'a>) -> u8 {
+            match b {
+                Borrowed::Ref(x) => *x,
+                Borrowed::Empty => 0,
+            }
+        }
+
+        pub fn match_outlives<'a>(o: Outlives<'a, 'a>) -> u16 {
+            match o {
+                Outlives::A(x) => *x as u16,
+                Outlives::B(y) => *y,
+            }
+        }
+
+        pub fn match_tagged<'a>(t: &Tagged<'a>, opt: Option<Tagged<'a>>) -> u32 {
+            let a = match t {
+                Tagged::Val(v, _) => *v,
+                Tagged::None => 0,
+            };
+            let b = match opt {
+                Some(Tagged::Val(v, _)) => v,
+                _ => 1,
+            };
+            a.wrapping_add(b)
+        }
+    "#;
+    let fixture = Capture::new(src);
+    let out = fixture.command().args(["--scope=crate", "--panic=abort"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "lifetime-only local enums should capture cleanly:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let manifest = fixture.manifest();
+    let bodies = manifest["program"]["bodies"].as_array().unwrap();
+    let body = |name: &str| {
+        bodies
+            .iter()
+            .find(|b| b["identity"].as_str().unwrap().ends_with(name))
+            .unwrap_or_else(|| panic!("missing {name}: {manifest}"))
+    };
+    let borrowed_ty = &body("match_borrowed")["local_tys"][1];
+    assert_eq!(borrowed_ty["kind"], "adt_enum", "{borrowed_ty}");
+    assert_eq!(borrowed_ty["variants"][0]["fields"][0]["kind"], "ref", "{borrowed_ty}");
+
+    let tagged_ty = &body("match_tagged")["local_tys"][1]["pointee"];
+    assert_eq!(tagged_ty["kind"], "adt_enum", "{tagged_ty}");
+    assert_eq!(tagged_ty["variants"][0]["fields"][1]["kind"], "unit", "{tagged_ty}");
+
+    for (name, scope, bad_src, expected) in [
+        (
+            "mut-ref-lifetime-enum",
+            "--select=selected",
+            br#"
+                pub enum MutRef<'a> { A(&'a mut u8), B }
+                pub fn selected(r: MutRef<'_>) -> u8 { match r { MutRef::A(x) => *x, MutRef::B => 0 } }
+            "# as &[u8],
+            "contains a reference or raw pointer",
+        ),
+        (
+            "raw-ptr-lifetime-enum",
+            "--select=selected",
+            br#"
+                use core::marker::PhantomData;
+                pub enum RawPtr<'a> { A(*const u8, PhantomData<&'a ()>), B }
+                pub fn selected(r: RawPtr<'_>) -> u8 { match r { RawPtr::A(_, _) => 1, RawPtr::B => 0 } }
+            "# as &[u8],
+            "contains a reference or raw pointer",
+        ),
+        (
+            "pinned-lifetime-enum",
+            "--select=selected",
+            br#"
+                use core::marker::{PhantomData, PhantomPinned};
+                pub enum Pinned<'a> { A(&'a u8, PhantomData<PhantomPinned>), B }
+                pub fn selected(r: Pinned<'_>) -> u8 { match r { Pinned::A(x, _) => *x, Pinned::B => 0 } }
+            "# as &[u8],
+            "!Unpin",
+        ),
+        (
+            "uninstantiated-generic-enum",
+            "--scope=crate",
+            br#"
+                pub enum Generic<'a, T> { A(&'a T), B }
+                pub fn f() -> u8 { 0 }
+            "# as &[u8],
+            "non-concrete",
+        ),
+        (
+            "option-of-ref-lifetime-enum",
+            "--select=selected",
+            br#"
+                pub enum OptRef<'a> { A(&'a u8), B }
+                pub fn selected(o: Option<OptRef<'_>>) -> bool { o.is_some() }
+            "# as &[u8],
+            "outside the Profile v2",
+        ),
+    ] {
+        let bad = Capture::new(bad_src);
+        let bad_out = bad.command().args([scope, "--panic=abort"]).output().unwrap();
+        assert_eq!(bad_out.status.code(), Some(1), "{name}: {bad_out:?}");
+        let fail = status(&bad_out);
+        assert_eq!(fail["status"], "unsupported", "{name}: {fail}");
+        assert!(
+            fail.to_string().contains(expected),
+            "{name}: expected {expected:?} in {fail}"
         );
         bad.assert_no_capture_artifacts();
     }

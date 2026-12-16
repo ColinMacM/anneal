@@ -1048,3 +1048,145 @@ pub fn bad(s: &[(u32, UnsafeCell<u32>)]) -> usize { s.len() }
         bad.assert_no_capture_artifacts();
     }
 }
+
+#[test]
+fn profile_v2_admits_phantom_data_zst_and_preserves_unpin_freeze_refusals() {
+    let src = br#"
+        extern crate alloc;
+        use alloc::boxed::Box;
+        use alloc::vec::Vec;
+        use core::cell::UnsafeCell;
+        use core::marker::PhantomData;
+
+        pub struct WithCellMarker {
+            pub a: u8,
+            pub _p: PhantomData<UnsafeCell<u8>>,
+        }
+
+        pub struct WithMutPtrMarker {
+            pub a: u32,
+            pub _p: PhantomData<*mut u8>,
+        }
+
+        pub struct WithMutRefMarker<'a> {
+            pub a: u16,
+            pub _p: PhantomData<&'a mut u8>,
+        }
+
+        pub struct WithDropAndMarker {
+            pub v: Vec<u8>,
+            pub _p: PhantomData<Box<u8>>,
+        }
+
+        pub fn read_cell_marker(s: WithCellMarker) -> u8 {
+            s.a
+        }
+
+        pub fn make_cell_marker_from_arg(a: u8, _p: PhantomData<UnsafeCell<u8>>) -> WithCellMarker {
+            WithCellMarker { a, _p }
+        }
+
+        pub fn make_cell_marker_const(a: u8) -> WithCellMarker {
+            const PD: PhantomData<UnsafeCell<u8>> = PhantomData;
+            WithCellMarker { a, _p: PD }
+        }
+
+        pub fn read_mut_ptr_marker(s: &WithMutPtrMarker) -> u32 {
+            s.a
+        }
+
+        pub fn read_mut_ref_marker<'a>(s: &WithMutRefMarker<'a>) -> u16 {
+            s.a
+        }
+
+        pub fn drop_with_marker(s: WithDropAndMarker) -> usize {
+            s.v.len()
+        }
+    "#;
+    let fixture = Capture::new(src);
+    let out = fixture.command().args(["--scope=crate", "--panic=abort"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "PhantomData structs should capture cleanly:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let manifest = fixture.manifest();
+    assert_eq!(manifest["program"]["mir_profile_version"], 2, "{manifest}");
+    let bodies = manifest["program"]["bodies"].as_array().unwrap();
+    let body = |name: &str| {
+        bodies
+            .iter()
+            .find(|b| b["identity"].as_str().unwrap().ends_with(name))
+            .unwrap_or_else(|| panic!("missing {name}: {manifest}"))
+    };
+    let cell_ty = &body("read_cell_marker")["local_tys"][1];
+    assert_eq!(cell_ty["kind"], "struct", "{cell_ty}");
+    assert_eq!(cell_ty["layout"]["size"], 1, "{cell_ty}");
+    assert_eq!(cell_ty["layout"]["align_log2"], 0, "{cell_ty}");
+    assert_eq!(cell_ty["fields"][1]["kind"], "unit", "{cell_ty}");
+
+    let ptr_ty = &body("read_mut_ptr_marker")["local_tys"][1]["pointee"];
+    assert_eq!(ptr_ty["kind"], "struct", "{ptr_ty}");
+    assert_eq!(ptr_ty["fields"][1]["kind"], "unit", "{ptr_ty}");
+
+    let lt_ty = &body("read_mut_ref_marker")["local_tys"][1]["pointee"];
+    assert_eq!(lt_ty["kind"], "struct", "{lt_ty}");
+    assert_eq!(lt_ty["fields"][1]["kind"], "unit", "{lt_ty}");
+
+    let lean = fixture.lean_source();
+    assert!(lean.contains("Trusted.MirAst.MirTy.unit"), "{lean}");
+
+    // Negative cases: `!Unpin` (`PhantomPinned`) and real `UnsafeCell` under
+    // sequential Profile v2 must still fail closed.
+    for (name, extra_args, bad_src, expected) in [
+        (
+            "struct-phantom-pinned",
+            &["--select=selected"][..],
+            br#"
+                use core::marker::{PhantomData, PhantomPinned};
+                pub struct Pinned { pub a: u8, pub _p: PhantomData<PhantomPinned> }
+                pub fn selected(p: Pinned) -> u8 { p.a }
+            "# as &[u8],
+            "!Unpin",
+        ),
+        (
+            "struct-phantom-pinned-tb",
+            &["--experimental-tree-borrows", "--select=selected"][..],
+            br#"
+                use core::marker::{PhantomData, PhantomPinned};
+                pub struct Pinned { pub a: u8, pub _p: PhantomData<PhantomPinned> }
+                pub fn selected(p: Pinned) -> u8 { p.a }
+            "# as &[u8],
+            "!Unpin",
+        ),
+        (
+            "standalone-phantom-pinned",
+            &["--select=selected"][..],
+            br#"
+                use core::marker::{PhantomData, PhantomPinned};
+                pub fn selected(_p: PhantomData<PhantomPinned>) -> u8 { 0 }
+            "# as &[u8],
+            "!Unpin",
+        ),
+        (
+            "real-unsafe-cell-seq",
+            &["--select=selected"][..],
+            br#"
+                use core::cell::UnsafeCell;
+                pub struct RealCell { pub a: u8, pub c: UnsafeCell<u8> }
+                pub fn selected(c: RealCell) -> u8 { c.a }
+            "# as &[u8],
+            "interior-mutable",
+        ),
+    ] {
+        let bad = Capture::new(bad_src);
+        let bad_out = bad.command().args(extra_args).arg("--panic=abort").output().unwrap();
+        assert_eq!(bad_out.status.code(), Some(1), "{name}: {bad_out:?}");
+        let fail = status(&bad_out);
+        assert_eq!(fail["status"], "unsupported", "{name}: {fail}");
+        let reason = fail["unsupported"][0]["reason"].as_str().unwrap_or("");
+        assert!(reason.contains(expected), "{name}: expected {expected:?} in {fail}");
+        bad.assert_no_capture_artifacts();
+    }
+}

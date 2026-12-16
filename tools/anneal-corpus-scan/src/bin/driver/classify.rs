@@ -662,18 +662,62 @@ fn is_scalar_opt_payload(t: Ty<'_>) -> bool {
         || matches!(t.kind(), ty::Tuple(ts) if ts.is_empty())
 }
 
+pub(super) fn is_core_phantom_data(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+    !adt.did().is_local()
+        && Some(adt.did().krate) == ctfe::sysroot_core_crate(tcx)
+        && adt.is_struct()
+        && adt.is_phantom_data()
+        && ctfe::core_or_alloc_def_path(tcx, adt.did()).as_deref()
+            == Some("core::marker::PhantomData")
+}
+
+fn walk_has_value_ptr_or_ref(tcx: TyCtxt<'_>, t: Ty<'_>) -> bool {
+    let mut walk = t.walk();
+    while let Some(arg) = walk.next() {
+        if let Some(inner) = arg.as_type() {
+            match inner.kind() {
+                ty::FnDef(..) | ty::FnPtr(..) => walk.skip_current_subtree(),
+                ty::Adt(adt, _) if is_core_phantom_data(tcx, *adt) => {
+                    walk.skip_current_subtree();
+                }
+                ty::Ref(..) | ty::RawPtr(..) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn local_enum_lifetime_only_ok(
+    tcx: TyCtxt<'_>,
+    adt: ty::AdtDef<'_>,
+    args: ty::GenericArgsRef<'_>,
+) -> bool {
+    (args.is_empty() || tcx.as_lang_item(adt.did()).is_none())
+        && args.iter().all(|a| a.as_region().is_some())
+        && tcx
+            .generics_of(adt.did())
+            .own_params
+            .iter()
+            .all(|p| matches!(p.kind, ty::GenericParamDefKind::Lifetime))
+        && tcx.predicates_of(adt.did()).predicates.iter().all(|(clause, _)| {
+            matches!(clause.kind().skip_binder(), ty::ClauseKind::RegionOutlives(_))
+        })
+}
+
 /// Mirror `trusted/rustc-capture/src/extract/types.rs` (`ty_in` +
 /// `local_instance_key`) for crate-local struct and enum generic arguments:
-/// admits non-generic enums, lifetime-only structs (with empty predicates),
-/// and concrete type and/or scalar-const generic instantiations (excluding
-/// lang items and non-scalar const values).
+/// admits non-generic enums, lifetime-only enums (with at most
+/// region-outlives predicates), lifetime-only structs (with empty
+/// predicates), and concrete type and/or scalar-const generic instantiations
+/// (excluding lang items and non-scalar const values).
 pub(super) fn local_adt_generics_ok<'tcx>(
     tcx: TyCtxt<'tcx>,
     t: Ty<'tcx>,
     adt: ty::AdtDef<'tcx>,
     args: ty::GenericArgsRef<'tcx>,
 ) -> bool {
-    if adt.is_enum() && args.is_empty() {
+    if adt.is_enum() && local_enum_lifetime_only_ok(tcx, adt, args) {
         return true;
     }
     if args.iter().all(|a| a.as_region().is_some()) {
@@ -1296,9 +1340,7 @@ impl<'tcx> TyClassifier<'_, 'tcx> {
                     .tcx
                     .try_normalize_erasing_regions(mono, raw)
                     .unwrap_or_else(|_| raw.skip_norm_wip());
-                if fty.walk().any(|a| {
-                    a.as_type().is_some_and(|i| matches!(i.kind(), ty::Ref(..) | ty::RawPtr(..)))
-                }) {
+                if walk_has_value_ptr_or_ref(self.tcx, fty) {
                     blk(self.rec, "ty_union");
                 }
                 self.check(fty, TyCtx::Data, false, next);
@@ -1565,6 +1607,33 @@ impl<'tcx> TyClassifier<'_, 'tcx> {
         {
             return;
         }
+        if args.len() == 1 && is_core_phantom_data(self.tcx, adt) {
+            let mono = TypingEnv::fully_monomorphized();
+            let norm =
+                self.tcx.try_normalize_erasing_regions(mono, ty::Unnormalized::new(t)).unwrap_or(t);
+            let ok = args[0].as_type().is_some()
+                && !adt.has_dtor(self.tcx)
+                && adt.non_enum_variant().fields.is_empty()
+                && !norm.has_non_region_param()
+                && !norm.has_aliases()
+                && !norm.has_non_region_infer()
+                && !norm.has_placeholders()
+                && !norm.has_escaping_bound_vars()
+                && !norm.references_error()
+                && !norm.has_unsafe_fields()
+                && norm.is_freeze(self.tcx, mono)
+                && norm.is_unpin(self.tcx, mono)
+                && self.tcx.layout_of(mono.as_query_input(norm)).is_ok_and(|l| {
+                    !l.is_unsized()
+                        && !l.is_uninhabited()
+                        && l.size.bytes() == 0
+                        && l.align.abi.bytes() == 1
+                });
+            if !ok {
+                blk(self.rec, B_STRUCT);
+            }
+            return;
+        }
         if args.len() == 1 && adt.is_struct() && is_core_manually_drop(self.tcx, adt) {
             let mono = TypingEnv::fully_monomorphized();
             let Some(inner) = args[0].as_type() else {
@@ -1594,11 +1663,7 @@ impl<'tcx> TyClassifier<'_, 'tcx> {
                 TyCtx::Data | TyCtx::RawPtr | TyCtx::SliceElem { raw: true, .. } => TyCtx::Data,
                 _ => TyCtx::Owned,
             };
-            if fctx != TyCtx::Local
-                && inner.walk().any(|a| {
-                    a.as_type().is_some_and(|i| matches!(i.kind(), ty::Ref(..) | ty::RawPtr(..)))
-                })
-            {
+            if fctx != TyCtx::Local && walk_has_value_ptr_or_ref(self.tcx, inner) {
                 blk(self.rec, B_STRUCT);
             }
             self.check(inner, fctx, false, next);
@@ -1624,15 +1689,12 @@ impl<'tcx> TyClassifier<'_, 'tcx> {
                     && matches!(
                         *arg.kind(),
                         ty::Ref(_, pt, mir::Mutability::Not)
-                            if !pt.walk().any(|a| a.as_type().is_some_and(|i| matches!(i.kind(), ty::Ref(..) | ty::RawPtr(..))))
+                            if !walk_has_value_ptr_or_ref(self.tcx, pt)
                     );
                 if shared_ref {
                     self.check(arg, TyCtx::Local, false, next);
                 } else {
-                    if arg.walk().any(|a| {
-                        a.as_type()
-                            .is_some_and(|i| matches!(i.kind(), ty::Ref(..) | ty::RawPtr(..)))
-                    }) {
+                    if walk_has_value_ptr_or_ref(self.tcx, arg) {
                         blk(self.rec, B_ENUM);
                     }
                     self.check(arg, fctx, false, next);
@@ -1739,15 +1801,12 @@ impl<'tcx> TyClassifier<'_, 'tcx> {
                     && matches!(
                         *fty.kind(),
                         ty::Ref(_, pt, mir::Mutability::Not)
-                            if !pt.walk().any(|a| a.as_type().is_some_and(|i| matches!(i.kind(), ty::Ref(..) | ty::RawPtr(..))))
+                            if !walk_has_value_ptr_or_ref(self.tcx, pt)
                     );
                 if shared_ref {
                     self.check(fty, TyCtx::Local, false, next);
                 } else {
-                    if fty.walk().any(|a| {
-                        a.as_type()
-                            .is_some_and(|i| matches!(i.kind(), ty::Ref(..) | ty::RawPtr(..)))
-                    }) {
+                    if walk_has_value_ptr_or_ref(self.tcx, fty) {
                         blk(self.rec, B_ENUM);
                     }
                     self.check(fty, fctx, false, next);
