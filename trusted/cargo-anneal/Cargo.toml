@@ -24,6 +24,10 @@ categories = [
     "development-tools::testing",
 ]
 keywords = ["formal-verification", "lean", "proof", "unsafe", "verification"]
+# Integration tests are repository-only. Excluding them keeps `cargo package`
+# from synthesizing `[[test]]` targets that are absent from `Cargo.toml.orig`,
+# which the release verifier (`ci/alpha_release.py verify-crate`) rejects.
+exclude = ["/tests/"]
 
 # Release packaging stamps the hosted x86-64 Linux archive URL and SHA-256 into
 # the packaged crate from a detached checkout of `main`. An all-zero digest
