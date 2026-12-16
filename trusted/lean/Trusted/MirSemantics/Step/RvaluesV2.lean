@@ -24,6 +24,7 @@ public import Trusted.MirSemantics.CoreContracts
 public import Trusted.MirSemantics.AllocContracts
 public import Trusted.MirSemantics.Step.V1Core
 public import Trusted.MirSemantics.Step.PlacesV2
+public import Trusted.MirSemantics.Step.CoreDispatchV2
 
 @[expose] public section
 
@@ -924,26 +925,48 @@ noncomputable def isFnPtrCmpOpV2 : BinOp → Bool
   | .eq | .ne | .lt | .le | .gt | .ge => true
   | _ => false
 
+/-- The mutability and pointee of a raw-pointer-shaped type: `*const T`,
+`*mut T`, or `NonNull<T>`, which has `*mut T`'s layout and values and differs
+only in that null is not a valid `NonNull` (`decodeValV2`). -/
+noncomputable def rawPtrLikeParts? : MirTy → Option (Mutability × MirTy)
+  | .rawPtr m pt => some (m, pt)
+  | .nonNull pt => some (.mut, pt)
+  | _ => none
+
+/-- Return `true` when two raw-pointer pointees have the same pointer width:
+both sized (thin, 8 bytes) or both `[T]`/`str` (wide, 16 bytes), with sized
+non-overflow-pair pointees/elements. -/
+noncomputable def isRawPtrPointeeTransmutePairV2 (srcPt dstPt : MirTy) : Bool :=
+  match srcPt, dstPt with
+  | .slice sElem, .slice dElem =>
+    !isUnsizedTy sElem && !isUnsizedTy dElem &&
+      !isOverflowPairTy sElem && !isOverflowPairTy dElem
+  | .slice sElem, .str => !isUnsizedTy sElem && !isOverflowPairTy sElem
+  | .str, .slice dElem => !isUnsizedTy dElem && !isOverflowPairTy dElem
+  | .str, .str => true
+  | _, _ =>
+    !isUnsizedTy srcPt && !isUnsizedTy dstPt &&
+      !isOverflowPairTy srcPt && !isOverflowPairTy dstPt
+
 /-- Return `true` when `CastKind::Transmute` from `srcTy` to `castTy` is a
-same-width raw-pointer reinterpretation (thin-to-thin 8 bytes or wide-to-wide
-16 bytes across `[T]`/`str` with sized non-overflow-pair pointees/elements)
-that does not upgrade `*const` to `*mut`. -/
+same-width reinterpretation between raw pointers and `NonNull`
+(`rawPtrLikeParts?`, `isRawPtrPointeeTransmutePairV2`) that does not upgrade
+`*const` to `*mut` or `NonNull`. -/
 noncomputable def isRawPtrTransmutePairV2 (srcTy castTy : MirTy) : Bool :=
-  match srcTy, castTy with
-  | .rawPtr srcMut srcPt, .rawPtr dstMut dstPt =>
+  match rawPtrLikeParts? srcTy, rawPtrLikeParts? castTy with
+  | some (srcMut, srcPt), some (dstMut, dstPt) =>
     if Mutability.beq srcMut .shared && Mutability.beq dstMut .mut then
       false
     else
-      match srcPt, dstPt with
-      | .slice sElem, .slice dElem =>
-        !isUnsizedTy sElem && !isUnsizedTy dElem &&
-          !isOverflowPairTy sElem && !isOverflowPairTy dElem
-      | .slice sElem, .str => !isUnsizedTy sElem && !isOverflowPairTy sElem
-      | .str, .slice dElem => !isUnsizedTy dElem && !isOverflowPairTy dElem
-      | .str, .str => true
-      | _, _ =>
-        !isUnsizedTy srcPt && !isUnsizedTy dstPt &&
-          !isOverflowPairTy srcPt && !isOverflowPairTy dstPt
+      isRawPtrPointeeTransmutePairV2 srcPt dstPt
+  | _, _ => false
+
+/-- The Tree Borrows counterpart of `isRawPtrTransmutePairV2`: under Tree
+Borrows a raw pointer's mutability grants no permission (its tag does), so
+`*const T` to `*mut T` or `NonNull<T>` is admitted too, as Miri admits it. -/
+noncomputable def isRawPtrTransmutePairTb (srcTy castTy : MirTy) : Bool :=
+  match rawPtrLikeParts? srcTy, rawPtrLikeParts? castTy with
+  | some (_, srcPt), some (_, dstPt) => isRawPtrPointeeTransmutePairV2 srcPt dstPt
   | _, _ => false
 
 /-- Element byte size of a wide shared-reference pointee admitted for
@@ -1056,19 +1079,12 @@ noncomputable def isBitsTransmutePairV2 (srcTy castTy : MirTy) : Bool :=
   else
     isRawPtrTransmutePairV2 srcTy castTy
 
-/-- Evaluate a memory-independent `CastKind::Transmute` of `srcVal : srcTy`
-to `castTy`, which "Reinterpret[s] the bits of the input as a different type"
-(`compiler/rustc_middle/src/mir/syntax.rs:1515`, `rust-lang/rust`
-`f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`): the result is the value of
-`castTy` whose bytes are the bytes of `srcVal`, as `encodeValV2` and
-`decodeValV2` lay them out (faulting `.undefined` on uninitialized padding or
-invalid target bit patterns such as `bool` outside `0..=1`, surrogate `char`,
-zero `NonZero`, invalid enum/Ordering/`Option` tags, or `!`). Only
-`isBitsTransmutePairV2` pairs are executed here; every other transmute fails
-closed with `.unsupported`. -/
-noncomputable def evalBitsTransmuteV2 (srcTy : MirTy) (srcVal : Val)
-    (castTy : MirTy) : Except FaultKind Val :=
-  if !isBitsTransmutePairV2 srcTy castTy then
+/-- The byte round trip of a memory-independent `CastKind::Transmute`:
+`.unsupported` unless `admitted`, otherwise the value of `castTy` whose bytes
+are those of `srcVal` (see `evalBitsTransmuteV2`). -/
+noncomputable def evalBitsTransmuteIfV2 (admitted : Bool) (srcTy : MirTy)
+    (srcVal : Val) (castTy : MirTy) : Except FaultKind Val :=
+  if !admitted then
     .error .unsupported
   else
     match encodeValV2 profileV2TargetEndian srcTy srcVal with
@@ -1081,6 +1097,28 @@ noncomputable def evalBitsTransmuteV2 (srcTy : MirTy) (srcVal : Val)
         | .error k => .error k
         | .ok none => .error .undefined
         | .ok (some v) => .ok v
+
+/-- Evaluate a memory-independent `CastKind::Transmute` of `srcVal : srcTy`
+to `castTy`, which "Reinterpret[s] the bits of the input as a different type"
+(`compiler/rustc_middle/src/mir/syntax.rs:1515`, `rust-lang/rust`
+`f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`): the result is the value of
+`castTy` whose bytes are the bytes of `srcVal`, as `encodeValV2` and
+`decodeValV2` lay them out (faulting `.undefined` on uninitialized padding or
+invalid target bit patterns such as `bool` outside `0..=1`, surrogate `char`,
+zero `NonZero`, invalid enum/Ordering/`Option` tags, or `!`). Only
+`isBitsTransmutePairV2` pairs are executed here; every other transmute fails
+closed with `.unsupported`. -/
+noncomputable def evalBitsTransmuteV2 (srcTy : MirTy) (srcVal : Val)
+    (castTy : MirTy) : Except FaultKind Val :=
+  evalBitsTransmuteIfV2 (isBitsTransmutePairV2 srcTy castTy) srcTy srcVal castTy
+
+/-- The Tree Borrows counterpart of `evalBitsTransmuteV2`, which also admits
+the raw-pointer pairs of `isRawPtrTransmutePairTb`. -/
+noncomputable def evalBitsTransmuteTb (srcTy : MirTy) (srcVal : Val)
+    (castTy : MirTy) : Except FaultKind Val :=
+  evalBitsTransmuteIfV2
+    (isBitsTransmutePairV2 srcTy castTy || isRawPtrTransmutePairTb srcTy castTy)
+    srcTy srcVal castTy
 
 /-- Evaluate `CastKind::Transmute` in Profile v2 against memory `mem`:
 same-extent shared-reference transmutes (`isSharedRefTransmutePairV2`)
@@ -2958,6 +2996,42 @@ noncomputable def evalFnPtrCmpRvalueTb (bodyLocals : List MirTy)
       | .ok _ => .error .unsupported
     | .ok _ => .error .unsupported
 
+/-- Evaluate `==` or `!=` on two thin raw pointers of the same type into
+`.bool` under Tree Borrows. Both operands are evaluated left to right, and
+the pointers are compared by address (`ptrAddrEqV2`, which decides only
+pointers into one allocation or both without one and otherwise fails closed
+with `.unsupported`). Comparing pointers performs no memory access, so no
+tag is checked. Other operators, destination types, operand types, and wide
+pointers fail closed with `.unsupported`; uninitialized operands fault with
+`.undefined`. -/
+noncomputable def evalRawPtrEqRvalueTb (bodyLocals : List MirTy)
+    (locals : List LocalSlot) (lTags : List TbTagVal) (st : StateTb)
+    (dstTy : MirTy) (op : BinOp) (lhs rhs : Operand) :
+    Except FaultKind (Val × TbTagVal × List LocalSlot × List TbTagVal × StateTb) :=
+  let negate := match op with | .ne => true | _ => false
+  match op with
+  | .eq | .ne =>
+    if !MirTy.beq dstTy .bool then .error .unsupported
+    else match evalOperandToSlotTb bodyLocals locals lTags st lhs with
+      | .error k => .error k
+      | .ok (.rawPtr _ _, Option.none, _, _, _, _) => .error .undefined
+      | .ok (.rawPtr lMut lPt, Option.some lVal, _, ls1, ts1, st1) =>
+        if isUnsizedTy lPt then .error .unsupported
+        else match evalOperandToSlotTb bodyLocals ls1 ts1 st1 rhs with
+          | .error k => .error k
+          | .ok (.rawPtr _ _, Option.none, _, _, _, _) => .error .undefined
+          | .ok (rTy, Option.some rVal, _, ls2, ts2, st2) =>
+            if !MirTy.beq (.rawPtr lMut lPt) rTy then .error .unsupported
+            else match lVal, rVal with
+              | .ptr p, .ptr q =>
+                match ptrAddrEqV2 p q with
+                | .error k => .error k
+                | .ok eq => .ok (.bool (if negate then !eq else eq), .none, ls2, ts2, st2)
+              | _, _ => .error .unsupported
+          | .ok _ => .error .unsupported
+      | .ok _ => .error .unsupported
+  | _ => .error .unsupported
+
 /-- Evaluate IEEE 754 unary negation (`UnOp.neg`) on a `MirTy.float w` operand
 into `dstTy = .float w` under Tree Borrows (mirroring
 `evalFloatUnOpRvalueV2`). -/
@@ -3045,7 +3119,10 @@ noncomputable def evalRvalueTb (tmeta : TbTypeMeta) (dstIdOpt : Option LocalId)
       match evalFloatBinOpRvalueTb bodyLocals locals lTags st dstTy op lhs rhs with
       | .ok res => .ok res
       | .error .unsupported =>
-        evalFnPtrCmpRvalueTb bodyLocals locals lTags st dstTy op lhs rhs
+        match evalFnPtrCmpRvalueTb bodyLocals locals lTags st dstTy op lhs rhs with
+        | .error .unsupported =>
+          evalRawPtrEqRvalueTb bodyLocals locals lTags st dstTy op lhs rhs
+        | res => res
       | .error k => .error k
     | .error k => .error k
   | .unaryOp .ptrMetadata opnd =>
@@ -3200,8 +3277,8 @@ noncomputable def evalRvalueTb (tmeta : TbTypeMeta) (dstIdOpt : Option LocalId)
               dstFacts dstPtSizeOpt vtables)
             fun (st2, tv') => .ok (res, tv', ls1, ts1, st2)
       else
-        andThen (evalBitsTransmuteV2 srcTy val castTy) fun res =>
-          let resTag := if isRawPtrTransmutePairV2 srcTy castTy then tval else .none
+        andThen (evalBitsTransmuteTb srcTy val castTy) fun res =>
+          let resTag := if isRawPtrTransmutePairTb srcTy castTy then tval else .none
           .ok (res, resTag, ls1, ts1, st1)
   | .cast .boxAsRef opnd castTy =>
     andThen (evalSomeOp opnd) fun (srcTy, val, tval, ls1, ts1, st1) =>

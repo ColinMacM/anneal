@@ -34,7 +34,7 @@ anchor = """
         local_decls: &mir::LocalDecls<'tcx>,
         value: &mir::Rvalue<'tcx>,
     ) -> Result<FamilyRvalue, String> {
-        check_non_null_rvalue(self.tcx, value)?;"""
+        check_non_null_rvalue(self.tcx, value, false)?;"""
 replacement = """
     fn lower_rvalue(
         &mut self,

@@ -392,27 +392,12 @@ target_file = "trusted/rustc-capture/src/ir/rvalues.rs"
 mode = "capture"
 description = "check_cast_types refuses *const T to *mut T CastKind::Transmute mutability upgrades"
 anchor = """
-        (
-            CastKind::Transmute,
-            Ty::RawPtr {
-                mutability: Mutability::Shared,
-                ..
-            },
-            Ty::RawPtr {
-                mutability: Mutability::Mut,
-                ..
-            },
-        ) => Err(format!(
-            "unsupported cast Transmute from {src_ty:?} to {cast_ty:?}: \\
-             Profile v2 models no aliasing rules, so it refuses `*const T` to \\
-             `*mut T` transmutes, which could write to an immutable binding"
-        )),"""
+            if src_mut == Mutability::Shared
+                && dst_mut == Mutability::Mut
+                && mode != AliasingMode::TreeBorrowsV3
+            {"""
 replacement = """
-        (
-            CastKind::Transmute,
-            Ty::RawPtr { mutability: Mutability::Shared, .. },
-            Ty::RawPtr { mutability: Mutability::Mut, .. },
-        ) => Ok(()),"""
+            if false {"""
 negative_source = """
 pub unsafe fn selected(p: *const u8) -> *mut u8 {
     unsafe { core::mem::transmute(p) }

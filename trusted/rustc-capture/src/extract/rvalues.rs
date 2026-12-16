@@ -389,7 +389,7 @@ pub(super) fn rvalue_with_fn_ptrs<'tcx>(
     value: &mir::Rvalue<'tcx>,
     mut fn_ptrs: Option<&mut FnPtrCollector<'_, 'tcx>>,
 ) -> Result<ir::Rvalue> {
-    check_non_null_rvalue(tcx, value)?;
+    check_non_null_rvalue(tcx, value, true)?;
     Ok(match value {
         mir::Rvalue::Use(op, with_retag) => {
             let op_ty = ty(tcx, op.ty(local_decls, tcx))?;
@@ -788,6 +788,50 @@ pub(super) fn rvalue_with_fn_ptrs<'tcx>(
                     data_ptr,
                     meta,
                 }
+            }
+            // A `core::slice::{Iter, IterMut}` aggregate, built only inside
+            // the sysroot `Iter::new` bodies that `crate::sysroot_mono`
+            // extracts (the fields are private). Its `PhantomData` field
+            // lowers to `()` in the synthetic struct, so its zero-sized
+            // operand is the unit constant.
+            mir::AggregateKind::Adt(adt_did, variant, substs, _user_ty, None)
+                if tcx.adt_def(*adt_did).is_struct()
+                    && crate::sysroot_mono::core_slice_iter_struct(tcx, *adt_did).is_some() =>
+            {
+                let adt = tcx.adt_def(*adt_did);
+                let variant_def = adt.non_enum_variant();
+                if variant.as_usize() != 0 || ops.len() != variant_def.fields.len() {
+                    return Err(format!("unsupported slice iterator aggregate: {value:?}"));
+                }
+                let struct_ir = ty(tcx, ty::Ty::new_adt(tcx, adt, substs))?;
+                let mut fields = Vec::with_capacity(ops.len());
+                for (field_def, op) in variant_def.fields.iter().zip(ops.iter()) {
+                    let field_raw = field_def.ty(tcx, substs).skip_norm_wip();
+                    if matches!(field_raw.kind(), ty::Adt(fadt, _) if fadt.is_phantom_data()) {
+                        if !matches!(
+                            op,
+                            mir::Operand::Constant(c)
+                                if matches!(c.const_, mir::Const::Val(mir::ConstValue::ZeroSized, _))
+                        ) {
+                            return Err(format!(
+                                "slice iterator PhantomData operand is not the zero-sized \
+                                 constant: {value:?}"
+                            ));
+                        }
+                        fields.push(ir::Operand::Constant {
+                            ty: ir::Ty::Unit,
+                            lit: ConstLit::ZeroSized,
+                        });
+                    } else {
+                        fields.push(operand_with_fn_ptrs(
+                            tcx,
+                            typing_env,
+                            op,
+                            fn_ptrs.as_deref_mut(),
+                        )?);
+                    }
+                }
+                ir::Rvalue::AggregateStruct { ty: struct_ir, fields }
             }
             mir::AggregateKind::Adt(adt_did, variant, substs, _user_ty, active_field)
                 if adt_did.is_local() && tcx.adt_def(*adt_did).is_struct() =>

@@ -940,11 +940,11 @@ fn is_admitted_generic_closure_call<'tcx>(
 ///   calls, tail calls, or indirect calls stays refused.
 pub(super) fn check_closure_escapes<'tcx>(
     tcx: TyCtxt<'tcx>,
-    def: LocalDefId,
+    def: DefId,
     instance: Option<ty::Instance<'tcx>>,
     body: &mir::Body<'tcx>,
 ) -> Result<()> {
-    let own_closure = (tcx.def_kind(def) == DefKind::Closure).then(|| def.to_def_id());
+    let own_closure = (tcx.def_kind(def) == DefKind::Closure).then_some(def);
     for (local, decl) in body.local_decls.iter_enumerated() {
         if !mentions_closure(decl.ty) {
             continue;

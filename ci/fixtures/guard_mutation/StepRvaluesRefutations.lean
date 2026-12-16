@@ -1079,6 +1079,19 @@ theorem refute_step_v2_transmute_raw_ptr_const_to_mut :
      | _ => False) :=
   ⟨rfl, trivial⟩
 
+/-- Guard `step_tb_transmute_raw_ptr_same_width`: Tree Borrows raw-pointer and
+`NonNull` transmutes keep the pointer width (a thin `*const u8` is not a wide
+`NonNull<[u8]>`), Profile v2 still refuses `*const u8 -> NonNull<u8>`, and a
+null pointer transmuted to `NonNull` faults `.undefined`. -/
+theorem refute_step_tb_transmute_raw_ptr_same_width :
+    isRawPtrTransmutePairTb (.rawPtr .shared (.int .i8 false))
+        (.nonNull (.slice (.int .i8 false))) = false ∧
+    isRawPtrTransmutePairV2 (.rawPtr .shared (.int .i8 false))
+        (.nonNull (.int .i8 false)) = false ∧
+    evalBitsTransmuteTb (.rawPtr .shared (.int .i8 false)) (.ptr ⟨none, 0, .isize⟩)
+        (.nonNull (.int .i8 false)) = .error .undefined :=
+  ⟨rfl, rfl, rfl⟩
+
 /-- Guard `step_v2_transmute_shared_ref_same_size`: `isSharedRefTransmutePairV2`
 refuses thin shared-reference transmutes across different pointee sizes and
 refuses mutable-reference transmutes. -/

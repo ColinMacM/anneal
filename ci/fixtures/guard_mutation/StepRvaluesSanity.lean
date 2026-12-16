@@ -256,6 +256,22 @@ theorem positive_step_v2_transmute_raw_ptr_and_shared_ref :
         (.ref .shared .str) = .ok (.slicePtr rvBufPtr 2) :=
   ⟨rfl, rfl, rfl⟩
 
+/-- Anti-overreach canaries for transmutes between raw pointers and
+`NonNull`: `*mut u8 -> NonNull<u8>` and `NonNull<u8> -> *const u8` keep the
+pointer in Profile v2, and Tree Borrows also admits
+`*const u8 -> NonNull<u8>` and the wide `*const [u8] -> NonNull<[u8]>`, as
+the sysroot slice iterators perform them. -/
+theorem positive_step_transmute_raw_ptr_non_null :
+    evalBitsTransmuteV2 (.rawPtr .mut rvU8Ty) (.ptr rvBufPtr) (.nonNull rvU8Ty) =
+      .ok (.ptr rvBufPtr) ∧
+    evalBitsTransmuteV2 (.nonNull rvU8Ty) (.ptr rvBufPtr) (.rawPtr .shared rvU8Ty) =
+      .ok (.ptr rvBufPtr) ∧
+    evalBitsTransmuteTb (.rawPtr .shared rvU8Ty) (.ptr rvBufPtr) (.nonNull rvU8Ty) =
+      .ok (.ptr rvBufPtr) ∧
+    evalBitsTransmuteTb (.rawPtr .shared (.slice rvU8Ty)) (.slicePtr rvBufPtr 3)
+        (.nonNull (.slice rvU8Ty)) = .ok (.slicePtr rvBufPtr 3) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
 /-- Positive round-trip witness for `CastKind.ptrToInt` and `CastKind.intToPtr`
 exposing a live mutable allocation, reconstituting its provenance at an
 in-bounds offset, and returning provenance-less pointers for unexposed

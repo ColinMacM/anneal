@@ -43,6 +43,7 @@ mod mir_shared;
 mod mono;
 mod publication;
 mod shard;
+mod sysroot_mono;
 mod tripwires;
 
 use std::collections::{BTreeMap, BTreeSet};

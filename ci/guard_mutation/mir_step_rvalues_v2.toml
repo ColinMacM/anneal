@@ -1079,15 +1079,29 @@ target_file = "trusted/lean/Trusted/MirSemantics/Step/RvaluesV2.lean"
 target_module = "Trusted/MirSemantics/Step/RvaluesV2"
 description = "isRawPtrTransmutePairV2 refuses *const to *mut raw-pointer Transmute upgrades"
 anchor = '''
-  | .rawPtr srcMut srcPt, .rawPtr dstMut dstPt =>
+  | some (srcMut, srcPt), some (dstMut, dstPt) =>
     if Mutability.beq srcMut .shared && Mutability.beq dstMut .mut then
       false'''
 replacement = '''
-  | .rawPtr _ srcPt, .rawPtr _ dstPt =>
+  | some (_, srcPt), some (_, dstPt) =>
     if false then
       false'''
 fixture_module = "StepRvaluesRefutations"
 theorem_name = "refute_step_v2_transmute_raw_ptr_const_to_mut"
+sanity_module = "StepRvaluesSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_tb_transmute_raw_ptr_same_width"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/RvaluesV2.lean"
+target_module = "Trusted/MirSemantics/Step/RvaluesV2"
+description = "isRawPtrTransmutePairTb keeps raw-pointer and NonNull Transmute pointer widths equal"
+anchor = '''
+  | some (_, srcPt), some (_, dstPt) => isRawPtrPointeeTransmutePairV2 srcPt dstPt'''
+replacement = '''
+  | some (_, _), some (_, _) => true'''
+fixture_module = "StepRvaluesRefutations"
+theorem_name = "refute_step_tb_transmute_raw_ptr_same_width"
 sanity_module = "StepRvaluesSanity"
 needs_wf_helper = false
 

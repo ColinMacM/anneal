@@ -964,6 +964,19 @@ pub(super) fn ty_in<'tcx>(
         {
             sysroot_cell_ref_ty(tcx, t, adt, args, visiting)
         }
+        // `core::slice::{Iter, IterMut}<'a, T>` (fields `ptr: NonNull<T>`,
+        // `end_or_len: *const T` / `*mut T`, and `_marker: PhantomData`) are
+        // admitted under `AliasingMode::TreeBorrowsV3` as `tcx.layout_of`-
+        // verified synthetic structs, so the sysroot iterator bodies that
+        // `crate::sysroot_mono` extracts can be captured. Their `NonNull<T>`
+        // field keeps the `MirTy.nonNull` model type and its validity rule.
+        ty::Adt(adt, args)
+            if current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3
+                && adt.is_struct()
+                && crate::sysroot_mono::core_slice_iter_struct(tcx, adt.did()).is_some() =>
+        {
+            sysroot_cell_ref_ty(tcx, t, adt, args, visiting)
+        }
         // `core::ops::range::RangeTo<Idx>` (`#[lang = "RangeTo"]`, one field
         // `pub end: Idx`), `RangeFrom<Idx>` (`#[lang = "RangeFrom"]`, one
         // field `pub start: Idx`), and `Range<Idx>` (`#[lang = "Range"]`, two
@@ -2962,9 +2975,12 @@ pub(super) fn struct_ty_with_args<'tcx>(
 }
 
 /// Lower authenticated sysroot `core::cell::{BorrowRef, BorrowRefMut, Ref,`
-/// `RefMut}` under `AliasingMode::TreeBorrowsV3` into a layout-verified
-/// `MirTy.struct_` (`StructTy::try_new_synthetic_ptr_or_ref`), checking every
-/// field's layout against `tcx.layout_of`.
+/// `RefMut}` and `core::slice::{Iter, IterMut}` under
+/// `AliasingMode::TreeBorrowsV3` into a layout-verified `MirTy.struct_`
+/// (`StructTy::try_new_synthetic_ptr_or_ref`), checking every field's layout
+/// against `tcx.layout_of`. The `NonNull<T>` field of `Ref`/`RefMut` keeps the
+/// raw-pointer model type ([`cell_ref_non_null_field_ty`]); that of a slice
+/// iterator lowers to `MirTy.nonNull`.
 fn sysroot_cell_ref_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     t: ty::Ty<'tcx>,
@@ -2977,12 +2993,13 @@ fn sysroot_cell_ref_ty<'tcx>(
         return Err(format!("non-sysroot cell ref type is unsupported: {t:?}"));
     };
     let is_borrow_guard = matches!(path.as_str(), "core::cell::BorrowRef" | "core::cell::BorrowRefMut");
+    let is_slice_iter = crate::sysroot_mono::core_slice_iter_struct(tcx, adt.did()).is_some();
     if is_borrow_guard {
         if args.len() != 1 || args[0].as_region().is_none() {
             return Err(format!("unexpected BorrowRef generic args: {t:?}"));
         }
     } else if args.len() != 2 || args[0].as_region().is_none() || args[1].as_type().is_none() {
-        return Err(format!("unexpected Ref/RefMut generic args: {t:?}"));
+        return Err(format!("unexpected Ref/RefMut/Iter/IterMut generic args: {t:?}"));
     }
     if t.has_unsafe_fields() || !t.is_unpin(tcx, typing_env) {
         return Err(format!("unsupported cell ref attributes/markers: {t:?}"));
@@ -3013,6 +3030,7 @@ fn sysroot_cell_ref_ty<'tcx>(
             .layout_of(typing_env.as_query_input(field_raw))
             .map_err(|err| format!("failed to compute layout for {field_raw:?}: {err}"))?;
         let field_ty = if !is_borrow_guard
+            && !is_slice_iter
             && let Some(nn_res) = cell_ref_non_null_field_ty(tcx, field_raw)
         {
             nn_res?

@@ -56,6 +56,8 @@ mod slices_and_arrays;
 mod structs_and_tuples;
 #[path = "ops/sysroot_and_externs.rs"]
 mod sysroot_and_externs;
+#[path = "ops/sysroot_core_bodies.rs"]
+mod sysroot_core_bodies;
 #[path = "ops/traits_and_exclude_trait.rs"]
 mod traits_and_exclude_trait;
 

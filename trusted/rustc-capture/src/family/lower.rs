@@ -793,7 +793,7 @@ impl<'tcx> LoweringCtx<'tcx> {
         local_decls: &mir::LocalDecls<'tcx>,
         value: &mir::Rvalue<'tcx>,
     ) -> Result<FamilyRvalue, String> {
-        check_non_null_rvalue(self.tcx, value)?;
+        check_non_null_rvalue(self.tcx, value, false)?;
         Ok(match value {
             // Emit `.useRetag` whenever `WithRetag::Yes` on param operands;
             // concrete non-param operands match concrete capture.

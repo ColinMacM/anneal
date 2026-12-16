@@ -26,6 +26,7 @@ use rustc_span::def_id::DefId;
 
 use crate::ctfe;
 use crate::ir;
+use crate::sysroot_mono::resolve_sysroot_core_instance;
 
 use super::atomic::check_core_call;
 use super::closures::{ClosureTemps, closure_call};
@@ -233,13 +234,16 @@ pub(super) fn is_unreachable_unchecked_call<'tcx>(
 /// `.fault .unsupported` in `Trusted.MirSemantics` if reachable while
 /// permitting verified functions whose diverging guard branches are proved
 /// unreachable.
-/// Returning calls (`target: Some(_)`) without cleanup unwinds admit four
+/// Returning calls (`target: Some(_)`) without cleanup unwinds admit five
 /// callee classes: intra-crate calls ([`RawTerminator::LocalCall`], direct or
 /// dispatched to a crate-local impl by [`local_trait_impl_callee`]),
 /// the provided `PartialEq::ne` on crate-local types
 /// ([`default_partial_eq_ne`], [`RawTerminator::LocalCallNe`], Profile v2),
-/// the closed [`ir::CoreCallOp`] table (Profile v2), and audited `core::num`
-/// sysroot calls ([`verify_sysroot_num_call`], both profiles). A sysroot
+/// the closed [`ir::CoreCallOp`] table (Profile v2), allowlisted sysroot
+/// `core` functions outside that table, called as their captured
+/// monomorphized bodies ([`RawTerminator::InstanceCall`],
+/// [`crate::sysroot_mono`]), and audited `core::num` sysroot calls
+/// ([`verify_sysroot_num_call`], both profiles). A sysroot
 /// `core` callee in the `CoreCallOp` table always lowers to `CoreCall`.
 /// `Drop` is admitted in Profile v2 for unprojected locals and `*r`
 /// dereferences (`r: &mut Vec<T>` or `&mut Box<P>`) whose drop glue contains
@@ -769,6 +773,20 @@ pub(super) fn terminator<'tcx>(
                         })
                     }
                     Err(core_err) => {
+                        // An allowlisted sysroot `core` function outside the
+                        // `CoreCallOp` table is a call of its captured
+                        // monomorphized body (`crate::sysroot_mono`).
+                        if let Some(instance) =
+                            resolve_sysroot_core_instance(tcx, callee_did, generic_args)?
+                        {
+                            return Ok(RawTerminator::InstanceCall {
+                                slot: instance_slot(instances, instance),
+                                args,
+                                dst: local(destination)?,
+                                target: Some(target_bb.as_u32()),
+                                unwind: unwind_action(*unwind, "call", call_unwind_mode)?,
+                            });
+                        }
                         if parse_sysroot_num_path(&path).is_none() {
                             return Err(core_err);
                         }

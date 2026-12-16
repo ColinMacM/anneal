@@ -739,16 +739,26 @@ pub(crate) fn is_core_manually_drop_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) ->
 
 /// Refuse a `Cast` whose target type is `NonNull`, which would build a
 /// `NonNull` other than through the calls `non_null_core_call_op` admits:
-/// a `transmute` (which [`cast_kind`] refuses anyway) or an unsizing
-/// coercion such as `NonNull<[T; N]>` to `NonNull<[T]>`. Surface Rust cannot
-/// build `NonNull` with an `Aggregate` outside `core` (the `pointer` field is
-/// private), and rvalue lowering refuses every non-`core` ADT aggregate other
-/// than the ranges and `Option` it lists.
+/// an unsizing coercion such as `NonNull<[T; N]>` to `NonNull<[T]>`, or a
+/// `transmute` unless `admit_transmute` holds. Concrete capture admits a
+/// `transmute` from a raw pointer or `NonNull` (as the sysroot slice
+/// iterators perform): it executes as a byte round trip that decodes the
+/// result at `MirTy.nonNull`, whose decoding faults on null
+/// (`Trusted.MirSemantics.decodeValV2`), as transmuting a null pointer to
+/// `NonNull` is undefined behavior, and `ir::Body::try_new` admits only
+/// equal-width raw-pointer sources (with the `*const T` to `*mut T` rules of
+/// raw-pointer transmutes). Family capture, which keeps `NonNull`
+/// top-level-only, does not. Surface Rust cannot build `NonNull` with an
+/// `Aggregate` outside `core` (the `pointer` field is private), and rvalue
+/// lowering refuses every non-`core` ADT aggregate other than the ranges and
+/// `Option` it lists.
 pub(crate) fn check_non_null_rvalue<'tcx>(
     tcx: TyCtxt<'tcx>,
     value: &mir::Rvalue<'tcx>,
+    admit_transmute: bool,
 ) -> Result<()> {
     match value {
+        mir::Rvalue::Cast(mir::CastKind::Transmute, _, _) if admit_transmute => Ok(()),
         mir::Rvalue::Cast(kind, _, target) if is_nonnull_ptr_ty(tcx, *target) => Err(format!(
             "{kind:?} cast to {target:?} is unsupported: only `NonNull::new_unchecked` and \
              `NonNull::cast` may produce a NonNull"

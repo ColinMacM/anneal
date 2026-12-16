@@ -13,7 +13,7 @@ use serde::Serialize;
 use super::{
     rvalues::{
         AliasingMode, BinOp, CastKind, Operand, Place, PlaceElem, Rvalue, Statement, UnOp,
-        check_binary_types, check_cast_types_for_mode, check_unary_types,
+        check_binary_types_for_mode, check_cast_types_for_mode, check_unary_types,
         refuse_overflow_pair_pointee,
     },
     terminators::{
@@ -1482,7 +1482,7 @@ impl Body {
                 Rvalue::Binary { op, left, right } => {
                     let l_ty = check_operand(local_tys, left)?;
                     let r_ty = check_operand(local_tys, right)?;
-                    check_binary_types(*op, &l_ty, &r_ty, dst_ty)?;
+                    check_binary_types_for_mode(*op, &l_ty, &r_ty, dst_ty, mode)?;
                 }
                 Rvalue::Unary { op, operand } => {
                     let op_ty = check_operand(local_tys, operand)?;

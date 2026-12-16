@@ -37,10 +37,13 @@
 //!
 //! The producers of a new `NonNull` value are the calls classified by
 //! [`non_null_core_call_op`] (`new_unchecked`, whose null argument is UB in
-//! the model, `new`, `cast`, `add`, and `slice_from_raw_parts`).
-//! [`check_non_null_rvalue`] refuses a cast that would build one, `transmute`
-//! stays refused (`rvalues::cast_kind`), constants of `NonNull` type are
-//! refused, and `core_call_op` refuses `mem::zeroed::<NonNull<T>>()`.
+//! the model, `new`, `cast`, `add`, and `slice_from_raw_parts`) and
+//! equal-width `transmute`s from a raw pointer or `NonNull` (as the sysroot
+//! slice iterators that `crate::sysroot_mono` extracts perform), which decode
+//! the result at `MirTy.nonNull` and so fault on null.
+//! [`check_non_null_rvalue`] refuses every other cast that would build one,
+//! constants of `NonNull` type are refused, and `core_call_op` refuses
+//! `mem::zeroed::<NonNull<T>>()`.
 
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 

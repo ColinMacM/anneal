@@ -766,7 +766,10 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
         exclusion_index: &'a ExclusionIndex,
         stub_index: &'a StubIndex,
         crate_facts: &'a tripwires::CrateFacts<'a>,
-        raw_bodies: Vec<(LocalDefId, String, extract::ExtractedBody<'tcx>)>,
+        /// Each extracted body with its crate-local definition, which is
+        /// `None` for an allowlisted sysroot `core` body
+        /// ([`crate::sysroot_mono`]).
+        raw_bodies: Vec<(Option<LocalDefId>, String, extract::ExtractedBody<'tcx>)>,
         /// The instance of each entry of `raw_bodies` that is an
         /// instantiation of a generic function, whose definition's MIR is
         /// polymorphic in the instance's arguments.
@@ -922,7 +925,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                     for &next_callee in extracted.local_callees() {
                         self.callee_queue.push_back(next_callee);
                     }
-                    self.push_raw_body(target, path, extracted, 0, None);
+                    self.push_raw_body(Some(target), path, extracted, 0, None);
                 }
                 Err(reason) => self.unsupported.push(ir::Unsupported { def_id: key, path, reason }),
             }
@@ -943,7 +946,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                     self.record_dyn_info(tcx, dyn_info)?;
                     let body_index = self.raw_bodies.len();
                     self.body_indices.insert(key, body_index);
-                    self.push_raw_body(target, path, extracted, 0, None);
+                    self.push_raw_body(Some(target), path, extracted, 0, None);
                 }
                 Err(reason) => self.unsupported.push(ir::Unsupported { def_id: key, path, reason }),
             }
@@ -1041,7 +1044,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                         self.callee_queue.push_back(next_callee);
                     }
                     self.push_raw_body(
-                        resolved.resolved_local,
+                        Some(resolved.resolved_local),
                         inst_path,
                         extracted,
                         0,
@@ -1138,15 +1141,10 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 return Ok(());
             }
             let path = extract::instance_path(tcx, instance);
-            let Some(resolved_local) = instance.def_id().as_local() else {
-                self.unsupported.push(ir::Unsupported {
-                    def_id: 0,
-                    path: path.clone(),
-                    reason: format!("instance `{path}` resolves outside the local crate"),
-                });
-                return Ok(());
-            };
-            let key = resolved_local.local_def_index.as_u32();
+            // A non-local instance has no crate-local definition; only
+            // `capture_sysroot_instance` admits one, under the same bounds.
+            let resolved_local = instance.def_id().as_local();
+            let key = resolved_local.map_or(0, |local| local.local_def_index.as_u32());
             let refuse =
                 |reason: String| ir::Unsupported { def_id: key, path: path.clone(), reason };
             if depth > MAX_INSTANTIATION_DEPTH {
@@ -1160,6 +1158,9 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 )));
                 return Ok(());
             }
+            let Some(resolved_local) = resolved_local else {
+                return self.capture_sysroot_instance(tcx, instance, path, depth);
+            };
             collisions.record_and_mark_instance(tcx, resolved_local, &path);
             collisions.check()?;
             collisions.check_shadowed_external_crates(tcx)?;
@@ -1223,7 +1224,82 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                     for &next_callee in extracted.local_callees() {
                         self.callee_queue.push_back(next_callee);
                     }
-                    self.push_raw_body(resolved_local, path, extracted, depth, Some(instance));
+                    self.push_raw_body(
+                        Some(resolved_local),
+                        path,
+                        extracted,
+                        depth,
+                        Some(instance),
+                    );
+                }
+                Err(reason) => self.unsupported.push(refuse(reason)),
+            }
+            Ok(())
+        }
+
+        /// Capture `instance`, a non-local instance that a captured body calls
+        /// at instantiation depth `depth`. Only allowlisted sysroot `core`
+        /// functions are extracted ([`crate::sysroot_mono`]); every other
+        /// non-local instance is refused.
+        ///
+        /// `capture_called_instance` has already applied the instance count
+        /// and depth bounds. The body runs through the same tripwires and
+        /// exclusion check as a local instance body. It is refused under
+        /// `--exclude-trait`, whose mentioned-item check
+        /// (`check_mentioned_items`) reads local optimized MIR only.
+        fn capture_sysroot_instance(
+            &mut self,
+            tcx: TyCtxt<'tcx>,
+            instance: ty::Instance<'tcx>,
+            path: String,
+            depth: u32,
+        ) -> Result<(), Failure> {
+            let refuse = |reason: String| ir::Unsupported { def_id: 0, path: path.clone(), reason };
+            let ty::InstanceKind::Item(def) = instance.def else {
+                self.unsupported
+                    .push(refuse(format!("instance `{path}` resolves outside the local crate")));
+                return Ok(());
+            };
+            if crate::sysroot_mono::admitted_sysroot_core_fn(tcx, def, instance.args).is_none() {
+                self.unsupported
+                    .push(refuse(format!("instance `{path}` resolves outside the local crate")));
+                return Ok(());
+            }
+            if !self.exclusion_index.is_empty() {
+                self.unsupported.push(refuse(
+                    "sysroot core bodies are unsupported together with --exclude-trait".into(),
+                ));
+                return Ok(());
+            }
+            if self.seen_instances.insert(instance)
+                && !self.seen_instance_paths.insert(path.clone())
+            {
+                return Err(Failure::unsupported(format!(
+                    "canonical path collision: distinct monomorphic instances share \
+                     canonical path `{path}`"
+                )));
+            }
+            let extracted =
+                crate::sysroot_mono::instantiate_sysroot_instance(tcx, instance).and_then(|mono| {
+                    tripwires::check_mir_body(self.crate_facts, &path, &mono.body)?;
+                    self.exclusion_index.check_body_disjoint(tcx, mono.typing_env, &mono.body)?;
+                    extract::extract_sysroot_body_with_aliasing(
+                        tcx,
+                        &mono,
+                        self.features,
+                        self.aliasing_mode,
+                    )
+                });
+            match extracted {
+                Ok((extracted, dyn_info)) => {
+                    self.record_dyn_info(tcx, dyn_info)?;
+                    let body_index = self.raw_bodies.len();
+                    self.instance_indices.insert(instance, body_index);
+                    self.instance_body_indices.insert(instance, body_index);
+                    for &next_callee in extracted.local_callees() {
+                        self.callee_queue.push_back(next_callee);
+                    }
+                    self.push_raw_body(None, path, extracted, depth, Some(instance));
                 }
                 Err(reason) => self.unsupported.push(refuse(reason)),
             }
@@ -1234,7 +1310,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
         /// the generic-function instances it calls one level deeper.
         fn push_raw_body(
             &mut self,
-            def: LocalDefId,
+            def: Option<LocalDefId>,
             path: String,
             extracted: extract::ExtractedBody<'tcx>,
             depth: u32,
@@ -1819,6 +1895,11 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
     if !exclusion_index.is_empty() {
         for ((def, path, extracted), instance) in state.raw_bodies.iter().zip(&state.raw_instances)
         {
+            // Sysroot bodies are refused under `--exclude-trait`
+            // (`capture_sysroot_instance`).
+            let Some(def) = def else {
+                continue;
+            };
             if extracted.is_external() {
                 continue;
             }
@@ -1907,7 +1988,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
             })
             .map_err(|reason| {
                 Failure::unsupported_items(vec![ir::Unsupported {
-                    def_id: def.local_def_index.as_u32(),
+                    def_id: def.map_or(0, |def| def.local_def_index.as_u32()),
                     path,
                     reason,
                 }])

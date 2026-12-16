@@ -240,6 +240,7 @@ const MIR_TOTAL_DAG: &[LeanDagSpec] = &[
             "Trusted.MirSemantics.AllocContracts",
             "Trusted.MirSemantics.Step.V1Core",
             "Trusted.MirSemantics.Step.PlacesV2",
+            "Trusted.MirSemantics.Step.CoreDispatchV2",
         ],
     },
     LeanDagSpec {

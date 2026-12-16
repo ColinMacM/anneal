@@ -569,6 +569,30 @@ impl Statement {
 
 /// Check static operand and destination typing for [`Rvalue::Binary`], matching
 /// `Trusted.MirSemantics.evalBinOp`, `evalFloatBinOp`, and `writePlace`.
+/// [`check_binary_types`] under aliasing mode `mode`. Profile v3 Tree Borrows
+/// additionally admits `==` and `!=` on two thin raw pointers of the same type
+/// (`Trusted.MirSemantics.evalRawPtrEqRvalueTb`), which the sysroot slice
+/// iterators compare. Pointer comparisons are decided only where the model
+/// determines the addresses (both in one allocation, or both without one) and
+/// fail closed otherwise.
+pub(super) fn check_binary_types_for_mode(
+    op: BinOp,
+    l_ty: &Ty,
+    r_ty: &Ty,
+    dst_ty: &Ty,
+    mode: AliasingMode,
+) -> Result<(), String> {
+    if mode == AliasingMode::TreeBorrowsV3
+        && matches!(op, BinOp::Eq | BinOp::Ne)
+        && l_ty == r_ty
+        && matches!(l_ty, Ty::RawPtr { pointee, .. } if pointee.is_sized())
+        && *dst_ty == Ty::Bool
+    {
+        return Ok(());
+    }
+    check_binary_types(op, l_ty, r_ty, dst_ty)
+}
+
 pub(super) fn check_binary_types(
     op: BinOp,
     l_ty: &Ty,
@@ -855,6 +879,16 @@ pub(super) fn check_cast_types(
     check_cast_types_for_mode(kind, src_ty, cast_ty, dst_ty, AliasingMode::NoAliasingV2)
 }
 
+/// The mutability and pointee of a raw-pointer-shaped type: `*const T`,
+/// `*mut T`, or `NonNull<T>` (which has `*mut T`'s layout and values).
+fn raw_ptr_like_parts(t: &Ty) -> Option<(Mutability, &Ty)> {
+    match t {
+        Ty::RawPtr { mutability, pointee } => Some((*mutability, pointee)),
+        Ty::NonNull { pointee } => Some((Mutability::Mut, pointee)),
+        _ => None,
+    }
+}
+
 pub(super) fn check_cast_types_for_mode(
     kind: CastKind,
     src_ty: &Ty,
@@ -979,46 +1013,56 @@ pub(super) fn check_cast_types_for_mode(
                 )),
             }
         }
-        (
-            CastKind::Transmute,
-            Ty::RawPtr {
-                mutability: Mutability::Shared,
-                ..
-            },
-            Ty::RawPtr {
-                mutability: Mutability::Mut,
-                ..
-            },
-        ) => Err(format!(
-            "unsupported cast Transmute from {src_ty:?} to {cast_ty:?}: \
-             Profile v2 models no aliasing rules, so it refuses `*const T` to \
-             `*mut T` transmutes, which could write to an immutable binding"
-        )),
-        (
-            CastKind::Transmute,
-            Ty::RawPtr { pointee: src_pt, .. },
-            Ty::RawPtr { pointee: dst_pt, .. },
-        ) => match (&**src_pt, &**dst_pt) {
-            (pt @ Ty::OverflowPair(_), _) | (_, pt @ Ty::OverflowPair(_)) => {
-                refuse_overflow_pair_pointee(pt, "Transmute cast")
-            }
-            (Ty::Slice { elem }, _) | (_, Ty::Slice { elem })
-                if matches!(elem.as_ref(), Ty::OverflowPair(_)) =>
+        // Raw pointers and `NonNull` (a `*mut T`-shaped pointer whose null
+        // value is invalid, `Trusted.MirSemantics.decodeValV2`) transmute
+        // between each other at equal width. Profile v2 refuses `*const T` to
+        // `*mut T` or `NonNull<T>`, which could write to an immutable binding;
+        // under Tree Borrows a raw pointer's mutability grants no permission
+        // (its tag does), so Profile v3 admits it, as for `PtrToPtr`.
+        (CastKind::Transmute, s, d)
+            if raw_ptr_like_parts(s).is_some() && raw_ptr_like_parts(d).is_some() =>
+        {
+            let (Some((src_mut, src_pt)), Some((dst_mut, dst_pt))) =
+                (raw_ptr_like_parts(s), raw_ptr_like_parts(d))
+            else {
+                unreachable!("checked by the guard");
+            };
+            if src_mut == Mutability::Shared
+                && dst_mut == Mutability::Mut
+                && mode != AliasingMode::TreeBorrowsV3
             {
-                refuse_overflow_pair_pointee(elem, "Transmute cast slice element")
+                return Err(format!(
+                    "unsupported cast Transmute from {src_ty:?} to {cast_ty:?}: \
+                     Profile v2 models no aliasing rules, so it refuses `*const T` to \
+                     `*mut T` or `NonNull<T>` transmutes, which could write to an \
+                     immutable binding"
+                ));
             }
-            (Ty::Slice { elem: e1 }, Ty::Slice { elem: e2 }) if e1.is_sized() && e2.is_sized() => {
-                Ok(())
+            for pt in [src_pt, dst_pt] {
+                match pt {
+                    Ty::OverflowPair(_) => return refuse_overflow_pair_pointee(pt, "Transmute cast"),
+                    Ty::Slice { elem } if matches!(elem.as_ref(), Ty::OverflowPair(_)) => {
+                        return refuse_overflow_pair_pointee(elem, "Transmute cast slice element");
+                    }
+                    _ => {}
+                }
             }
-            (Ty::Slice { elem }, Ty::Str) | (Ty::Str, Ty::Slice { elem }) if elem.is_sized() => {
-                Ok(())
+            match (src_pt, dst_pt) {
+                (Ty::Slice { elem: e1 }, Ty::Slice { elem: e2 })
+                    if e1.is_sized() && e2.is_sized() =>
+                {
+                    Ok(())
+                }
+                (Ty::Slice { elem }, Ty::Str) | (Ty::Str, Ty::Slice { elem }) if elem.is_sized() => {
+                    Ok(())
+                }
+                (Ty::Str, Ty::Str) => Ok(()),
+                (s, d) if s.is_sized() && d.is_sized() => Ok(()),
+                _ => Err(format!(
+                    "unsupported cast Transmute from {src_ty:?} to {cast_ty:?}"
+                )),
             }
-            (Ty::Str, Ty::Str) => Ok(()),
-            (s, d) if s.is_sized() && d.is_sized() => Ok(()),
-            _ => Err(format!(
-                "unsupported cast Transmute from {src_ty:?} to {cast_ty:?}"
-            )),
-        },
+        }
         (
             CastKind::Transmute,
             Ty::Ref {

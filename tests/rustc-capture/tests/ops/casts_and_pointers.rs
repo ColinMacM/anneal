@@ -1489,12 +1489,16 @@ fn refuses_nested_and_unmodeled_non_null() {
             "pub fn selected(p: core::ptr::NonNull<[u8; 2]>) -> core::ptr::NonNull<[u8]> { p }\n",
             "NonNull",
         ),
+        // A `*mut u8` to `NonNull<u8>` transmute is admitted (the result is
+        // decoded at `MirTy.nonNull`, which faults on null), but Profile v2
+        // refuses one from `*const u8`, which could write to an immutable
+        // binding.
         (
-            "transmute",
-            "pub unsafe fn selected(p: *mut u8) -> core::ptr::NonNull<u8> {\n\
-                 unsafe { core::mem::transmute::<*mut u8, core::ptr::NonNull<u8>>(p) }\n\
+            "transmute-from-const",
+            "pub unsafe fn selected(p: *const u8) -> core::ptr::NonNull<u8> {\n\
+                 unsafe { core::mem::transmute::<*const u8, core::ptr::NonNull<u8>>(p) }\n\
              }\n",
-            "NonNull",
+            "`NonNull<T>` transmutes",
         ),
         (
             "dangling",
