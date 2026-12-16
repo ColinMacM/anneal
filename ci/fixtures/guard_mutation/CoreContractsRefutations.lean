@@ -1337,6 +1337,47 @@ theorem refute_core_contract_slice_index_range_to :
     call 3 = .panicked :=
   ⟨rfl, rfl⟩
 
+/-- Guards `core_contract_slice_copy_from_slice_len` and
+`core_contract_slice_copy_within_dest`: `copy_from_slice` panics when the two
+lengths differ and otherwise copies `src` into `self`; `copy_within(0..2, dest)`
+panics when `dest > len - 2` and otherwise copies the (overlapping) range. -/
+theorem refute_core_contract_slice_copy_guards :
+    let u8Ty : MirTy := .int .i8 false
+    let mem (b0 b1 b2 b3 : UInt8) : MemoryState :=
+      { allocations :=
+          [ { allocId := 1, alignLog2 := 0, mutability := .mut,
+              bytes := [.init b0 none, .init b1 none, .init b2 none, .init b3 none],
+              live := true } ],
+        nextAllocId := 2 }
+    let cfs (srcLen : UInt64) : CoreCallOutcome :=
+      execCoreContractOpOutcome (mem 1 2 3 4) (.sliceCopyFromSlice u8Ty)
+        [(.ref .mut (.slice u8Ty), .slicePtr ⟨some 1, 0, .isize⟩ 2),
+         (.ref .shared (.slice u8Ty), .slicePtr ⟨some 1, 2, .isize⟩ srcLen)] .unit
+    let cw (dest : Nat) : CoreCallOutcome :=
+      execCoreContractOpOutcome (mem 1 2 3 4) (.sliceCopyWithin u8Ty)
+        [(.ref .mut (.slice u8Ty), .slicePtr ⟨some 1, 0, .isize⟩ 4),
+         (.range (.int .isize false), .range 0 2),
+         (.int .isize false, .scalar ⟨.isize, false, BitVec.ofNat 128 dest⟩)] .unit
+    cfs 1 = .panicked ∧
+    cfs 2 = .ok .unit (mem 3 4 3 4) ∧
+    cw 3 = .panicked ∧
+    cw 1 = .ok .unit (mem 1 1 2 4) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Guard `core_contract_mem_take_int_default`: `mem::take` on a `&mut u8`
+returns the old value and leaves `u8::default() = 0` behind. -/
+theorem refute_core_contract_mem_take_default :
+    let u8Ty : MirTy := .int .i8 false
+    let mem (b : UInt8) : MemoryState :=
+      { allocations :=
+          [ { allocId := 1, alignLog2 := 0, mutability := .mut,
+              bytes := [.init b none], live := true } ],
+        nextAllocId := 2 }
+    execCoreContractOpInfallible (mem 7) (.memTake u8Ty)
+        [(.ref .mut u8Ty, .ptr ⟨some 1, 0, .isize⟩)] u8Ty =
+      .ok (.scalar ⟨.i8, false, BitVec.ofNat 128 7⟩, mem 0) :=
+  rfl
+
 /-- `Result<(), core::fmt::Error>` payload enum type for `fmtWriteStr`
 refutations. -/
 noncomputable def fmtResTy : MirTy :=

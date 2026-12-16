@@ -694,6 +694,38 @@ fn core_non_ptr_call_supported<'tcx>(
         | "core::cmp::impls::<impl core::cmp::Ord for u128>::clamp"
         | "core::cmp::impls::<impl core::cmp::Ord for usize>::clamp" => Some((SC, false)),
         "core::mem::size_of" => size_of_arg_ok(tcx, tenv, ta(0)?).then_some((SC, false)),
+        // `CoreCallOp::{SliceCopyFromSlice, SliceCopyWithin, SliceFill}`.
+        "core::slice::<impl [T]>::copy_from_slice" => {
+            is_sized_no_ref(tcx, ta(0)?, 0).then_some((SL, false))
+        }
+        "core::slice::<impl [T]>::copy_within" => (is_sized_no_ref(tcx, ta(0)?, 0)
+            && is_range_usize(tcx, ta(1)?, true))
+        .then_some((SL, false)),
+        "core::slice::<impl [T]>::fill" => {
+            matches!(ta(0)?.kind(), ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char)
+                .then_some((SL, false))
+        }
+        // `CoreCallOp::{MemTake, MemAlignOf, MemForget}`.
+        "core::mem::take" => {
+            let t = ta(0)?;
+            let core_default = match t.kind() {
+                ty::Int(_) | ty::Uint(_) | ty::Bool => true,
+                ty::Adt(adt, _) => {
+                    tcx.is_diagnostic_item(rustc_span::sym::Option, adt.did())
+                        && is_sized_no_ref(tcx, t, 0)
+                }
+                _ => false,
+            };
+            core_default.then_some((SC, false))
+        }
+        "core::mem::align_of" => size_of_arg_ok(tcx, tenv, ta(0)?).then_some((SC, false)),
+        "core::mem::forget" => {
+            let t = ta(0)?;
+            (size_of_arg_ok(tcx, tenv, t)
+                && !has_heap_handle(tcx, t, &mut Vec::new())
+                && !t.needs_drop(tcx, tenv))
+            .then_some((SC, false))
+        }
         "core::mem::zeroed" => {
             let t = ta(0)?;
             (size_of_arg_ok(tcx, tenv, t) && !has_heap_handle(tcx, t, &mut Vec::new()))

@@ -437,6 +437,9 @@ fn try_verify_sysroot_concurrent_or_result_call<'tcx>(
 ///   dereference or validity checks; `cast::<U>` preserves address and
 ///   provenance for thin-to-thin and wide-to-thin slice casts to a sized
 ///   pointee `U`);
+/// - `<[T]>::{copy_from_slice, copy_within}` (plain sized elements;
+///   `copy_within` over `Range`, `RangeFrom`, or `RangeTo` of `usize`) and
+///   `<[T]>::fill` (primitive scalar elements);
 /// - `core::num` inherent integer methods `unchecked_sub` (`usize` only),
 ///   `is_multiple_of` / `next_multiple_of` / `div_ceil` / `next_power_of_two`
 ///   (unsigned), `checked_{add, mul, sub, shl}`, `saturating_{add, sub, mul}`,
@@ -446,6 +449,9 @@ fn try_verify_sysroot_concurrent_or_result_call<'tcx>(
 ///   `{to, from}_{le, be, ne}_bytes`;
 /// - `core::cmp::{min, max}` and `core::cmp::Ord::{min, max, clamp}` on
 ///   primitive integers, `core::mem::{replace, swap}`,
+///   `core::mem::take` (integers, `bool`, and `Option<_>`, whose `Default`
+///   `core` provides), `core::mem::align_of` (sized Profile v2 layout types),
+///   `core::mem::forget` (types without drop glue or heap buffers),
 ///   `core::mem::size_of` (sized Profile v2 layout types),
 ///   `core::mem::zeroed` (sized non-heap-handle Profile v2 types; fails closed
 ///   with `.unsupported` on invalid all-zero values),
@@ -855,6 +861,107 @@ pub(in crate::extract) fn core_call_op<'tcx>(
             }
         }
         "core::str::<impl str>::as_bytes" => Ok(ir::CoreCallOp::StrAsBytes),
+        // `copy_from_slice(&mut self, src: &[T]) where T: Copy`
+        // (`library/core/src/slice/mod.rs:4321-4327`),
+        // `copy_within<R>(&mut self, src: R, dest: usize) where T: Copy`
+        // (`mod.rs:4356-4373`), and
+        // `fill(&mut self, value: T) where T: Clone` (`mod.rs:4167-4172`).
+        "core::slice::<impl [T]>::copy_from_slice"
+        | "core::slice::<impl [T]>::copy_within"
+        | "core::slice::<impl [T]>::fill" => {
+            let elem_raw = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing slice element type in {path}"))?;
+            let elem = verify_pointee_v2_layout(tcx, typing_env, elem_raw, &path)?;
+            if path.ends_with("::copy_from_slice") {
+                Ok(ir::CoreCallOp::SliceCopyFromSlice { elem })
+            } else if path.ends_with("::copy_within") {
+                // `R` must be a `Range`, `RangeFrom`, or `RangeTo` over
+                // `usize`; `ir::Body::try_new` checks the operand types.
+                let r_raw = fn_args
+                    .get(1)
+                    .and_then(|a| a.as_type())
+                    .ok_or_else(|| format!("missing range type argument in {path}"))?;
+                match ty(tcx, r_raw)? {
+                    ir::Ty::Range { elem: e }
+                    | ir::Ty::RangeFrom { elem: e }
+                    | ir::Ty::RangeTo { elem: e }
+                        if *e == usize_ty =>
+                    {
+                        Ok(ir::CoreCallOp::SliceCopyWithin { elem })
+                    }
+                    other => Err(format!("unsupported {path} range type {other:?}")),
+                }
+            } else {
+                // Only primitive scalars, whose `Clone` is a bitwise copy and
+                // whose `TrivialClone` `SpecFill` stores `value` into every
+                // element (`library/core/src/slice/specialize.rs:20-28`).
+                if !matches!(elem, ir::Ty::Int(_) | ir::Ty::Bool | ir::Ty::Char) {
+                    return Err(format!("unsupported {path} element type {elem:?}"));
+                }
+                Ok(ir::CoreCallOp::SliceFill { elem })
+            }
+        }
+        // `pub const fn take<T: [const] Default>(dest: &mut T) -> T {
+        //     replace(dest, T::default())
+        // }` (`library/core/src/mem/mod.rs:849-851`), admitted only for
+        // `T` whose `Default` impl `core` provides without calling user code.
+        "core::mem::take" => {
+            let arg_ty = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing type argument in {path}"))?;
+            let ty_ir = ty(tcx, arg_ty)?;
+            if !matches!(ty_ir, ir::Ty::Int(_) | ir::Ty::Bool | ir::Ty::Option { .. }) {
+                return Err(format!("unsupported {path} type {ty_ir:?}"));
+            }
+            Ok(ir::CoreCallOp::MemTake { ty: ty_ir })
+        }
+        // `pub const fn align_of<T>() -> usize { <T as SizedTypeProperties>::ALIGN }`
+        // (`library/core/src/mem/mod.rs:528-530`).
+        "core::mem::align_of" => {
+            let arg_ty = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing type argument in {path}"))?;
+            let ty_ir = ty(tcx, arg_ty)?;
+            if !ty_ir.is_sized() || !ty_ir.is_supported_v2_local() {
+                return Err(format!("unsupported {path} type {ty_ir:?}"));
+            }
+            let Some((_, align_log2)) = ty_ir.v2_layout() else {
+                return Err(format!("unsupported {path} type {ty_ir:?} lacks v2 layout"));
+            };
+            let layout = tcx
+                .layout_of(typing_env.as_query_input(arg_ty))
+                .map_err(|err| format!("failed to compute layout for {arg_ty:?}: {err}"))?;
+            if layout.is_unsized() || layout.align.abi.bytes().trailing_zeros() != align_log2 {
+                return Err(format!(
+                    "{path} alignment {} disagrees with modeled 2^{align_log2} for {ty_ir:?}",
+                    layout.align.abi.bytes()
+                ));
+            }
+            Ok(ir::CoreCallOp::MemAlignOf { ty: ty_ir })
+        }
+        // `pub const fn forget<T>(t: T) { let _ = ManuallyDrop::new(t); }`
+        // (`library/core/src/mem/mod.rs:189-191`), admitted only for `T`
+        // without drop glue, so no destructor or modeled heap buffer is
+        // skipped.
+        "core::mem::forget" => {
+            let arg_ty = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing type argument in {path}"))?;
+            let ty_ir = ty(tcx, arg_ty)?;
+            if !ty_ir.is_sized()
+                || !ty_ir.is_supported_v2_local()
+                || ty_ir.has_heap_handle_v2()
+                || arg_ty.needs_drop(tcx, typing_env)
+            {
+                return Err(format!("unsupported {path} type {ty_ir:?}"));
+            }
+            Ok(ir::CoreCallOp::MemForget { ty: ty_ir })
+        }
         "core::intrinsics::simd::simd_splat"
         | "core::core_simd::vector::Simd::<T, N>::splat"
         | "core::simd::Simd::<T, N>::splat" => {

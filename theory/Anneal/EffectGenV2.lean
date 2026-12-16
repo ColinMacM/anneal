@@ -1847,6 +1847,8 @@ theorem termE {tg : LocalId → TagV2} {W : PtrVal → Prop}
     | nonNullNewUnchecked _
     | ptrWriteBytes _ | ptrCastMut _ | ptrCastConst _ | nonNullDangling _
     | rawPtrEq _
+    | sliceCopyFromSlice _ | sliceCopyWithin _ | sliceFill _ | memTake _
+    | memAlignOf _ | memForget _
     | ptrCast _
     | sliceAsPtr _
     | sliceAsMutPtr _

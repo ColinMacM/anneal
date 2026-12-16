@@ -432,6 +432,8 @@ matching `projectValFieldV2`. -/
   | .ptrWriteBytes _ | .ptrCastMut _ | .ptrCastConst _ | .nonNullDangling _
   | .rawPtrEq _
   | .usizeUncheckedSub | .arrayEq _ _
+  | .sliceCopyFromSlice _ | .sliceCopyWithin _ | .sliceFill _ | .memTake _
+  | .memAlignOf _ | .memForget _
   | .panicAbort | .vecNew _ | .vecWithCapacity _ | .vecLen | .vecPush
   | .vecResize | .vecExtendFromSlice | .vecIndex | .vecIndexMut | .vecDeref
   | .vecDerefMut | .vecReserve | .boxFromVec | .boxDeref | .boxDerefMut

@@ -3012,6 +3012,66 @@ impl Body {
                                     && (pointee.is_supported_v2_pointee()
                                         || pointee.is_owned_data())
                                     && pointee.v2_layout().is_some())) => {}
+                        // `<[T]>::copy_from_slice(&mut self, src: &[T])`
+                        // (`Trusted.MirSemantics.execSliceCopyFromSliceOutcome`).
+                        (
+                            CoreCallOp::SliceCopyFromSlice { elem },
+                            [
+                                Ty::Ref { mutability: Mutability::Mut, pointee: dst_pt },
+                                Ty::Ref { mutability: Mutability::Shared, pointee: src_pt },
+                            ],
+                        ) if elem.is_sized_no_ref()
+                            && elem.v2_layout().is_some()
+                            && matches!(&**dst_pt, Ty::Slice { elem: e } if **e == *elem)
+                            && matches!(&**src_pt, Ty::Slice { elem: e } if **e == *elem)
+                            && dst_ty == Ty::Unit => {}
+                        // `<[T]>::copy_within(&mut self, src: R, dest: usize)`
+                        // for `R` a `Range`, `RangeFrom`, or `RangeTo` over
+                        // `usize`
+                        // (`Trusted.MirSemantics.execSliceCopyWithinOutcome`).
+                        (
+                            CoreCallOp::SliceCopyWithin { elem },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }, range_ty, dest_ty],
+                        ) if elem.is_sized_no_ref()
+                            && elem.v2_layout().is_some()
+                            && matches!(&**pointee, Ty::Slice { elem: e } if **e == *elem)
+                            && matches!(
+                                range_ty,
+                                Ty::Range { elem: e } | Ty::RangeFrom { elem: e } | Ty::RangeTo { elem: e }
+                                    if **e == usize_ty
+                            )
+                            && *dest_ty == usize_ty
+                            && dst_ty == Ty::Unit => {}
+                        // `<[T]>::fill(&mut self, value: T)` for a primitive
+                        // scalar `T` (`Trusted.MirSemantics.execSliceFill`).
+                        (
+                            CoreCallOp::SliceFill { elem },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }, val_ty],
+                        ) if matches!(elem, Ty::Int(_) | Ty::Bool | Ty::Char)
+                            && matches!(&**pointee, Ty::Slice { elem: e } if **e == *elem)
+                            && *val_ty == *elem
+                            && dst_ty == Ty::Unit => {}
+                        // `mem::take(dest: &mut T) -> T` for a `T` whose
+                        // `Default` `core` provides
+                        // (`Trusted.MirSemantics.memTakeDefaultValV2`).
+                        (
+                            CoreCallOp::MemTake { ty },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }],
+                        ) if matches!(ty, Ty::Int(_) | Ty::Bool | Ty::Option { .. })
+                            && ty.is_sized_no_ref()
+                            && **pointee == *ty
+                            && dst_ty == *ty => {}
+                        (CoreCallOp::MemAlignOf { ty }, [])
+                            if ty.is_sized()
+                                && ty.is_supported_v2_local()
+                                && ty.v2_layout().is_some()
+                                && dst_ty == usize_ty => {}
+                        (CoreCallOp::MemForget { ty }, [arg_ty])
+                            if *arg_ty == *ty
+                                && ty.is_sized()
+                                && ty.is_supported_v2_local()
+                                && !ty.has_heap_handle_v2()
+                                && dst_ty == Ty::Unit => {}
                         (
                             CoreCallOp::StrAsBytes,
                             [Ty::Ref { mutability: Mutability::Shared, pointee }],
@@ -3734,6 +3794,10 @@ impl Body {
                         | CoreCallOp::MaybeUninitWrite { .. } => {
                             check_move_disjoint(args, dst.local)?
                         }
+                        CoreCallOp::MemTake { .. }
+                        | CoreCallOp::SliceCopyFromSlice { .. }
+                        | CoreCallOp::SliceCopyWithin { .. }
+                        | CoreCallOp::SliceFill { .. } => check_move_disjoint(args, dst.local)?,
                         CoreCallOp::ManuallyDropNew { ty }
                         | CoreCallOp::ManuallyDropIntoInner { ty } => {
                             if ty.has_heap_handle_v2()
@@ -4697,6 +4761,12 @@ impl Body {
                         | CoreCallOp::RawPtrEq { pointee: ty }
                         | CoreCallOp::MemReplace { ty }
                         | CoreCallOp::MemSwap { ty }
+                        | CoreCallOp::SliceCopyFromSlice { elem: ty }
+                        | CoreCallOp::SliceCopyWithin { elem: ty }
+                        | CoreCallOp::SliceFill { elem: ty }
+                        | CoreCallOp::MemTake { ty }
+                        | CoreCallOp::MemAlignOf { ty }
+                        | CoreCallOp::MemForget { ty }
                         | CoreCallOp::ManuallyDropNew { ty }
                         | CoreCallOp::ManuallyDropIntoInner { ty }
                         | CoreCallOp::ManuallyDropDeref { ty, .. }

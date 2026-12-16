@@ -1647,6 +1647,126 @@ params = [
 ]
 
 [[intrinsics]]
+id = "slice_copy_from_slice"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "slice_intrinsic"
+lean_ctor = "sliceCopyFromSlice"
+rust_variant = "SliceCopyFromSlice"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_slice_ops"
+rust_paths = [
+  "core::slice::<impl [T]>::copy_from_slice",
+]
+can_panic = true
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Length check plus ptr::copy_nonoverlapping between two slice borrows."
+params = [
+  { name = "elem", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "slice_copy_within"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "slice_intrinsic"
+lean_ctor = "sliceCopyWithin"
+rust_variant = "SliceCopyWithin"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_slice_ops"
+rust_paths = [
+  "core::slice::<impl [T]>::copy_within",
+]
+can_panic = true
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "slice::range bounds checks plus an overlapping ptr::copy within one slice borrow."
+params = [
+  { name = "elem", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "slice_fill"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "slice_intrinsic"
+lean_ctor = "sliceFill"
+rust_variant = "SliceFill"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_slice_ops"
+rust_paths = [
+  "core::slice::<impl [T]>::fill",
+]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Specialized SpecFill loop over iter_mut, modeled for primitive scalar elements."
+params = [
+  { name = "elem", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "mem_take"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "memTake"
+rust_variant = "MemTake"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = [
+  "core::mem::take",
+]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "mem::replace with a core-provided Default value (read_via_copy and write_via_move)."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "mem_align_of"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "memAlignOf"
+rust_variant = "MemAlignOf"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = [
+  "core::mem::align_of",
+]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Reads the compiler-computed SizedTypeProperties::ALIGN constant."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "mem_forget"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "memForget"
+rust_variant = "MemForget"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = [
+  "core::mem::forget",
+]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Wraps the value in ManuallyDrop, suppressing drop glue (modeled for drop-free types)."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
 id = "hint_unreachable_unchecked"
 tier = "tier2_intrinsic"
 status = "planned"

@@ -1141,6 +1141,25 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         CoreCallOp::MemAlignOfVal { pointee } => {
             format!("(Trusted.MirAst.CoreCallOp.memAlignOfVal {})", ty_at(tys, pointee, indent))
         }
+        CoreCallOp::SliceCopyFromSlice { elem } => format!(
+            "(Trusted.MirAst.CoreCallOp.sliceCopyFromSlice {})",
+            ty_at(tys, elem, indent)
+        ),
+        CoreCallOp::SliceCopyWithin { elem } => {
+            format!("(Trusted.MirAst.CoreCallOp.sliceCopyWithin {})", ty_at(tys, elem, indent))
+        }
+        CoreCallOp::SliceFill { elem } => {
+            format!("(Trusted.MirAst.CoreCallOp.sliceFill {})", ty_at(tys, elem, indent))
+        }
+        CoreCallOp::MemTake { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.memTake {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MemAlignOf { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.memAlignOf {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MemForget { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.memForget {})", ty_at(tys, ty, indent))
+        }
         CoreCallOp::StrAsBytes => "Trusted.MirAst.CoreCallOp.strAsBytes".into(),
         CoreCallOp::FmtWriteStr => "Trusted.MirAst.CoreCallOp.fmtWriteStr".into(),
         CoreCallOp::SimdSplat { ty } => {

@@ -3926,3 +3926,161 @@ fn primitive_core_calls_validate_signatures_and_operands() {
     .expect_err("array clone: projected MovePlace must be refused");
     assert!(err.contains("projected MovePlace"), "unexpected error `{err}`");
 }
+
+#[test]
+fn slice_copy_fill_and_mem_take_align_forget_ir_validation() {
+    let u32_ty = Ty::Int(IntTy { width: IntWidth::I32, signed: false });
+    let u8_ty = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
+    let usize_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
+    let shared = |pointee: Ty| Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(pointee) };
+    let mutref = |pointee: Ty| Ty::Ref { mutability: Mutability::Mut, pointee: Box::new(pointee) };
+    let slice = |elem: Ty| Ty::Slice { elem: Box::new(elem) };
+    let range = Ty::Range { elem: Box::new(usize_ty.clone()) };
+    let range_from = Ty::RangeFrom { elem: Box::new(usize_ty.clone()) };
+    let range_to = Ty::RangeTo { elem: Box::new(usize_ty.clone()) };
+    let opt_u32 = Ty::Option { elem: Box::new(u32_ty.clone()) };
+
+    let mk_body = |local_tys: Vec<Ty>, op: CoreCallOp, args: Vec<Operand>| {
+        Body::try_new(
+            local_tys.len() - 1,
+            false,
+            local_tys,
+            vec![
+                Block {
+                    statements: Vec::new(),
+                    terminator: Terminator::CoreCall {
+                        op,
+                        args,
+                        dst: Place { local: 0, projection: Vec::new() },
+                        target: Some(1),
+                        unwind: UnwindAction::Continue,
+                    },
+                    cleanup: false,
+                },
+                Block { statements: Vec::new(), terminator: Terminator::Ret, cleanup: false },
+            ],
+            "demo::slice_copy_fill_mem".into(),
+        )
+    };
+    let copies = |n: u32| (1..=n).map(|local| Operand::Copy { local }).collect::<Vec<_>>();
+
+    // `copy_from_slice(&mut self, src: &[T])`.
+    let cfs = |tys: Vec<Ty>| mk_body(tys, CoreCallOp::SliceCopyFromSlice { elem: u32_ty.clone() }, copies(2));
+    assert!(cfs(vec![Ty::Unit, mutref(slice(u32_ty.clone())), shared(slice(u32_ty.clone()))]).is_ok());
+    for (label, tys) in [
+        ("cfs_shared_dst", vec![Ty::Unit, shared(slice(u32_ty.clone())), shared(slice(u32_ty.clone()))]),
+        ("cfs_elem_mismatch", vec![Ty::Unit, mutref(slice(u32_ty.clone())), shared(slice(u8_ty.clone()))]),
+        ("cfs_non_unit_dst", vec![u8_ty.clone(), mutref(slice(u32_ty.clone())), shared(slice(u32_ty.clone()))]),
+        ("cfs_array_src", vec![
+            Ty::Unit,
+            mutref(slice(u32_ty.clone())),
+            shared(Ty::Array { elem: Box::new(u32_ty.clone()), len: 2 }),
+        ]),
+    ] {
+        assert!(cfs(tys).is_err(), "{label} must be rejected");
+    }
+    let ref_elem = shared(u8_ty.clone());
+    assert!(
+        mk_body(
+            vec![Ty::Unit, mutref(slice(ref_elem.clone())), shared(slice(ref_elem.clone()))],
+            CoreCallOp::SliceCopyFromSlice { elem: ref_elem.clone() },
+            copies(2),
+        )
+        .is_err(),
+        "reference elements must be rejected"
+    );
+
+    // `copy_within(&mut self, src: R, dest: usize)`.
+    for r in [range.clone(), range_from.clone(), range_to.clone()] {
+        assert!(
+            mk_body(
+                vec![Ty::Unit, mutref(slice(u8_ty.clone())), r, usize_ty.clone()],
+                CoreCallOp::SliceCopyWithin { elem: u8_ty.clone() },
+                copies(3),
+            )
+            .is_ok()
+        );
+    }
+    for (label, tys) in [
+        ("cw_shared_self", vec![Ty::Unit, shared(slice(u8_ty.clone())), range.clone(), usize_ty.clone()]),
+        ("cw_u32_range", vec![
+            Ty::Unit,
+            mutref(slice(u8_ty.clone())),
+            Ty::Range { elem: Box::new(u32_ty.clone()) },
+            usize_ty.clone(),
+        ]),
+        ("cw_u32_dest", vec![Ty::Unit, mutref(slice(u8_ty.clone())), range.clone(), u32_ty.clone()]),
+        ("cw_usize_src", vec![Ty::Unit, mutref(slice(u8_ty.clone())), usize_ty.clone(), usize_ty.clone()]),
+    ] {
+        assert!(
+            mk_body(tys, CoreCallOp::SliceCopyWithin { elem: u8_ty.clone() }, copies(3)).is_err(),
+            "{label} must be rejected"
+        );
+    }
+
+    // `fill(&mut self, value: T)` for primitive scalars only.
+    for elem in [u8_ty.clone(), Ty::Bool, Ty::Char] {
+        assert!(
+            mk_body(
+                vec![Ty::Unit, mutref(slice(elem.clone())), elem.clone()],
+                CoreCallOp::SliceFill { elem: elem.clone() },
+                copies(2),
+            )
+            .is_ok()
+        );
+    }
+    let pair = Ty::Tuple { fields: vec![u8_ty.clone(), u8_ty.clone()] };
+    for (label, tys, elem) in [
+        ("fill_value_mismatch", vec![Ty::Unit, mutref(slice(u8_ty.clone())), u32_ty.clone()], u8_ty.clone()),
+        ("fill_shared_self", vec![Ty::Unit, shared(slice(u8_ty.clone())), u8_ty.clone()], u8_ty.clone()),
+        ("fill_tuple_elem", vec![Ty::Unit, mutref(slice(pair.clone())), pair.clone()], pair.clone()),
+    ] {
+        assert!(mk_body(tys, CoreCallOp::SliceFill { elem }, copies(2)).is_err(), "{label} must be rejected");
+    }
+
+    // `mem::take(dest: &mut T) -> T` for `core`-provided defaults.
+    for ty in [u32_ty.clone(), Ty::Bool, opt_u32.clone()] {
+        assert!(
+            mk_body(vec![ty.clone(), mutref(ty.clone())], CoreCallOp::MemTake { ty: ty.clone() }, copies(1))
+                .is_ok()
+        );
+    }
+    for (label, tys, ty) in [
+        ("take_shared_ref", vec![u32_ty.clone(), shared(u32_ty.clone())], u32_ty.clone()),
+        ("take_dst_mismatch", vec![u8_ty.clone(), mutref(u32_ty.clone())], u32_ty.clone()),
+        ("take_tuple", vec![pair.clone(), mutref(pair.clone())], pair.clone()),
+        ("take_char", vec![Ty::Char, mutref(Ty::Char)], Ty::Char),
+    ] {
+        assert!(mk_body(tys, CoreCallOp::MemTake { ty }, copies(1)).is_err(), "{label} must be rejected");
+    }
+
+    // `mem::align_of::<T>() -> usize`.
+    assert!(mk_body(vec![usize_ty.clone()], CoreCallOp::MemAlignOf { ty: u32_ty.clone() }, Vec::new()).is_ok());
+    assert!(mk_body(vec![u32_ty.clone()], CoreCallOp::MemAlignOf { ty: u32_ty.clone() }, Vec::new()).is_err());
+    assert!(
+        mk_body(vec![usize_ty.clone()], CoreCallOp::MemAlignOf { ty: slice(u8_ty.clone()) }, Vec::new()).is_err()
+    );
+
+    // `mem::forget::<T>(t: T)` for heap-free `T`.
+    assert!(
+        mk_body(vec![Ty::Unit, u32_ty.clone()], CoreCallOp::MemForget { ty: u32_ty.clone() }, copies(1)).is_ok()
+    );
+    let vec_u8 = Ty::Vec { elem: Box::new(u8_ty.clone()) };
+    for (label, tys, ty) in [
+        ("forget_mismatch", vec![Ty::Unit, u8_ty.clone()], u32_ty.clone()),
+        ("forget_non_unit_dst", vec![u32_ty.clone(), u32_ty.clone()], u32_ty.clone()),
+        ("forget_vec", vec![Ty::Unit, vec_u8.clone()], vec_u8.clone()),
+    ] {
+        assert!(mk_body(tys, CoreCallOp::MemForget { ty }, copies(1)).is_err(), "{label} must be rejected");
+    }
+
+    // Moved operands are admitted when pairwise disjoint.
+    assert!(
+        mk_body(
+            vec![Ty::Unit, mutref(slice(u32_ty.clone())), shared(slice(u32_ty.clone()))],
+            CoreCallOp::SliceCopyFromSlice { elem: u32_ty.clone() },
+            vec![Operand::Move { local: 1 }, Operand::Move { local: 2 }],
+        )
+        .is_ok()
+    );
+}

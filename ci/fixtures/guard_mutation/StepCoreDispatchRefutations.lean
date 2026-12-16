@@ -237,6 +237,13 @@ theorem refute_step_v2_usize_unchecked_sub_underflow :
       (.int .isize false) = .error .undefined :=
   rfl
 
+/-- Guard `step_v2_mem_align_of_align`: `mem::align_of::<[u16; 3]>()` is `2`
+(the alignment), not `6` (the size). -/
+theorem refute_step_v2_mem_align_of_align :
+    execCoreCallOp MemoryState.empty (.memAlignOf (.array (.int .i16 false) 3)) []
+      (.int .isize false) = .ok (v2UsizeVal 2) :=
+  rfl
+
 /-- Anti-overreach canary: the same `get_unchecked` calls (`RangeTo`,
 `RangeFrom`, and `Range`) on a `&[u8]` input over `.shared` succeed. -/
 theorem positive_step_v2_get_unchecked_shared_input :

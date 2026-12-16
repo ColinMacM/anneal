@@ -665,6 +665,8 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .memZeroed ty
   | .memSizeOfVal ty
   | .memAlignOfVal ty
+  | .sliceCopyFromSlice ty | .sliceCopyWithin ty | .sliceFill ty
+  | .memTake ty | .memAlignOf ty | .memForget ty
   | .optionIsSome ty
   | .optionIsNone ty
   | .optionTake ty

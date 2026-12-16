@@ -1771,3 +1771,47 @@ fixture_module = "CoreContractsRefutations"
 theorem_name = "refute_core_contract_slice_index_range_to"
 sanity_module = "CoreContractsSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_contract_slice_copy_from_slice_len"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "copy_from_slice panics when the source and destination lengths differ"
+anchor = '''
+      if !Nat.beq dstLen.toNat srcLen.toNat then
+        .panicked'''
+replacement = '''
+      if false then
+        .panicked'''
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_contract_slice_copy_guards"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_contract_slice_copy_within_dest"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "copy_within panics when dest > len - count"
+anchor = '''
+          !Nat.ble dest (len.toNat - (srcEnd - srcStart)) then'''
+replacement = '''
+          false then'''
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_contract_slice_copy_guards"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_contract_mem_take_int_default"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "mem::take leaves the integer default 0 behind"
+anchor = '''
+  | .int w s => some (.scalar ⟨w, s, BitVec.ofNat 128 0⟩)'''
+replacement = '''
+  | .int w s => some (.scalar ⟨w, s, BitVec.ofNat 128 1⟩)'''
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_contract_mem_take_default"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false

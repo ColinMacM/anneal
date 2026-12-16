@@ -316,6 +316,20 @@ sanity_module = "StepCoreDispatchSanity"
 needs_wf_helper = false
 
 [[guards]]
+guard_id = "step_v2_mem_align_of_align"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "execCoreCallOp .memAlignOf returns the alignment 2 ^ alignLog2, not the size"
+anchor = '''
+            truncateBits .isize (BitVec.ofNat 128 (Nat.pow 2 lay.alignLog2))⟩)'''
+replacement = '''
+            truncateBits .isize (BitVec.ofNat 128 lay.size)⟩)'''
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_mem_align_of_align"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
 guard_id = "step_v2_core_ptr_cast_mutability"
 target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
 target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"

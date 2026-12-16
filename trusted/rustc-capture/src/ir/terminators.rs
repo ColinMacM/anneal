@@ -578,6 +578,33 @@ pub enum CoreCallOp {
     MemAlignOfVal {
         pointee: Ty,
     },
+    /// `core::slice::<impl [T]>::copy_from_slice(&mut self, src: &[T])`.
+    SliceCopyFromSlice {
+        elem: Ty,
+    },
+    /// `core::slice::<impl [T]>::copy_within::<R>` for `R` one of
+    /// `Range<usize>`, `RangeFrom<usize>`, and `RangeTo<usize>`.
+    SliceCopyWithin {
+        elem: Ty,
+    },
+    /// `core::slice::<impl [T]>::fill(&mut self, value: T)` for a primitive
+    /// scalar `T`.
+    SliceFill {
+        elem: Ty,
+    },
+    /// `core::mem::take::<T>(dest: &mut T) -> T` for a `T` whose `Default`
+    /// is provided by `core` (integers, `bool`, `Option<_>`).
+    MemTake {
+        ty: Ty,
+    },
+    /// `core::mem::align_of::<T>() -> usize`.
+    MemAlignOf {
+        ty: Ty,
+    },
+    /// `core::mem::forget::<T>(t: T)` for a `T` that owns no heap buffer.
+    MemForget {
+        ty: Ty,
+    },
     /// `core::cell::UnsafeCell::<T>::new(value: T) -> UnsafeCell<T>`
     /// (Profile v3 TB).
     UnsafeCellNew {
@@ -1073,6 +1100,9 @@ impl Terminator {
                     CoreCallOp::SliceIndexRange { elem, .. }
                     | CoreCallOp::SliceIndexRangeFrom { elem, .. }
                     | CoreCallOp::SliceIndexRangeTo { elem, .. }
+                    | CoreCallOp::SliceCopyFromSlice { elem }
+                    | CoreCallOp::SliceCopyWithin { elem }
+                    | CoreCallOp::SliceFill { elem }
                     | CoreCallOp::SliceIsEmpty { elem }
                     | CoreCallOp::SliceSplitAt { elem, .. }
                     | CoreCallOp::SliceAsPtr { elem }
@@ -1104,6 +1134,9 @@ impl Terminator {
                     | CoreCallOp::MaybeUninitAssumeInitRef { ty }
                     | CoreCallOp::MaybeUninitAssumeInitMut { ty }
                     | CoreCallOp::MemSizeOf { ty }
+                    | CoreCallOp::MemTake { ty }
+                    | CoreCallOp::MemAlignOf { ty }
+                    | CoreCallOp::MemForget { ty }
                     | CoreCallOp::MemZeroed { ty }
                     | CoreCallOp::SimdSplat { ty }
                     | CoreCallOp::SimdFromArray { ty }

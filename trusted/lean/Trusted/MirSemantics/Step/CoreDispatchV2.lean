@@ -634,6 +634,20 @@ signature, and any mismatch is `.unsupported`.
   > "pub const fn size_of<T>() -> usize {
   >     <T as SizedTypeProperties>::SIZE
   > }"
+- `.memAlignOf`: returns `2 ^ lay.alignLog2` from `layoutOfTyV2 ty` for sized
+  Profile v2 types, matching `library/core/src/mem/mod.rs:528-530` (same pin):
+
+  > "pub const fn align_of<T>() -> usize {
+  >     <T as SizedTypeProperties>::ALIGN
+  > }"
+- `.memForget`: consumes a valid `T` and returns `()` without running drop
+  glue, matching `library/core/src/mem/mod.rs:189-191` (same pin). Only types
+  that own no heap buffer (`!tyHasHeapHandleV2`) are admitted, so forgetting
+  never leaks a modeled allocation and no drop glue is skipped:
+
+  > "pub const fn forget<T>(t: T) {
+  >     let _ = ManuallyDrop::new(t);
+  > }"
 - `.memZeroed`: decodes `zeroLay.size` zero bytes
   (`List.replicate zeroLay.size 0`) via `decodeValV2 profileV2TargetEndian ty`
   for sized, non-heap-handle Profile v2 types. When all-zero bytes are valid
@@ -1113,6 +1127,25 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
         else
           .ok (.scalar ⟨.isize, false,
             truncateBits .isize (BitVec.ofNat 128 lay.size)⟩)
+  | .memAlignOf ty, [] =>
+    if !MirTy.beq dstTy (.int .isize false) || isUnsizedTy ty ||
+        !isSupportedV2LocalTy ty then
+      .error .unsupported
+    else
+      match layoutOfTyV2 ty with
+      | none => .error .unsupported
+      | some lay =>
+        if !Nat.blt (Nat.pow 2 lay.alignLog2) isizeMaxBytes then
+          .error .unsupported
+        else
+          .ok (.scalar ⟨.isize, false,
+            truncateBits .isize (BitVec.ofNat 128 (Nat.pow 2 lay.alignLog2))⟩)
+  | .memForget ty, [(argTy, v)] =>
+    if !MirTy.beq ty argTy || !MirTy.beq dstTy .unit ||
+        !isSupportedV2LocalTy ty || tyHasHeapHandleV2 ty || !checkValV2 v ty then
+      .error .unsupported
+    else
+      .ok .unit
   | .arrayEq elem len,
       [(.ref m1 (.array e1 n1), .ptr p1), (.ref m2 (.array e2 n2), .ptr p2)] =>
     if !MirTy.beq dstTy .bool || !MirTy.beq elem e1 || !MirTy.beq elem e2 ||
@@ -1648,6 +1681,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
   | .maybeUninitAssumeInit _ | .maybeUninitAssumeInitRead _
   | .maybeUninitAssumeInitRef _ | .maybeUninitAssumeInitMut _
+  | .memAlignOf _ | .memForget _
   | .usizeUncheckedSub | .intToLeBytes _ _ | .intFromLeBytes _ _ | .memSizeOf _
   | .arrayEq _ _
   | .partialEqNe _
@@ -1657,6 +1691,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
     | .error k => .fault k
   | .sliceIndexRange _ _ | .sliceIndexRangeFrom _ _ | .sliceIsEmpty _
   | .sliceIndexRangeTo _ _
+  | .sliceCopyFromSlice _ | .sliceCopyWithin _ | .sliceFill _ | .memTake _
   | .sliceSplitAt _ _ | .numIsMultipleOf _ _ | .numNextMultipleOf _ _
   | .numDivCeil _ _ | .numCheckedAdd _ _ | .numCheckedMul _ _
   | .numCheckedSub _ _ | .numCheckedShl _ _ | .numSaturatingAdd _ _
@@ -2254,6 +2289,136 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
               let cleared := tbClearMemTagsRange aid p.offsetBytes.toNat lay.size st1.memTags
               let tags2 := tbRecordValTags aid p.offsetBytes.toNat ty srcVal tSrc cleared
               (.ok oldVal mem2, oldTv, { st1 with mem := mem2, memTags := tags2 })
+  -- `mem::take` is `mem::replace(dest, T::default())` with a reference- and
+  -- pointer-free `T`, so neither the old nor the default value carries a tag.
+  | .memTake ty, [(.ref .mut argPt, .ptr p)], t0 :: _ =>
+    if !MirTy.beq ty argPt || !MirTy.beq ty dstTy || tyHasRefV2 ty ||
+        tyHasRawPtrTb ty then
+      (.fault .unsupported, .none, st)
+    else
+      match layoutOfTyV2 ty, p.allocId with
+      | Option.none, _ => (.fault .unsupported, .none, st)
+      | Option.some _, Option.none => execPure .none
+      | Option.some lay, Option.some aid =>
+        match tbAccessMem st (Option.some aid) (tbExtractPtrTag? t0)
+            p.offsetBytes.toNat lay.size .write with
+        | .error k => (.fault k, .none, st)
+        | .ok st1 =>
+          match execCoreCallOpWithMemOutcome st1.mem op args dstTy with
+          | .fault k => (.fault k, .none, st1)
+          | .panicked => (.panicked, .none, st1)
+          | .ok oldVal mem2 =>
+            let cleared := tbClearMemTagsRange aid p.offsetBytes.toNat lay.size st1.memTags
+            (.ok oldVal mem2, .none, { st1 with mem := mem2, memTags := cleared })
+  -- `copy_from_slice(&mut self, src: &[T])`: both references get a
+  -- transient `FnEntry` retag in one protector frame, then the copy reads
+  -- `src` and writes `self` (`ptr::copy_nonoverlapping`). `T` is plain data,
+  -- so both pointees are `Freeze`.
+  | .sliceCopyFromSlice elem,
+      [(.ref .mut (.slice dElem), .slicePtr dstP dstLen),
+       (.ref .shared (.slice sElem), .slicePtr srcP srcLen)], tDst :: tSrc :: _ =>
+    if !MirTy.beq elem dElem || !MirTy.beq elem sElem || !recvFacts.isFreeze ||
+        !recvFacts.freezeSpans.isEmpty then
+      (.fault .unsupported, .none, st)
+    else
+      match layoutOfTyV2 elem,
+          tbBeginTransientSliceCall tmeta recvFacts st (.ref .mut (.slice elem))
+            (.slicePtr dstP dstLen) tDst vtables with
+      | Option.none, _ => (.fault .unsupported, .none, st)
+      | _, .error k => (.fault k, .none, st)
+      | Option.some lay, .ok (fid, st1, dTag) =>
+        match tbReborrowVal st1 (Option.some fid) .fnEntry tmeta.implicitWrites
+            (.ref .shared (.slice elem)) (.slicePtr srcP srcLen) tSrc recvFacts
+            Option.none vtables with
+        | .error k => (.fault k, .none, st1)
+        | .ok (st2, sTag) =>
+          tbEndTransientSliceCall fid (
+            match execCoreCallOpWithMemOutcome st2.mem op args dstTy with
+            | .fault k => (.fault k, .none, st2)
+            | .panicked => (.panicked, .none, st2)
+            | .ok resV mem2 =>
+              let total := dstLen.toNat * lay.size
+              if Nat.beq total 0 then
+                (.ok resV mem2, .none, { st2 with mem := mem2 })
+              else
+                match tbAccessMem st2 srcP.allocId (tbExtractPtrTag? sTag)
+                    srcP.offsetBytes.toNat total .read with
+                | .error k => (.fault k, .none, st2)
+                | .ok st3 =>
+                  match tbAccessMem st3 dstP.allocId (tbExtractPtrTag? dTag)
+                      dstP.offsetBytes.toNat total .write with
+                  | .error k => (.fault k, .none, st3)
+                  | .ok st4 =>
+                    let tags :=
+                      match dstP.allocId with
+                      | Option.some dAid =>
+                        tbClearMemTagsRange dAid dstP.offsetBytes.toNat total st4.memTags
+                      | Option.none => st4.memTags
+                    (.ok resV mem2, .none, { st4 with mem := mem2, memTags := tags }))
+  -- `copy_within(&mut self, src, dest)`: after the transient retag of
+  -- `self`, `ptr::copy` reads `count` elements at `src_start` and writes them
+  -- at `dest`, both through pointers derived from `self`.
+  | .sliceCopyWithin elem,
+      [(.ref .mut (.slice inElem), .slicePtr p len), rArg, _], t0 :: _ =>
+    if !MirTy.beq elem inElem then (.fault .unsupported, .none, st)
+    else
+      match layoutOfTyV2 elem, sliceCopyWithinRangeV2 len.toNat rArg, args with
+      | Option.some lay, Option.some (s, e), [_, _, (_, .scalar destSv)] =>
+        runSlice .mut .mut (.slice elem) (.slicePtr p len) t0 fun st1 selfTag =>
+          match execCoreCallOpWithMemOutcome st1.mem op args dstTy with
+          | .fault k => (.fault k, .none, st1)
+          | .panicked => (.panicked, .none, st1)
+          | .ok resV mem2 =>
+            let total := (e - s) * lay.size
+            let srcOff := p.offsetBytes.toNat + s * lay.size
+            let dstOff := p.offsetBytes.toNat +
+              (truncateBits .isize destSv.bits).toNat * lay.size
+            if Nat.beq total 0 then
+              (.ok resV mem2, .none, { st1 with mem := mem2 })
+            else
+              match tbAccessMem st1 p.allocId (tbExtractPtrTag? selfTag) srcOff total .read with
+              | .error k => (.fault k, .none, st1)
+              | .ok st2 =>
+                match tbAccessMem st2 p.allocId (tbExtractPtrTag? selfTag) dstOff total .write with
+                | .error k => (.fault k, .none, st2)
+                | .ok st3 =>
+                  let tags :=
+                    match p.allocId with
+                    | Option.some aid => tbClearMemTagsRange aid dstOff total st3.memTags
+                    | Option.none => st3.memTags
+                  (.ok resV mem2, .none, { st3 with mem := mem2, memTags := tags })
+      | _, _, _ => (.fault .unsupported, .none, st)
+  -- `fill(&mut self, value)`: after the transient retag of `self`, every
+  -- element is written through `self`. `value` is a primitive scalar.
+  | .sliceFill elem, [(.ref .mut (.slice inElem), .slicePtr p len), _], t0 :: _ =>
+    if !MirTy.beq elem inElem then (.fault .unsupported, .none, st)
+    else
+      match layoutOfTyV2 elem with
+      | Option.none => (.fault .unsupported, .none, st)
+      | Option.some lay =>
+        runSlice .mut .mut (.slice elem) (.slicePtr p len) t0 fun st1 selfTag =>
+          match execCoreCallOpWithMemOutcome st1.mem op args dstTy with
+          | .fault k => (.fault k, .none, st1)
+          | .panicked => (.panicked, .none, st1)
+          | .ok resV mem2 =>
+            let total := len.toNat * lay.size
+            if Nat.beq total 0 then
+              (.ok resV mem2, .none, { st1 with mem := mem2 })
+            else
+              match tbAccessMem st1 p.allocId (tbExtractPtrTag? selfTag)
+                  p.offsetBytes.toNat total .write with
+              | .error k => (.fault k, .none, st1)
+              | .ok st2 =>
+                let tags :=
+                  match p.allocId with
+                  | Option.some aid =>
+                    tbClearMemTagsRange aid p.offsetBytes.toNat total st2.memTags
+                  | Option.none => st2.memTags
+                (.ok resV mem2, .none, { st2 with mem := mem2, memTags := tags })
+  -- `mem::align_of` accesses no memory; `mem::forget` drops its argument,
+  -- and with it the argument's tag.
+  | .memAlignOf _, _, _
+  | .memForget _, _, _ => execPure .none
   | .ptrCopyNonoverlapping _ elem,
       [(.rawPtr _ _, .ptr srcPtr), (.rawPtr .mut _, .ptr dstPtr),
        (.int .isize false, .scalar countSv)], tSrc :: tDst :: _ =>

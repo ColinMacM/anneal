@@ -168,6 +168,12 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .sliceFromRawParts _ => false
   | .sliceFromRawPartsMut _ => false
   | .usizeUncheckedSub => false
+  | .sliceCopyFromSlice _ => false
+  | .sliceCopyWithin _ => false
+  | .sliceFill _ => false
+  | .memTake _ => false
+  | .memAlignOf _ => false
+  | .memForget _ => false
   | .intToLeBytes _ _ => true
   | .intFromLeBytes _ _ => true
   | .intToBeBytes _ _ => true
@@ -741,6 +747,8 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | sliceFromRawParts _
   | sliceFromRawPartsMut _
   | usizeUncheckedSub | arrayEq _ _
+  | sliceCopyFromSlice _ | sliceCopyWithin _ | sliceFill _ | memTake _
+  | memAlignOf _ | memForget _
   | panicAbort | vecNew _ | vecWithCapacity _ | vecLen | vecPush
   | vecResize | vecExtendFromSlice | vecIndex | vecIndexMut | vecDeref
   | vecDerefMut | vecReserve | boxFromVec | boxDeref | boxDerefMut

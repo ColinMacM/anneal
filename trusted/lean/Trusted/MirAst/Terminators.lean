@@ -205,6 +205,18 @@ Every other external `Call` remains `.unsupported`.
   and alignment from `VTableDesc` for `&dyn Trait`, from slice length for
   `&str` and `&[T]` (over sized-no-ref or owned-data elements whose layout
   matches `rustc`), and from `layoutOfTyV2` for sized Profile v2 pointees.
+- `.sliceCopyFromSlice elem`, `.sliceCopyWithin elem`, and `.sliceFill elem`
+  are `core::slice::<impl [T]>::copy_from_slice(&mut self, src: &[T])`,
+  `copy_within<R>(&mut self, src: R, dest: usize)` (for `R` one of
+  `Range<usize>`, `RangeFrom<usize>`, `RangeTo<usize>`), and
+  `fill(&mut self, value: T)` (`library/core/src/slice/mod.rs:4167-4172,
+  4321-4373`, same pin; see `execSliceCopyFromSliceOutcome`,
+  `execSliceCopyWithinOutcome`, and `execSliceFill`).
+- `.memTake ty`, `.memAlignOf ty`, and `.memForget ty` are
+  `core::mem::take<T: Default>(dest: &mut T) -> T`,
+  `core::mem::align_of<T>() -> usize`, and `core::mem::forget<T>(t: T)`
+  (`library/core/src/mem/mod.rs:189-191,528-530,849-851`, same pin; see
+  `execCoreContractOpInfallible` and `execCoreCallOp`).
 - `.strAsBytes` is `core::str::<impl str>::as_bytes(&self) -> &[u8]`
   (`library/core/src/str/mod.rs:498-501`, same pin).
 - `.fmtWriteStr` is `core::fmt::Formatter::<'_>::write_str(&mut self,
@@ -473,6 +485,12 @@ inductive CoreCallOp where
   | memZeroed (ty : MirTy)
   | memSizeOfVal (pointee : MirTy)
   | memAlignOfVal (pointee : MirTy)
+  | sliceCopyFromSlice (elem : MirTy)
+  | sliceCopyWithin (elem : MirTy)
+  | sliceFill (elem : MirTy)
+  | memTake (ty : MirTy)
+  | memAlignOf (ty : MirTy)
+  | memForget (ty : MirTy)
   | strAsBytes
   | fmtWriteStr
   | ptrCast (mutability : Mutability)
