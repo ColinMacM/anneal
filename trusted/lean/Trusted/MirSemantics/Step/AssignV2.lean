@@ -1815,6 +1815,69 @@ noncomputable def placeMentionZstDerefV2 (place : Place) (ty : MirTy) :
     | none => true
   | _ => false
 
+/-- Whether `place` is exactly `*p` for a local `p` of type `&[T]`,
+`&mut [T]`, `&str`, `&mut str`, `*const [T]`, or `*mut [T]`. Such a place is
+unsized, so `readPlaceV2` cannot read it; `match *s { [a, b, c] => .., _ =>
+.. }` mentions it (`PlaceMention((*_1))`) before reading `PtrMetadata(copy
+_1)` and the elements. -/
+noncomputable def placeMentionSliceDerefV2 (bodyLocals : List MirTy)
+    (place : Place) : Bool :=
+  match place.projection, getElem? bodyLocals place.localId with
+  | [.deref], some (.ref _ (.slice _))
+  | [.deref], some (.ref _ .str)
+  | [.deref], some (.rawPtr _ (.slice _)) => true
+  | _, _ => false
+
+/-- Evaluate the place of `.placeMention place` against `locals` and `mem`
+and discard it (see `evalStatementV2`).
+
+A place accepted by `placeMentionSliceDerefV2` is `*p` for a wide pointer
+local `p`. `eval_place` dereferences it with `deref_pointer`, which reads `p`
+and builds the pointee place from the pointer and its metadata without
+accessing the pointee
+(`compiler/rustc_const_eval/src/interpret/place.rs#L426-L439` and
+`#L466-L482`, `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+
+> "let val = self.read_immediate(src)?;
+> trace!(\"deref to {} on {:?}\", val.layout.ty, *val);
+>
+> let mplace = self.imm_ptr_to_mplace(&val)?;"
+
+> "// `imm_ptr_to_mplace` is called on raw pointers even if they don't
+> actually get dereferenced;
+> // we hence can't call `size_and_align_of` since that asserts more validity
+> than we want."
+
+`read_immediate` throws `InvalidUninitBytes` on an uninitialized value
+(`operand.rs#L664-L683`), and reading a dead local throws `DeadLocal`
+(`stack.rs#L186` and `#L196`). So this reads `p`
+as a non-moving copy (`readPlaceV2` of the unprojected local), faults with
+`.undefined` if `p` is dead or uninitialized and with `.unsupported` if it does
+not hold a wide pointer (`.slicePtr`), and checks nothing about the pointee:
+neither liveness, bounds, nor alignment, matching Miri. Later element reads
+(`sliceElemAddrV2`) check the pointee.
+
+Every other place is read with `readPlaceV2 .. false place`, and a zero-sized
+leaf behind a deref is refused with `.unsupported` (`placeMentionZstDerefV2`).
+-/
+noncomputable def placeMentionCheckV2 (bodyLocals : List MirTy)
+    (locals : List LocalSlot) (mem : MemoryState) (place : Place) :
+    Except FaultKind Unit :=
+  if placeMentionSliceDerefV2 bodyLocals place then
+    match readPlaceV2 bodyLocals locals mem false { place with projection := [] } with
+    | .error k => .error k
+    | .ok (_, none, _, _) => .error .undefined
+    | .ok (_, some (.slicePtr _ _), _, _) => .ok ()
+    | .ok (_, some _, _, _) => .error .unsupported
+  else
+    match readPlaceV2 bodyLocals locals mem false place with
+    | .error k => .error k
+    | .ok (ty, _, _, _) =>
+      if placeMentionZstDerefV2 place ty then
+        .error .unsupported
+      else
+        .ok ()
+
 /-- Evaluate one `StatementKind` in Profile v2.
 
 `.assign dst rvalue` resolves `dst` against the state before the rvalue runs
@@ -1852,7 +1915,11 @@ behavior.
 Zero-sized leaves behind a deref are conservatively refused with `.unsupported`
 (`placeMentionZstDerefV2`): `readDerefProjectedV2` faults with `.undefined` on
 any non-zero raw-pointer projection offset without live in-bounds provenance,
-while zero-offset zero-sized reads check neither bounds nor liveness. -/
+while zero-offset zero-sized reads check neither bounds nor liveness.
+
+The one unsized place admitted, `*p` for a slice or `str` pointer local `p`
+(`placeMentionSliceDerefV2`), cannot be read as a value; for it the model
+reads only `p`, as `eval_place` does (`placeMentionCheckV2`). -/
 noncomputable def evalStatementV2 (body : Body) (frame : FrameState)
     (mem : MemoryState) (callerMem : CallerMemory) (stmt : StatementKind) :
     StepResult State TerminalOut :=
@@ -1931,17 +1998,14 @@ noncomputable def evalStatementV2 (body : Body) (frame : FrameState)
                 mem := mem2
               }
   | .placeMention place =>
-    match readPlaceV2 body.locals frame.locals mem false place with
+    match placeMentionCheckV2 body.locals frame.locals mem place with
     | .error k => .fault k
-    | .ok (ty, _, _, _) =>
-      if placeMentionZstDerefV2 place ty then
-        .fault .unsupported
-      else
-        .step {
-          frames := [{ frame with stmtIdx := frame.stmtIdx + 1 }]
-          callerMem
-          mem
-        }
+    | .ok _ =>
+      .step {
+        frames := [{ frame with stmtIdx := frame.stmtIdx + 1 }]
+        callerMem
+        mem
+      }
   | .intrinsicAssume cond =>
     match evalOperandToSlotV2 body.locals frame.locals mem cond with
     | .error k => .fault k
@@ -2459,26 +2523,25 @@ noncomputable def evalStatementTb (tmeta : TbTypeMeta) (body : Body)
           match tbCheckDowncastProjs st1 baseTy slot ptrInfo projs' with
           | .error k => .fault k
           | .ok st2 =>
-            let validRes : Except FaultKind MirTy :=
+            -- A projected mention is checked as in Profile v2
+            -- (`placeMentionCheckV2`), after the Tree Borrows read of a
+            -- dereferenced pointer local above; that includes the bare
+            -- `*p` of a slice or `str` pointer, which reads only `p`.
+            let validRes : Except FaultKind Unit :=
               if place.projection.isEmpty then
                 if !isSupportedTbLocalTy baseTy then .error .unsupported
                 else match slot with
                   | .dead | .partialTuple _ | .movedEnumDiscr _ => .error .undefined
-                  | .immediate _ => .ok baseTy
+                  | .immediate _ => .ok ()
                   | .indirect mplace =>
                     match loadIndirectV2 st2.mem baseTy mplace with
                     | .error k => .error k
-                    | .ok _ => .ok baseTy
-              else match readPlaceV2 body.locals f.frame.locals st2.mem false place with
-                | .error k => .error k
-                | .ok (ty, _, _, _) => .ok ty
+                    | .ok _ => .ok ()
+              else placeMentionCheckV2 body.locals f.frame.locals st2.mem place
             match validRes with
             | .error k => .fault k
-            | .ok ty =>
-              match placeMentionZstDerefV2 place ty with
-              | true => .fault .unsupported
-              | false => .step { st2 with
-                frames := { f with frame := { f.frame with stmtIdx := f.frame.stmtIdx + 1 } } :: rest }
+            | .ok _ => .step { st2 with
+              frames := { f with frame := { f.frame with stmtIdx := f.frame.stmtIdx + 1 } } :: rest }
     | _, _ => .fault .unsupported
   | .intrinsicAssume cond =>
     match evalOperandToSlotTb body.locals f.frame.locals f.localTags st cond with

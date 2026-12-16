@@ -68,12 +68,14 @@ fn seam_1_place_mention_preserved_by_mir_preserve_ub_and_projected_checked() {
     // `let _ = unsafe { *p };` wraps `*p` in a block value expression that
     // loads into a temporary first. Supported projected mentions lower to
     // `StatementKind.placeMention` (evaluated as a non-moving read in Profile
-    // v2); unsupported projected mentions (such as an unsized deref) fail
-    // closed.
+    // v2), including the bare deref of a slice pointer, which reads only the
+    // pointer; unsupported projected mentions (such as the deref of a
+    // `&dyn Trait`) fail closed.
     let projected_cases: &[(&str, &[u8])] = &[
         ("raw ptr deref", b"pub unsafe fn selected(p: *const u8) { unsafe { let _ = *p; } }\n"),
         ("shared ref deref", b"pub fn selected(r: &u8) { let _ = *r; }\n"),
         ("mut ref deref", b"pub fn selected(r: &mut u8) { let _ = *r; }\n"),
+        ("slice ref deref", b"pub fn selected(s: &[u8]) { let _ = *s; }\n"),
     ];
     for (label, src) in projected_cases {
         let proj = Capture::new(src);
@@ -91,11 +93,16 @@ fn seam_1_place_mention_preserved_by_mir_preserve_ub_and_projected_checked() {
         );
     }
 
-    let unsized_deref = Capture::new(b"pub fn selected(s: &[u8]) { let _ = *s; }\n");
+    let unsized_deref = Capture::new(
+        b"pub trait Obj { fn id(&self) -> u32; }\n\
+          pub struct Base(pub u32);\n\
+          impl Obj for Base { fn id(&self) -> u32 { self.0 } }\n\
+          pub fn selected(o: &dyn Obj) { let _ = *o; }\n",
+    );
     let unsized_out =
         unsized_deref.selected_command().output().expect("capture unsized projected PlaceMention");
     assert_refused(
-        "unsized ref deref",
+        "dyn ref deref",
         &unsized_deref,
         &unsized_out,
         "unsupported",

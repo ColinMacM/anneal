@@ -187,17 +187,18 @@ expected_baseline_diagnostic = "mutable borrow through a downcast"
 guard_id = "capture_place_mention_checks_place"
 target_file = "trusted/rustc-capture/src/ir/body.rs"
 mode = "capture"
-description = "Body::try_new checks a projected PlaceMention's place as a read operand, refusing an unsized deref"
+description = "Body::try_new checks a projected PlaceMention's place as a read operand, refusing an unsized deref other than a slice or str pointer's"
 anchor = """
                     Statement::PlaceMentionPlace { place } => {
                         if place.projection.is_empty() {
                             return Err("PlaceMentionPlace requires a projected place".into());
                         }
+                        let slice_ptr_deref = place_mention_slice_deref(&local_tys, place);
                         check_place(
                             &local_tys,
                             place,
                             "operand",
-                            false,
+                            slice_ptr_deref,
                             false,
                             promoted_locals.contains(&place.local),
                         )?;
@@ -207,10 +208,13 @@ replacement = """
                         if place.projection.is_empty() {
                             return Err("PlaceMentionPlace requires a projected place".into());
                         }
-                        let _ = place;
+                        let _ = (place, place_mention_slice_deref);
                     }"""
 negative_source = """
-pub fn selected(s: &[u8]) -> usize { let _ = *s; 0 }
+pub trait Obj { fn id(&self) -> u32; }
+pub struct Base(pub u32);
+impl Obj for Base { fn id(&self) -> u32 { self.0 } }
+pub fn selected(o: &dyn Obj) -> usize { let _ = *o; 0 }
 """
 expected_baseline_diagnostic = "unsized deref of"
 

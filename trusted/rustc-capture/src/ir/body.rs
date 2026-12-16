@@ -316,6 +316,21 @@ pub(super) fn is_fake_ptr_metadata_local_v2(
     saw_fake_assign
 }
 
+/// Whether `place` is exactly `*p` for a local `p` of type `&[T]`,
+/// `&mut [T]`, `&str`, `&mut str`, `*const [T]`, or `*mut [T]`, mirroring
+/// `Trusted.MirSemantics.placeMentionSliceDerefV2`. A `PlaceMention` of such
+/// an unsized place reads only `p` (`deref_pointer` builds the pointee place
+/// without accessing it), so capture admits it although no operand may read
+/// the place.
+fn place_mention_slice_deref(local_tys: &[Ty], place: &Place) -> bool {
+    matches!(place.projection.as_slice(), [PlaceElem::Deref])
+        && match local_tys.get(place.local as usize) {
+            Some(Ty::Ref { pointee, .. }) => matches!(**pointee, Ty::Slice { .. } | Ty::Str),
+            Some(Ty::RawPtr { pointee, .. }) => matches!(**pointee, Ty::Slice { .. }),
+            _ => false,
+        }
+}
+
 pub(super) fn collect_fake_ptr_metadata_locals_v2(
     arg_count: usize,
     local_tys: &[Ty],
@@ -2094,17 +2109,22 @@ impl Body {
                     }
                     // `Trusted.MirSemantics.evalStatementV2` reads the place
                     // without moving, so admit exactly the places a copy
-                    // operand may read. An unprojected mention is
+                    // operand may read, plus the unsized `*p` of a slice or
+                    // `str` pointer local `p`, which
+                    // `Trusted.MirSemantics.placeMentionCheckV2` evaluates by
+                    // reading only `p` (`match *s { [a, b, c] => .. }` emits
+                    // it). An unprojected mention is
                     // `Statement::PlaceMention` instead.
                     Statement::PlaceMentionPlace { place } => {
                         if place.projection.is_empty() {
                             return Err("PlaceMentionPlace requires a projected place".into());
                         }
+                        let slice_ptr_deref = place_mention_slice_deref(&local_tys, place);
                         check_place(
                             &local_tys,
                             place,
                             "operand",
-                            false,
+                            slice_ptr_deref,
                             false,
                             promoted_locals.contains(&place.local),
                         )?;

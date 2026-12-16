@@ -1121,15 +1121,9 @@ theorem stmtE {tg : LocalId → TagV2} {W : PtrVal → Prop}
   | placeMention pl =>
     unfold evalStatementV2
     dsimp only
-    cases readPlaceV2 body.locals f.locals m false pl with
+    cases placeMentionCheckV2 body.locals f.locals m pl with
     | error e => exact True.intro
-    | ok r =>
-      cases r with
-      | mk t r2 =>
-        dsimp only
-        cases placeMentionZstDerefV2 pl t with
-        | true => exact True.intro
-        | false => exact ⟨rfl, _, rfl, SameFrV2.refl f, hL, hM⟩
+    | ok _ => exact ⟨rfl, _, rfl, SameFrV2.refl f, hL, hM⟩
   | _ => cases hOk
 
 /-! ## Core Calls -/

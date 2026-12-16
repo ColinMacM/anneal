@@ -267,9 +267,9 @@ guard_id = "step_v2_place_mention_reads_place"
 target_file = "trusted/lean/Trusted/MirSemantics/Step/AssignV2.lean"
 target_module = "Trusted/MirSemantics/Step/AssignV2"
 description = "evalStatementV2 evaluates a projected PlaceMention as a read instead of skipping it"
-anchor = "    match readPlaceV2 body.locals frame.locals mem false place with"
+anchor = "    match readPlaceV2 bodyLocals locals mem false place with"
 replacement = '''
-    match (Except.ok (MirTy.unit, none, frame.locals, mem) :
+    match (Except.ok (MirTy.unit, none, locals, mem) :
         Except FaultKind (MirTy × Option Val × List LocalSlot × MemoryState)) with'''
 fixture_module = "StepAssignRefutations"
 theorem_name = "refute_step_v2_place_mention_dangling"
@@ -297,6 +297,35 @@ anchor = "    | some lay => Nat.beq lay.size 0"
 replacement = "    | some _ => true"
 fixture_module = "StepAssignRefutations"
 theorem_name = "refute_step_v2_place_mention_valid"
+sanity_module = "StepAssignSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_place_mention_slice_deref_admitted"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/AssignV2.lean"
+target_module = "Trusted/MirSemantics/Step/AssignV2"
+description = "placeMentionCheckV2 admits PlaceMention(*s) of a slice pointer local by reading only s, without accessing the pointee"
+anchor = '''
+  | [.deref], some (.ref _ (.slice _))
+  | [.deref], some (.ref _ .str)
+  | [.deref], some (.rawPtr _ (.slice _)) => true
+  | _, _ => false'''
+replacement = '''
+  | _, _ => false'''
+fixture_module = "StepAssignRefutations"
+theorem_name = "refute_step_v2_place_mention_slice_deref"
+sanity_module = "StepAssignSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_place_mention_slice_deref_reads_ptr"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/AssignV2.lean"
+target_module = "Trusted/MirSemantics/Step/AssignV2"
+description = "placeMentionCheckV2 faults with .undefined on PlaceMention(*s) when the slice pointer local s is uninitialized"
+anchor = "    | .ok (_, none, _, _) => .error .undefined"
+replacement = "    | .ok (_, none, _, _) => .ok ()"
+fixture_module = "StepAssignRefutations"
+theorem_name = "refute_step_v2_place_mention_slice_deref_uninit"
 sanity_module = "StepAssignSanity"
 needs_wf_helper = false
 

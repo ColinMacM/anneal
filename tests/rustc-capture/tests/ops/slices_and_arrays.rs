@@ -106,18 +106,6 @@ fn profile_v2_refuses_unsupported_array_and_rodata_shapes() {
             "outside the Profile v2 type fragment",
         ),
         (
-            "slice-pattern-from-end",
-            "pub fn selected(s: &[u8]) -> u8 {\n\
-                 match *s {\n\
-                     [.., last] => last,\n\
-                     [] => 0,\n\
-                 }\n\
-             }\n",
-            // `match *s` mentions the unsized place `*s`, which capture checks
-            // as a read like any other deref of a slice.
-            "unsized deref of",
-        ),
-        (
             "array-of-refs-partial-eq",
             "pub fn selected<'a>(a: &[&'a u8; 2], b: &[&'a u8; 2]) -> bool { a == b }\n",
             "outside the Profile v2 type fragment",
@@ -1181,7 +1169,7 @@ fn profile_v2_captures_subslice_projections() {
 /// lower to `ConstantIndex` projections after an unsized slice `Deref`,
 /// including `from_end` indices (`[first, .., last]`), in plain functions and
 /// closures. (`match *chunk` additionally emits `PlaceMention(*chunk)` of the
-/// unsized slice, which stays refused.)
+/// unsized slice; see `captures_place_mention_of_slice_deref`.)
 #[test]
 fn captures_constant_index_after_slice_deref() {
     let source = b"\
@@ -1211,4 +1199,56 @@ fn captures_constant_index_after_slice_deref() {
     let lean = std::fs::read_to_string(&lean_path).unwrap();
     assert!(lean.contains("ProjectionElem.constantIndex"), "{lean}");
     compile_captured_lean_if_trusted_sources_present(&lean_path);
+}
+
+/// `match *chunk { [a, b, c] => .. }` and `let _ = *s;` emit
+/// `PlaceMention(*s)` of the unsized slice or `str` behind `s`. `eval_place`
+/// reads only `s`, so capture admits the mention, and Lean's
+/// `placeMentionCheckV2` reads only `s`, in plain functions and closures,
+/// under Profile v2 and under `--experimental-tree-borrows`.
+#[test]
+fn captures_place_mention_of_slice_deref() {
+    let source = b"\
+        pub fn triple(chunk: &[u8]) -> (u16, u8) {\n\
+            match *chunk {\n\
+                [dist_low, dist_high, lc] => (u16::from_le_bytes([dist_low, dist_high]), lc),\n\
+                _ => (0, 0),\n\
+            }\n\
+        }\n\
+        pub fn via_closure(chunk: &[u8]) -> u8 {\n\
+            let f = |c: &[u8]| match *c {\n\
+                [a, b, _] => a ^ b,\n\
+                _ => 0,\n\
+            };\n\
+            f(chunk)\n\
+        }\n\
+        pub fn last_or_zero(s: &[u8]) -> u8 {\n\
+            match *s {\n\
+                [.., last] => last,\n\
+                [] => 0,\n\
+            }\n\
+        }\n\
+        pub fn mention_mut(s: &mut [u32]) -> usize {\n\
+            let _ = *s;\n\
+            s.len()\n\
+        }\n\
+        pub fn mention_str(s: &str) -> usize {\n\
+            let _ = *s;\n\
+            0\n\
+        }\n";
+    for tree_borrows in [false, true] {
+        let fixture = Capture::new(source);
+        let mut cmd = fixture.command();
+        cmd.arg("--scope=crate");
+        if tree_borrows {
+            cmd.arg("--experimental-tree-borrows");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "tree_borrows={tree_borrows}: {output:?}");
+        let lean_path = fixture.output.join("Captured.lean");
+        let lean = std::fs::read_to_string(&lean_path).unwrap();
+        assert!(lean.contains("StatementKind.placeMention"), "{lean}");
+        assert!(lean.contains("ProjectionElem.constantIndex"), "{lean}");
+        compile_captured_lean_if_trusted_sources_present(&lean_path);
+    }
 }

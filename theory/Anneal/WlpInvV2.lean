@@ -4141,20 +4141,15 @@ theorem WlpV2.placeMention {p : Program} {body : Body} {bb : BasicBlock}
   rw [evalStepV2_stmt_frame hBody hBB hStmt]
   unfold evalStatementV2
   dsimp only
-  cases readPlaceV2 body.locals frame.locals m false place with
+  cases placeMentionCheckV2 body.locals frame.locals m place with
   | error e =>
     dsimp only
     rw [attachCallers_fault]
     exact True.intro
-  | ok r =>
+  | ok _ =>
     dsimp only
-    cases placeMentionZstDerefV2 place r.1 with
-    | true =>
-      rw [ite_bool_true (b := true) rfl, attachCallers_fault]
-      exact True.intro
-    | false =>
-      rw [ite_bool_false (b := false) rfl, attachCallers_step]
-      exact hK
+    rw [attachCallers_step]
+    exact hK
 
 end Anneal.WlpInvV2
 

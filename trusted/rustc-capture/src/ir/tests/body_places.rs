@@ -1168,10 +1168,37 @@ fn projected_place_mention_is_checked_as_a_read() {
     let unprojected = mention(u64_ty.clone(), vec![]).unwrap_err();
     assert!(unprojected.contains("requires a projected place"), "{unprojected}");
 
-    let unsized_deref =
-        mention(shared_ref(Ty::Slice { elem: Box::new(u64_ty.clone()) }), vec![PlaceElem::Deref])
-            .unwrap_err();
-    assert!(unsized_deref.contains("unsized deref"), "{unsized_deref}");
+    let u64_slice = || Ty::Slice { elem: Box::new(u64_ty.clone()) };
+
+    // `PlaceMention(*s)` of a slice or `str` pointer local is admitted
+    // (`match *s { [a, b, c] => .. }` emits it): Lean's
+    // `placeMentionCheckV2` reads only `s`.
+    for local_ty in [
+        shared_ref(u64_slice()),
+        Ty::Ref { mutability: Mutability::Mut, pointee: Box::new(u64_slice()) },
+        shared_ref(Ty::Str),
+        Ty::RawPtr { mutability: Mutability::Shared, pointee: Box::new(u64_slice()) },
+    ] {
+        let body = mention(local_ty.clone(), vec![PlaceElem::Deref])
+            .unwrap_or_else(|e| panic!("{local_ty:?}: {e}"));
+        assert!(body.uses_profile_v2());
+    }
+
+    // Any other unsized place is still refused: a subslice that no index
+    // follows, and the deref of a raw `str` pointer, which
+    // `placeMentionSliceDerefV2` does not admit.
+    let subslice = mention(
+        shared_ref(u64_slice()),
+        vec![PlaceElem::Deref, PlaceElem::Subslice { from: 1, to: 0, from_end: true }],
+    )
+    .unwrap_err();
+    assert!(subslice.contains("unsized deref"), "{subslice}");
+    let raw_str = mention(
+        Ty::RawPtr { mutability: Mutability::Shared, pointee: Box::new(Ty::Str) },
+        vec![PlaceElem::Deref],
+    )
+    .unwrap_err();
+    assert!(raw_str.contains("unsized deref"), "{raw_str}");
 
     let non_pointer = mention(u64_ty, vec![PlaceElem::Deref]).unwrap_err();
     assert!(non_pointer.contains("cannot deref non-pointer"), "{non_pointer}");

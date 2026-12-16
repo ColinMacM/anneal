@@ -348,11 +348,23 @@ fn mir_preserve_ub_retains_bare_and_projected_place_mentions() {
     );
     assert_projected_place_mention_captured(&deref);
 
-    // A mention is checked as a read of its place: `let _ = *s;` with an
-    // unsized pointee is refused as any unsized deref read is.
-    let unsized_deref = Capture::new(
+    // A mention is checked as a read of its place, except that the bare
+    // deref of a slice or `str` pointer is admitted (`eval_place` reads only
+    // the pointer): `let _ = *o;` with any other unsized pointee is refused as
+    // any unsized deref read is.
+    let slice_deref = Capture::new(
         b"pub fn selected(s: &[u8]) -> usize {\n\
               let _ = *s;\n\
+              0\n\
+          }\n",
+    );
+    assert_projected_place_mention_captured(&slice_deref);
+    let unsized_deref = Capture::new(
+        b"pub trait Obj { fn id(&self) -> u32; }\n\
+          pub struct Base(pub u32);\n\
+          impl Obj for Base { fn id(&self) -> u32 { self.0 } }\n\
+          pub fn selected(o: &dyn Obj) -> usize {\n\
+              let _ = *o;\n\
               0\n\
           }\n",
     );

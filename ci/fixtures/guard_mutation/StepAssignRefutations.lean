@@ -888,6 +888,41 @@ theorem refute_step_v2_place_mention_valid :
       } :=
   rfl
 
+/-- A body with `_0 : ()` and `_1 : &[u8]`. -/
+noncomputable def pmSliceBody : Body := {
+  argumentCount := 1
+  locals := [.unit, .ref .shared (.slice (.int .i8 false))]
+  basicBlocks := [{ statements := [], terminator := .return_ }]
+}
+
+/-- `_1` is a two-element slice reference into allocation 1. -/
+noncomputable def pmSlicePtr : LocalSlot :=
+  .immediate (some (.slicePtr ⟨some 1, 0, .isize⟩ 2))
+
+/-- Guard `step_v2_place_mention_slice_deref_admitted`: `PlaceMention(*_1)`
+for `_1 : &[u8]` steps past the statement with the locals and memory
+unchanged, even when allocation 1 is dead, because `deref_pointer` reads only
+`_1` and never accesses the pointee. -/
+theorem refute_step_v2_place_mention_slice_deref :
+    evalStatementV2 pmSliceBody (pmFrame pmSlicePtr) (pmMem false) {}
+        (.placeMention ⟨1, [.deref]⟩) =
+      .step {
+        frames := [{ pmFrame pmSlicePtr with stmtIdx := 1 }]
+        callerMem := {}
+        mem := pmMem false
+      } :=
+  rfl
+
+/-- Guard `step_v2_place_mention_slice_deref_reads_ptr`: `PlaceMention(*_1)`
+for `_1 : &[u8]` faults with `.undefined` when `_1` is uninitialized
+(`read_immediate` throws `InvalidUninitBytes`) or dead (`DeadLocal`). -/
+theorem refute_step_v2_place_mention_slice_deref_uninit :
+    evalStatementV2 pmSliceBody (pmFrame (.immediate none)) (pmMem true) {}
+        (.placeMention ⟨1, [.deref]⟩) = .fault .undefined ∧
+    evalStatementV2 pmSliceBody (pmFrame .dead) (pmMem true) {}
+        (.placeMention ⟨1, [.deref]⟩) = .fault .undefined :=
+  ⟨rfl, rfl⟩
+
 /-- `[u32; 2]` (8 bytes, `isMemoryCopyReprTyV2 = true`). -/
 noncomputable def seArr2Ty : MirTy := .array (.int .i32 false) 2
 

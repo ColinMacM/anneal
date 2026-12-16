@@ -1233,15 +1233,9 @@ private theorem stmt_local_placeMention {body : Body} {f : FrameState}
     LocalNextV2 f cm m (evalStatementV2 body f m cm (.placeMention pl)) := by
   unfold evalStatementV2
   dsimp only
-  cases readPlaceV2 body.locals f.locals m false pl with
+  cases placeMentionCheckV2 body.locals f.locals m pl with
   | error _ => exact True.intro
-  | ok r =>
-    cases r with
-    | mk t _ =>
-      dsimp only
-      cases placeMentionZstDerefV2 pl t with
-      | true => exact True.intro
-      | false => exact ⟨rfl, rfl, _, rfl, SameFrV2.refl f, hN⟩
+  | ok _ => exact ⟨rfl, rfl, _, rfl, SameFrV2.refl f, hN⟩
 
 theorem stmt_local {body : Body} {f : FrameState} {m : MemoryState}
     {cm : CallerMemory} {stmt : StatementKind} (hN : NoIndV2 f.locals)
