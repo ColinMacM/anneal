@@ -400,7 +400,8 @@ theorem profileV2_partialProvenance_and_fragments_spec :
     ((refAllocToMiriV2 alPtr).map (fun ma =>
       refExtractOneCallerAllocV2
         { (Miri.Memory.MemoryState.empty : RefMiriMem) with
-          live := Array.mk [(alloc2IdV2, ⟨.machine (), ma⟩)] } alPtr) =
+          live := (Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+            alloc2IdV2 ⟨.machine (), ma⟩ } alPtr) =
       .ok alPtr) ∧
     (∀ pmap : Miri.Memory.ProvenanceMap Miri.Memory.Provenance,
       pmap.ptrs = Array.empty →
@@ -604,8 +605,7 @@ theorem profileV2_uninhabitedAndLargePtrAdd_spec :
     (initStateV2 progNeverRef qDangling = .error .undefined) ∧
     (initRefStateV2 (encodeProg progNeverRef) qDangling 1 = .error .undefined) ∧
     (refFnAbiOfCoreCallV2 ptrTypes
-      ⟨.Item (refCoreCallDefId ptrTypes (.ptrAdd .shared halfArrTy)),
-        Array.empty⟩ = .ok ptrAbi) ∧
+      (refCoreCallDefId ptrTypes (.ptrAdd .shared halfArrTy)) = .ok ptrAbi) ∧
     (WellFormedV2 (mkHalfProg 0) qHalf) ∧
     (BehaviorV2 (mkHalfProg 0) qHalf
       (.returned ⟨.ptr ⟨some 2, 0, .isize⟩, qHalf.callerMem⟩)) ∧

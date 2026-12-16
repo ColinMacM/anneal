@@ -1257,12 +1257,11 @@ private noncomputable def refAssertPanicHooks (rp : RefProg) :
     (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits).panic.langItem
   genericParameters :=
     (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits).panic.genericParameters
+  itemInstance :=
+    (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits).panic.itemInstance
   evalOperand := fun c op => Miri.Interpreter.OperandMachine.evalOperand
     (Miri.Interpreter.ExecutionMachine.operandHooks
       (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits)) c op none
-  evalOperandAt := fun c path op => Miri.Interpreter.OperandMachine.evalOperandAt
-    (Miri.Interpreter.ExecutionMachine.operandHooks
-      (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits)) c path op none
 }
 
 private noncomputable def safePanicMono (rp : RefProg) (c : Choice)
@@ -1301,7 +1300,7 @@ private noncomputable def safePanicMono (rp : RefProg) (c : Choice)
                     fun (_ : Unit) => Pure.pure (ForInStep.yield args))
             fun (__s : Array Miri.MIR.GenericArg) =>
               have args : Array Miri.MIR.GenericArg := __s
-              Pure.pure ⟨.Item definition, args⟩
+              (refAssertPanicHooks rp).itemInstance c definition args
     | _ => MonadExcept.throw (.invalidProgram "missing panic language item")
 
 private noncomputable def safePanicCall (rp : RefProg) (c : Choice)
@@ -1317,12 +1316,10 @@ private noncomputable def safePanicCall (rp : RefProg) (c : Choice)
         (.goto none unwind))
     st₁
 
-private theorem evalOperandAt_dummy_isize (rp : RefProg) (c : Choice)
-    (pathField : String)
+private theorem evalOperand_dummy_isize (rp : RefProg) (c : Choice)
     (st : Miri.Interpreter.MachineHooks.State Unit RefUser)
     (h_pmd : st.machine.pendingMoveDeinit = false) :
-    (refAssertPanicHooks rp).evalOperandAt c
-        (Miri.Interpreter.OperandPath.assertion pathField)
+    (refAssertPanicHooks rp).evalOperand c
         (refAssertDummyOperand rp.types) st =
       .ok ⟨.immediate (.scalar (.fromScalarInt (miriScalar .isize 0))),
             refLocalLayoutForTy rp.types (.int .isize false)⟩ st := by
@@ -1385,11 +1382,11 @@ private theorem assertPanic_ref_eq (rp : RefProg) (c : Choice)
       dsimp only [res, Miri.Interpreter.MachineHooks.run,
         Miri.Interpreter.Call.run, Miri.Interpreter.Panic.assertPanic,
         toMiriAssertKind, bind, Bind.bind, EStateM.bind]
-      rw [evalOperandAt_dummy_isize rp c "index" st₁ rfl]
+      rw [evalOperand_dummy_isize rp c st₁ rfl]
       dsimp only
       rw [readImmediate_dummy_isize rp c st₁ rfl]
       dsimp only
-      rw [evalOperandAt_dummy_isize rp c "length" st₁ rfl]
+      rw [evalOperand_dummy_isize rp c st₁ rfl]
       dsimp only
       rw [readImmediate_dummy_isize rp c st₁ rfl]
       rfl
@@ -1407,11 +1404,11 @@ private theorem assertPanic_ref_eq (rp : RefProg) (c : Choice)
       dsimp only [res, Miri.Interpreter.MachineHooks.run,
         Miri.Interpreter.Call.run, Miri.Interpreter.Panic.assertPanic,
         toMiriAssertKind, bind, Bind.bind, EStateM.bind]
-      rw [evalOperandAt_dummy_isize rp c "required" st₁ rfl]
+      rw [evalOperand_dummy_isize rp c st₁ rfl]
       dsimp only
       rw [readImmediate_dummy_isize rp c st₁ rfl]
       dsimp only
-      rw [evalOperandAt_dummy_isize rp c "found" st₁ rfl]
+      rw [evalOperand_dummy_isize rp c st₁ rfl]
       dsimp only
       rw [readImmediate_dummy_isize rp c st₁ rfl]
       rfl
@@ -1421,6 +1418,54 @@ private theorem assertPanic_ref_eq (rp : RefProg) (c : Choice)
     cases op <;> exact ⟨_, st₁, rfl, rfl⟩
   | _ =>
     exact ⟨_, st₁, rfl, rfl⟩
+
+private theorem switchForIn_pair_rel
+    (cmp : Nat → MiriStepState → MiriStepState × Except Miri.Interpreter.StepError Bool)
+    (cases : List Miri.MIR.SwitchTarget) (st : MiriStepState) (otherwise : BasicBlockId) :
+    let r1 :=
+      forIn (m := Id) cases
+        ((none : Option (Miri.Interpreter.StepResult MiriStepState BasicBlockId)), st, otherwise)
+        (fun case __s =>
+          match (cmp case.1 __s.snd.fst).snd with
+          | Except.error error =>
+            ForInStep.done (some ((cmp case.1 __s.snd.fst).fst, Except.error error),
+              (cmp case.1 __s.snd.fst).fst, __s.snd.snd)
+          | Except.ok true =>
+            ForInStep.done (none, (cmp case.1 __s.snd.fst).fst, case.2)
+          | Except.ok false =>
+            ForInStep.yield (none, (cmp case.1 __s.snd.fst).fst, __s.snd.snd))
+    let r2 :=
+      forIn (m := Id) cases
+        ((none : Option (Miri.Interpreter.StepResult MiriStepState Unit)), st, otherwise)
+        (fun case __s =>
+          match (cmp case.1 __s.snd.fst).snd with
+          | Except.error error =>
+            ForInStep.done (some ((cmp case.1 __s.snd.fst).fst, Except.error error),
+              (cmp case.1 __s.snd.fst).fst, __s.snd.snd)
+          | Except.ok true =>
+            ForInStep.done (none, (cmp case.1 __s.snd.fst).fst, case.2)
+          | Except.ok false =>
+            ForInStep.yield (none, (cmp case.1 __s.snd.fst).fst, __s.snd.snd))
+    (∃ err st' p1 p2, r1 = (some (st', Except.error err), p1) ∧ r2 = (some (st', Except.error err), p2)) ∨
+    (∃ st' tgt, r1 = (none, st', tgt) ∧ r2 = (none, st', tgt)) := by
+  induction cases generalizing st otherwise with
+  | nil =>
+    exact Or.inr ⟨st, otherwise, rfl, rfl⟩
+  | cons hd tl ih =>
+    cases hd with
+    | Case bits block =>
+      simp only [forIn, List.forIn'_cons, bind, Bind.bind, pure, Pure.pure]
+      cases h : cmp bits st with
+      | mk next comparison =>
+        cases comparison with
+        | error err =>
+          exact Or.inl ⟨err, next, (next, otherwise), (next, otherwise), rfl, rfl⟩
+        | ok b =>
+          cases b with
+          | true =>
+            exact Or.inr ⟨next, block, rfl, rfl⟩
+          | false =>
+            exact ih next otherwise
 
 namespace StmtTermStepInternal
 theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
@@ -1539,9 +1584,7 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
       have h_locs := (decodeBody_inv h_bdec).2.1
       have h_evC := evalPrimitiveOperand_ref_eq rp c ctx rbody f.blockIdx
         f.stmtIdx body.locals f.locals cache amem mem ctrl cm
-        (Miri.Interpreter.OperandPath.instruction "condition")
         rcond cond none h_locs h_c_len
-        (refConstantAt_eq_of_ne_fn rp c _ (by decide) (fun _ _ _ => rfl))
         h_inv h_c
         (operandKnownOk_none _ _ _ _)
         (fun _ _ h_ty =>
@@ -1555,11 +1598,10 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
         refine ⟨err, st', ?_, h_fk⟩
         have h_err' :
             EStateM.bind
-              (Miri.Interpreter.OperandMachine.evalOperandAt
+              (Miri.Interpreter.OperandMachine.evalOperand
                 (Miri.Interpreter.ExecutionMachine.operandHooks
                   (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits))
-                c (Miri.Interpreter.OperandPath.instruction "condition")
-                (toMiriOperand rp.types rcond) none)
+                c (toMiriOperand rp.types rcond) none)
               (fun __do_lift =>
                 Miri.Interpreter.PlaceMachine.readImmediate
                   (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits).access
@@ -1568,6 +1610,7 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
         dsimp only [EStateM.bind] at h_err'
         dsimp only [res, Miri.Interpreter.ExecutionMachine.stepHooks,
           Miri.Interpreter.ControlFlow.evalTerminator,
+          Miri.Interpreter.ControlFlow.evalAssert,
           Miri.Interpreter.MachineHooks.run, Miri.Interpreter.Call.run,
           toMiriTerminator, Id.run, bind, Bind.bind, pure, Pure.pure,
           EStateM.bind]
@@ -1591,11 +1634,10 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
         dsimp only [valToMiriImmediate] at h_okC
         have h_okC' :
             EStateM.bind
-              (Miri.Interpreter.OperandMachine.evalOperandAt
+              (Miri.Interpreter.OperandMachine.evalOperand
                 (Miri.Interpreter.ExecutionMachine.operandHooks
                   (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits))
-                c (Miri.Interpreter.OperandPath.instruction "condition")
-                (toMiriOperand rp.types rcond) none)
+                c (toMiriOperand rp.types rcond) none)
               (fun __do_lift =>
                 Miri.Interpreter.PlaceMachine.readImmediate
                   (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits).access
@@ -1621,6 +1663,7 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
                     slots1 (operandCacheTouch cache cond) mem ctrl cm) := by
           dsimp only [res, Miri.Interpreter.ExecutionMachine.stepHooks,
             Miri.Interpreter.ControlFlow.evalTerminator,
+            Miri.Interpreter.ControlFlow.evalAssert,
             Miri.Interpreter.MachineHooks.run, Miri.Interpreter.Call.run,
             toMiriTerminator, Id.run, bind, Bind.bind, pure, Pure.pure,
             EStateM.bind]
@@ -1714,9 +1757,7 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
       have h_locs := (decodeBody_inv h_bdec).2.1
       have h_evD := evalPrimitiveOperand_ref_eq rp c ctx rbody f.blockIdx
         f.stmtIdx body.locals f.locals cache amem mem ctrl cm
-        (Miri.Interpreter.OperandPath.instruction "discriminant")
         rdiscr discr none h_locs h_c_len
-        (refConstantAt_eq_of_ne_fn rp c _ (by decide) (fun _ _ _ => rfl))
         h_inv h_d
         (operandKnownOk_none _ _ _ _)
         (fun _ _ h_ty =>
@@ -1730,11 +1771,10 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
         refine ⟨err, st', ?_, h_fk⟩
         have h_err' :
             EStateM.bind
-              (Miri.Interpreter.OperandMachine.evalOperandAt
+              (Miri.Interpreter.OperandMachine.evalOperand
                 (Miri.Interpreter.ExecutionMachine.operandHooks
                   (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits))
-                c (Miri.Interpreter.OperandPath.instruction "discriminant")
-                (toMiriOperand rp.types rdiscr) none)
+                c (toMiriOperand rp.types rdiscr) none)
               (fun __do_lift =>
                 Miri.Interpreter.PlaceMachine.readImmediate
                   (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits).access
@@ -1742,6 +1782,7 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
               st = .error err st' := h_err
         dsimp only [res, Miri.Interpreter.ExecutionMachine.stepHooks,
           Miri.Interpreter.ControlFlow.evalTerminator,
+          Miri.Interpreter.ControlFlow.evalSwitchInt,
           Miri.Interpreter.MachineHooks.run, Miri.Interpreter.Call.run,
           toMiriTerminator, Id.run, bind, Bind.bind, pure, Pure.pure]
         rw [h_err']
@@ -1807,11 +1848,10 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
                   Miri.Interpreter.ControlFlow.goToBlock target state := by
             have h_okD_raw :
                 EStateM.bind
-                  (Miri.Interpreter.OperandMachine.evalOperandAt
+                  (Miri.Interpreter.OperandMachine.evalOperand
                     (Miri.Interpreter.ExecutionMachine.operandHooks
                       (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits))
-                    c (Miri.Interpreter.OperandPath.instruction "discriminant")
-                    (toMiriOperand rp.types rdiscr) none)
+                    c (toMiriOperand rp.types rdiscr) none)
                   (fun __do_lift =>
                     Miri.Interpreter.PlaceMachine.readImmediate
                       (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits).access
@@ -1821,11 +1861,10 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
             have h_okD' :
                 Miri.Interpreter.MachineHooks.run
                   (EStateM.bind
-                    (Miri.Interpreter.OperandMachine.evalOperandAt
+                    (Miri.Interpreter.OperandMachine.evalOperand
                       (Miri.Interpreter.ExecutionMachine.operandHooks
                         (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits))
-                      c (Miri.Interpreter.OperandPath.instruction "discriminant")
-                      (toMiriOperand rp.types rdiscr) none)
+                      c (toMiriOperand rp.types rdiscr) none)
                     (fun __do_lift =>
                       Miri.Interpreter.PlaceMachine.readImmediate
                         (Miri.Interpreter.ExecutionMachine.withValidation (refExecutionConfig rp) refLimits).access
@@ -1836,6 +1875,8 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
               rw [h_okD_raw]
             dsimp only [res, Miri.Interpreter.ExecutionMachine.stepHooks,
               Miri.Interpreter.ControlFlow.evalTerminator,
+              Miri.Interpreter.ControlFlow.evalSwitchInt,
+              Miri.Interpreter.ControlFlow.selectSwitchTarget,
               toMiriTerminator, Id.run, bind, Bind.bind, pure, Pure.pure]
             rw [h_okD']
             dsimp only
@@ -1886,53 +1927,40 @@ theorem evalTerminator_ref_eq (rp : RefProg) (c : Choice)
                       pure (ForInStep.done (none, state, target))
                     | Except.ok false =>
                       pure (ForInStep.yield (none, state, target)))]
-            · cases forIn (m := Id)
-                  (targets.branches.map (fun b : BitVec 128 × BasicBlockId =>
-                    Miri.MIR.SwitchTarget.Case b.1.toNat b.2))
-                  ((none : Option (Miri.Interpreter.StepResult MiriStepState Unit)),
-                    st₁, targets.otherwise)
-                  (fun case __s =>
-                    have __s := __s.snd
-                    have state := __s.fst
-                    have target := __s.snd
-                    match case with
-                    | Miri.MIR.SwitchTarget.Case bits block =>
-                      match Miri.Interpreter.MachineHooks.run
-                          (EStateM.bind
-                            (match (Miri.Memory.Scalar.fromUInt (Prov := Miri.Memory.Provenance)
-                                (BitVec.ofNat 128 bits)
-                                (refLocalLayoutForTy rp.types discrTy).layout.size).mapError
-                                Miri.Interpreter.ScalarOps.scalarError with
-                             | .ok v => EStateM.pure v | .error e => EStateM.throw e)
-                            (fun caseScalar =>
-                              EStateM.bind
-                                (Miri.Interpreter.ScalarOps.binary
-                                  (Miri.Interpreter.ExecutionMachine.scalarHooks (refExecCfg rp)) c .Eq
-                                  ⟨valToMiriImmediate discrTy discrVal, refLocalLayoutForTy rp.types discrTy⟩
-                                  ⟨.scalar caseScalar, refLocalLayoutForTy rp.types discrTy⟩)
-                                (fun result =>
-                                  EStateM.bind
-                                    (match result.imm.toScalar.mapError Miri.Interpreter.ScalarOps.immediateError with
-                                     | .ok v => EStateM.pure v | .error e => EStateM.throw e)
-                                    (fun sc =>
-                                      match sc.toBool.mapError Miri.Interpreter.ScalarOps.scalarError with
-                                      | .ok v => EStateM.pure v | .error e => EStateM.throw e))))
-                          state with
-                      | (next, comparison) =>
-                        have state := next
-                        match comparison with
-                        | Except.error error =>
-                          pure (ForInStep.done
-                            (some (state, Except.error error), state, target))
-                        | Except.ok true =>
-                          have target := block
-                          pure (ForInStep.done (none, state, target))
-                        | Except.ok false =>
-                          pure (ForInStep.yield (none, state, target))) with
-              | mk o p =>
-                cases o with
-                | some _ => rfl
-                | none => cases p; rfl
+            · dsimp only [pure, Pure.pure]
+              have h_rel := switchForIn_pair_rel
+                (fun bits state =>
+                  Miri.Interpreter.MachineHooks.run
+                    (EStateM.bind
+                      (match (Miri.Memory.Scalar.fromUInt (Prov := Miri.Memory.Provenance)
+                          (BitVec.ofNat 128 bits)
+                          (refLocalLayoutForTy rp.types discrTy).layout.size).mapError
+                          Miri.Interpreter.ScalarOps.scalarError with
+                       | .ok v => EStateM.pure v | .error e => EStateM.throw e)
+                      (fun caseScalar =>
+                        EStateM.bind
+                          (Miri.Interpreter.ScalarOps.binary
+                            (Miri.Interpreter.ExecutionMachine.scalarHooks (refExecCfg rp)) c .Eq
+                            ⟨valToMiriImmediate discrTy discrVal, refLocalLayoutForTy rp.types discrTy⟩
+                            ⟨.scalar caseScalar, refLocalLayoutForTy rp.types discrTy⟩)
+                          (fun result =>
+                            EStateM.bind
+                              (match result.imm.toScalar.mapError Miri.Interpreter.ScalarOps.immediateError with
+                               | .ok v => EStateM.pure v | .error e => EStateM.throw e)
+                              (fun sc =>
+                                match sc.toBool.mapError Miri.Interpreter.ScalarOps.scalarError with
+                                | .ok v => EStateM.pure v | .error e => EStateM.throw e))))
+                    state)
+                (targets.branches.map (fun b : BitVec 128 × BasicBlockId =>
+                  Miri.MIR.SwitchTarget.Case b.1.toNat b.2))
+                st₁ targets.otherwise
+              cases h_rel with
+              | inl h_err =>
+                let ⟨err, st', p1, p2, h1, h2⟩ := h_err
+                rw [h1, h2]
+              | inr h_ok =>
+                let ⟨st', tgt, h1, h2⟩ := h_ok
+                rw [h1, h2]
             · intro b s
               cases s with | mk r p => cases p with | mk state target =>
               dsimp only [Miri.Interpreter.MachineHooks.run, Miri.Interpreter.Call.run, refExecCfg]

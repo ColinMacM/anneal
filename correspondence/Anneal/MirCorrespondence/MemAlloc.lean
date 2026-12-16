@@ -337,31 +337,32 @@ theorem reserveAllocId_empty_eq :
         (Extra := Miri.TreeBorrows.BorrowTree)
         (MachineKind := Unit)).reserveAllocId =
         (mem1, .ok ⟨1, by decide⟩) ∧
-      mem1.live = (Array.mk []) := by
+      mem1.live = Std.ExtTreeMap.empty := by
   let e : Miri.Memory.MemoryState Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit := Miri.Memory.MemoryState.empty
   have h_res :=
     Miri.Memory.MemoryState.reserve_of_highWater e rfl (by decide)
+      (fun _ => by decide)
       (fun h => by cases h) (fun h => by cases h)
       (fun _ hm => by cases hm with | mk h => cases h)
+      (fun _ hm => absurd hm Std.ExtTreeMap.not_mem_empty)
       (fun _ hm => by cases hm with | mk h => cases h)
-      (fun _ hm => by cases hm with | mk h => cases h)
-      (fun _ hm => by cases hm with | mk h => cases h)
+      (fun _ hm => absurd hm Std.ExtTreeMap.not_mem_empty)
   let ⟨mem1, h_eq⟩ := h_res
   refine ⟨mem1, h_eq, ?_⟩
-  have h_live : e.reserveAllocId.1.live = (Array.mk []) := by
+  have h_live : e.reserveAllocId.1.live = Std.ExtTreeMap.empty := by
     dsimp only [e, Miri.Memory.MemoryState.reserveAllocId,
       Miri.Memory.MemoryState.empty, Id.run, bind, Bind.bind, pure, Pure.pure,
-      Miri.Memory.AllocId.ofUInt64]
+      Miri.Memory.AllocId.ofNat]
     rw [ite_eq_right (by decide), ite_eq_right (by decide)]
-    have h_ne1 : ((1 : UInt64) = 0) → False := by decide
+    have h_ne1 : ((if (IdSupplyMode.u64 == IdSupplyMode.u64) = true then HMod.hMod 1 UInt64.size else 1) = 0) → False := by decide
     rw [dite_eq_right h_ne1]
     dsimp only
     exact ite_const_eq _ _ _
       (fun (p : Miri.Memory.MemoryState Miri.Memory.Provenance
         Miri.TreeBorrows.BorrowTree Unit ×
         Except AllocationIdError Miri.Memory.AllocId) => p.1.live)
-      (Array.mk []) rfl rfl
+      Std.ExtTreeMap.empty rfl rfl
   rw [h_eq] at h_live
   exact h_live
 
@@ -422,7 +423,7 @@ theorem refInitMemoryAndRetPlace_shape (types : List MirTy) (retTy : MirTy)
       alloc.align = Align.ONE ∧
       alloc.provenanceMap = ProvenanceMap.new ∧
       alloc.initializationMask = InitMask.new layout.layout.size false ∧
-      mem = { mem1 with live := (Array.mk [(allocId, ⟨.stack, alloc⟩)]) } ∧
+      mem = { mem1 with live := (Std.ExtTreeMap.empty : Std.ExtTreeMap _ _ _).insert allocId ⟨.stack, alloc⟩ } ∧
       retPlace = ⟨⟨⟨Size.ZERO, some (.concrete allocId BorTag.one)⟩,
         .none, none⟩, layout⟩ := by
   have h_al : (refLocalLayoutForTy types retTy).layout.align.abi = Align.ONE :=
@@ -442,7 +443,6 @@ theorem refInitMemoryAndRetPlace_shape (types : List MirTy) (retTy : MirTy)
   refine ⟨mem1, rawAlloc, h_raw, h_sz, h_len, h_mut, h_align, h_prov, h_init,
     ?_, h_rp.symm⟩
   rw [← h_mem, h_live]
-  rfl
 
 theorem scalar_fromUInt_truncateBits (w : IntWidth)
     (bits : BitVec 128) :

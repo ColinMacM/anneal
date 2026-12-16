@@ -29,31 +29,18 @@ use walkdir::WalkDir;
 
 /// Names the pinned upstream `proofs-rs/lean-miri` commit hash required by
 /// `vendor/lean-miri/UPSTREAM_PIN.json`.
-pub const LOCKED_MIRI_COMMIT: &str = "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a";
+pub const LOCKED_MIRI_COMMIT: &str = "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd";
 
 /// Names the pinned SHA-256 digest of `vendor/lean-miri/UPSTREAM_PIN.json` so
 /// any change to `UPSTREAM_PIN.json` requires a corresponding TCB diff inside
 /// `trusted/audit/`.
 pub const LOCKED_UPSTREAM_PIN_SHA256: &str =
-    "25d3fc84545a82a2951919c2d555c88a106a8f007719285f29898209029d6922";
+    "542e37cd532ad0fa1f3272c9429826c09b92e5b7aadeba1315f2147a4d218e91";
 
 /// Lists the exact set of `vendor/lean-miri` files that must each carry one
-/// consumer-side patch record in `UPSTREAM_PIN.json`.
-pub const LOCKED_PATCHED_MIRI_FILES: &[&str] = &[
-    "Miri/Interpreter/Call.lean",
-    "Miri/Interpreter/Cast.lean",
-    "Miri/Interpreter/ExecutionCalls.lean",
-    "Miri/Interpreter/ExecutionCast.lean",
-    "Miri/Interpreter/ExecutionMachine.lean",
-    "Miri/Interpreter/LocalAccess.lean",
-    "Miri/Interpreter/MachineHooks.lean",
-    "Miri/Interpreter/OperandMachine.lean",
-    "Miri/Interpreter/Place.lean",
-    "Miri/Interpreter/PlaceMachine.lean",
-    "Miri/Memory/Allocation.lean",
-    "Miri/Memory/InitMask.lean",
-    "Miri/Memory/ProvenanceMap.lean",
-];
+/// consumer-side patch record in `UPSTREAM_PIN.json` (currently empty: all
+/// consumer patches were upstreamed to `proofs-rs/lean-miri`).
+pub const LOCKED_PATCHED_MIRI_FILES: &[&str] = &[];
 
 /// Deserializes `vendor/lean-miri/UPSTREAM_PIN.json`.
 #[derive(Debug, Clone, Deserialize)]
@@ -732,9 +719,17 @@ pub fn verify_upstream_pin(vendor_root: &Path) -> Result<UpstreamPin, Failure> {
 /// authenticated against [`LOCKED_UPSTREAM_PIN_SHA256`] and verify every
 /// internal invariant (commit, toolchain, `patched_files` allowlist,
 /// `vendor_tree` and `vendor_aux_files` disk manifests,
-/// `upstream/source-lock.json` closed schema and pin parity, and 160-module
+/// `upstream/source-lock.json` closed schema and pin parity, and 183-module
 /// `execution_machine_closure`) against the files under `vendor_root`.
 fn verify_upstream_pin_bytes(vendor_root: &Path, pin_bytes: &[u8]) -> Result<UpstreamPin, Failure> {
+    verify_upstream_pin_bytes_with_allowlist(vendor_root, pin_bytes, LOCKED_PATCHED_MIRI_FILES)
+}
+
+fn verify_upstream_pin_bytes_with_allowlist(
+    vendor_root: &Path,
+    pin_bytes: &[u8],
+    allowed_patched_files: &[&str],
+) -> Result<UpstreamPin, Failure> {
     let phase = "miri-pin";
     let pin: UpstreamPin = serde_json::from_slice(pin_bytes)
         .map_err(|e| Failure::policy(phase, format!("malformed UPSTREAM_PIN.json: {e}")))?;
@@ -767,10 +762,10 @@ fn verify_upstream_pin_bytes(vendor_root: &Path, pin_bytes: &[u8]) -> Result<Ups
         ));
     }
 
-    // Verify `patched_files` against the closed 13-file allowlist.
+    // Verify `patched_files` against the closed allowlist.
     let mut patched_map: BTreeMap<&str, &PatchedMiriFile> = BTreeMap::new();
     for pf in &pin.patched_files {
-        if !LOCKED_PATCHED_MIRI_FILES.contains(&pf.path.as_str()) {
+        if !allowed_patched_files.contains(&pf.path.as_str()) {
             return Err(Failure::policy(
                 phase,
                 format!(
@@ -796,10 +791,13 @@ fn verify_upstream_pin_bytes(vendor_root: &Path, pin_bytes: &[u8]) -> Result<Ups
             ));
         }
     }
-    if patched_map.len() != LOCKED_PATCHED_MIRI_FILES.len() {
+    if patched_map.len() != allowed_patched_files.len() {
         return Err(Failure::policy(
             phase,
-            "patched_files list in UPSTREAM_PIN.json does not match locked 13-file set",
+            format!(
+                "patched_files list in UPSTREAM_PIN.json does not match locked {}-file set",
+                allowed_patched_files.len()
+            ),
         ));
     }
 
@@ -1043,11 +1041,11 @@ fn verify_upstream_pin_bytes(vendor_root: &Path, pin_bytes: &[u8]) -> Result<Ups
             ));
         }
     }
-    if pin.execution_machine_closure.len() != 160 {
+    if pin.execution_machine_closure.len() != 183 {
         return Err(Failure::policy(
             phase,
             format!(
-                "expected 160 execution_machine_closure entries in UPSTREAM_PIN.json, got {}",
+                "expected 183 execution_machine_closure entries in UPSTREAM_PIN.json, got {}",
                 pin.execution_machine_closure.len()
             ),
         ));
@@ -1062,7 +1060,7 @@ fn verify_upstream_pin_bytes(vendor_root: &Path, pin_bytes: &[u8]) -> Result<Ups
     Ok(pin)
 }
 
-/// The single upstream `c92d1d97` `supporting_files` record that retains a
+/// The single upstream `dfb4ee6d` `supporting_files` record that retains a
 /// stray `"**HASH**": null` key until upstream regenerates `source-lock.json`.
 const LEGACY_STRAY_HASH_PATH: &str = "upstream/rustc-source/Cargo.lock";
 
@@ -1223,7 +1221,7 @@ pub struct SourceLockComponentPin {
 /// Describes one file provenance record (`files` or `supporting_files`) in
 /// `upstream/source-lock.json`.
 ///
-/// Leaves upstream `c92d1d97`'s `upstream/source-lock.json` byte-identical
+/// Leaves upstream `dfb4ee6d`'s `upstream/source-lock.json` byte-identical
 /// until upstream removes the legacy `"**HASH**": null` key on the next pin
 /// regeneration; rejects `"**HASH**"` everywhere except that single `null`
 /// entry.
@@ -1547,14 +1545,48 @@ mod tests {
             "unexpected error: {err_unauth_patch}"
         );
 
+        // Build a synthetic 1-file patched pin (`Miri.lean`) to keep full
+        // unit-test coverage of `patched_files` <-> `vendor_tree` invariants
+        // even though production `LOCKED_PATCHED_MIRI_FILES` is empty.
+        let synthetic_allowlist = &["Miri.lean"];
+        let base_json: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let miri_upstream_sha = base_json["vendor_tree"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"].as_str() == Some("Miri.lean"))
+            .unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let make_synthetic_patched = || -> Json {
+            let mut pj = base_json.clone();
+            pj["patched_files"] = json!([{
+                "path": "Miri.lean",
+                "upstream_sha256": miri_upstream_sha,
+                "patched_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "rationale": "synthetic test patch"
+            }]);
+            for entry in pj["vendor_tree"]["files"].as_array_mut().unwrap() {
+                if entry["path"].as_str() == Some("Miri.lean") {
+                    entry.as_object_mut().unwrap().insert(
+                        "patched_sha256".to_string(),
+                        json!("1111111111111111111111111111111111111111111111111111111111111111"),
+                    );
+                }
+            }
+            pj
+        };
+
         // Mismatched `patched_sha256` between `patched_files` and `vendor_tree`
         // is rejected.
-        let mut pin_mismatch_json: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let mut pin_mismatch_json = make_synthetic_patched();
         pin_mismatch_json["patched_files"][0]["patched_sha256"] =
             json!("2222222222222222222222222222222222222222222222222222222222222222");
-        let err_patch_mismatch = verify_upstream_pin_bytes(
+        let err_patch_mismatch = verify_upstream_pin_bytes_with_allowlist(
             &vendor_root,
             &serde_json::to_vec(&pin_mismatch_json).unwrap(),
+            synthetic_allowlist,
         )
         .unwrap_err();
         assert_eq!(err_patch_mismatch.code, 1);
@@ -1566,24 +1598,25 @@ mod tests {
         );
 
         // Missing `patched_sha256` annotation in `vendor_tree` is rejected.
-        let mut pin_missing_annot_json: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let mut pin_missing_annot_json = make_synthetic_patched();
         for entry in pin_missing_annot_json["vendor_tree"]["files"]
             .as_array_mut()
             .unwrap()
         {
-            if entry["path"].as_str() == Some("Miri/Interpreter/Call.lean") {
+            if entry["path"].as_str() == Some("Miri.lean") {
                 entry.as_object_mut().unwrap().remove("patched_sha256");
             }
         }
-        let err_missing_annot = verify_upstream_pin_bytes(
+        let err_missing_annot = verify_upstream_pin_bytes_with_allowlist(
             &vendor_root,
             &serde_json::to_vec(&pin_missing_annot_json).unwrap(),
+            synthetic_allowlist,
         )
         .unwrap_err();
         assert_eq!(err_missing_annot.code, 1);
         assert!(
             err_missing_annot.message.contains(
-                "inconsistent patched_sha256 annotation in vendor_tree for Miri/Interpreter/Call.lean"
+                "inconsistent patched_sha256 annotation in vendor_tree for Miri.lean"
             ),
             "unexpected error: {err_missing_annot}"
         );
@@ -1618,7 +1651,7 @@ mod tests {
         assert_eq!(err_empty_closure.code, 1);
         assert!(
             err_empty_closure.message.contains(
-                "expected 160 execution_machine_closure entries in UPSTREAM_PIN.json, got 0"
+                "expected 183 execution_machine_closure entries in UPSTREAM_PIN.json, got 0"
             ),
             "unexpected error: {err_empty_closure}"
         );
@@ -1628,6 +1661,35 @@ mod tests {
     fn rejects_malformed_patched_files_and_vendor_tree_annotations_in_pin_bytes() {
         let vendor_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/lean-miri");
         let orig_pin_bytes = fs::read(vendor_root.join("UPSTREAM_PIN.json")).unwrap();
+        let base_json: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let synthetic_allowlist = &["Miri.lean"];
+        let miri_upstream_sha = base_json["vendor_tree"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"].as_str() == Some("Miri.lean"))
+            .unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let make_synthetic_patched = || -> Json {
+            let mut pj = base_json.clone();
+            pj["patched_files"] = json!([{
+                "path": "Miri.lean",
+                "upstream_sha256": miri_upstream_sha,
+                "patched_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                "rationale": "synthetic test patch"
+            }]);
+            for entry in pj["vendor_tree"]["files"].as_array_mut().unwrap() {
+                if entry["path"].as_str() == Some("Miri.lean") {
+                    entry.as_object_mut().unwrap().insert(
+                        "patched_sha256".to_string(),
+                        json!("1111111111111111111111111111111111111111111111111111111111111111"),
+                    );
+                }
+            }
+            pj
+        };
 
         // (a) A `patched_sha256` annotation on a non-allowlisted file in
         // `vendor_tree` is rejected.
@@ -1659,30 +1721,36 @@ mod tests {
 
         // (b) A dropped record / count mismatch in `patched_files` is
         // rejected.
-        let mut pin_dropped: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let mut pin_dropped = make_synthetic_patched();
         pin_dropped["patched_files"].as_array_mut().unwrap().pop();
-        let err_dropped =
-            verify_upstream_pin_bytes(&vendor_root, &serde_json::to_vec(&pin_dropped).unwrap())
-                .unwrap_err();
+        let err_dropped = verify_upstream_pin_bytes_with_allowlist(
+            &vendor_root,
+            &serde_json::to_vec(&pin_dropped).unwrap(),
+            synthetic_allowlist,
+        )
+        .unwrap_err();
         assert_eq!(err_dropped.code, 1);
         assert!(
             err_dropped.message.contains(
-                "patched_files list in UPSTREAM_PIN.json does not match locked 13-file set"
+                "patched_files list in UPSTREAM_PIN.json does not match locked 1-file set"
             ),
             "unexpected error: {err_dropped}"
         );
 
         // (c) Duplicate records in `patched_files` are rejected.
-        let mut pin_dup: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let mut pin_dup = make_synthetic_patched();
         let first_record = pin_dup["patched_files"][0].clone();
         let first_path = first_record["path"].as_str().unwrap().to_string();
         pin_dup["patched_files"]
             .as_array_mut()
             .unwrap()
             .push(first_record);
-        let err_dup =
-            verify_upstream_pin_bytes(&vendor_root, &serde_json::to_vec(&pin_dup).unwrap())
-                .unwrap_err();
+        let err_dup = verify_upstream_pin_bytes_with_allowlist(
+            &vendor_root,
+            &serde_json::to_vec(&pin_dup).unwrap(),
+            synthetic_allowlist,
+        )
+        .unwrap_err();
         assert_eq!(err_dup.code, 1);
         assert!(
             err_dup
@@ -1693,16 +1761,19 @@ mod tests {
 
         // (d1) An invalid `patched_files` record with
         // `upstream_sha256 == patched_sha256` is rejected.
-        let mut pin_same_sha: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let mut pin_same_sha = make_synthetic_patched();
         let same_path = pin_same_sha["patched_files"][0]["path"]
             .as_str()
             .unwrap()
             .to_string();
         let upstream_sha = pin_same_sha["patched_files"][0]["upstream_sha256"].clone();
         pin_same_sha["patched_files"][0]["patched_sha256"] = upstream_sha;
-        let err_same_sha =
-            verify_upstream_pin_bytes(&vendor_root, &serde_json::to_vec(&pin_same_sha).unwrap())
-                .unwrap_err();
+        let err_same_sha = verify_upstream_pin_bytes_with_allowlist(
+            &vendor_root,
+            &serde_json::to_vec(&pin_same_sha).unwrap(),
+            synthetic_allowlist,
+        )
+        .unwrap_err();
         assert_eq!(err_same_sha.code, 1);
         assert!(
             err_same_sha
@@ -1713,15 +1784,16 @@ mod tests {
 
         // (d2) An invalid `patched_files` record with empty/whitespace
         // `rationale` is rejected.
-        let mut pin_blank_rationale: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let mut pin_blank_rationale = make_synthetic_patched();
         let blank_path = pin_blank_rationale["patched_files"][0]["path"]
             .as_str()
             .unwrap()
             .to_string();
         pin_blank_rationale["patched_files"][0]["rationale"] = json!("   \t\n ");
-        let err_blank_rationale = verify_upstream_pin_bytes(
+        let err_blank_rationale = verify_upstream_pin_bytes_with_allowlist(
             &vendor_root,
             &serde_json::to_vec(&pin_blank_rationale).unwrap(),
+            synthetic_allowlist,
         )
         .unwrap_err();
         assert_eq!(err_blank_rationale.code, 1);
@@ -1734,16 +1806,17 @@ mod tests {
 
         // (e) A mismatch between `patched_files.upstream_sha256` and
         // `vendor_tree.files[].sha256` is rejected.
-        let mut pin_upstream_mismatch: Json = serde_json::from_slice(&orig_pin_bytes).unwrap();
+        let mut pin_upstream_mismatch = make_synthetic_patched();
         let mismatch_path = pin_upstream_mismatch["patched_files"][0]["path"]
             .as_str()
             .unwrap()
             .to_string();
         pin_upstream_mismatch["patched_files"][0]["upstream_sha256"] =
             json!("4444444444444444444444444444444444444444444444444444444444444444");
-        let err_upstream_mismatch = verify_upstream_pin_bytes(
+        let err_upstream_mismatch = verify_upstream_pin_bytes_with_allowlist(
             &vendor_root,
             &serde_json::to_vec(&pin_upstream_mismatch).unwrap(),
+            synthetic_allowlist,
         )
         .unwrap_err();
         assert_eq!(err_upstream_mismatch.code, 1);
@@ -2255,20 +2328,45 @@ mod tests {
         };
 
         // `patched_files`: bad `upstream_sha256` alone and bad `patched_sha256`
-        // alone must each fail closed.
-        let first_patched_path = base_pin["patched_files"][0]["path"].as_str().unwrap().to_owned();
+        // alone must each fail closed (exercised via a synthetic 1-file
+        // allowlist because production `LOCKED_PATCHED_MIRI_FILES` is empty).
+        let synthetic_allowlist = &["Miri.lean"];
         let mut bad_pf_upstream = base_pin.clone();
-        bad_pf_upstream["patched_files"][0]["upstream_sha256"] = json!("not-a-sha256");
-        assert_policy_err(
-            &bad_pf_upstream,
-            &format!("invalid patched_files record for {first_patched_path}"),
+        bad_pf_upstream["patched_files"] = json!([{
+            "path": "Miri.lean",
+            "upstream_sha256": "not-a-sha256",
+            "patched_sha256": valid_sha,
+            "rationale": "synthetic"
+        }]);
+        let err_pf_up = verify_upstream_pin_bytes_with_allowlist(
+            &vendor_root,
+            &serde_json::to_vec(&bad_pf_upstream).unwrap(),
+            synthetic_allowlist,
+        )
+        .unwrap_err();
+        assert_eq!(err_pf_up.code, 1);
+        assert!(
+            err_pf_up.message.contains("invalid patched_files record for Miri.lean"),
+            "unexpected error: {err_pf_up}"
         );
 
         let mut bad_pf_patched = base_pin.clone();
-        bad_pf_patched["patched_files"][0]["patched_sha256"] = json!("not-a-sha256");
-        assert_policy_err(
-            &bad_pf_patched,
-            &format!("invalid patched_files record for {first_patched_path}"),
+        bad_pf_patched["patched_files"] = json!([{
+            "path": "Miri.lean",
+            "upstream_sha256": valid_sha,
+            "patched_sha256": "not-a-sha256",
+            "rationale": "synthetic"
+        }]);
+        let err_pf_pat = verify_upstream_pin_bytes_with_allowlist(
+            &vendor_root,
+            &serde_json::to_vec(&bad_pf_patched).unwrap(),
+            synthetic_allowlist,
+        )
+        .unwrap_err();
+        assert_eq!(err_pf_pat.code, 1);
+        assert!(
+            err_pf_pat.message.contains("invalid patched_files record for Miri.lean"),
+            "unexpected error: {err_pf_pat}"
         );
 
         // `vendor_tree` header: empty file list, `file_count` mismatch, and

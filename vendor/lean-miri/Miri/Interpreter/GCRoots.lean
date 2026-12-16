@@ -33,7 +33,7 @@ def threadLocalAllocations (roots : Roots) (manager : ThreadManager)
     (entries : Array (ThreadLocalEntry Provenance)) : Except StepError Roots := do
   let mut roots := roots
   for entry in manager.threadLocalAllocs do
-    let found := entries.filter (fun pointer => pointer.runtimeId.value.toNat == entry.pointerToken)
+    let found := entries.filter (fun pointer => pointer.runtimeId.value == entry.pointerToken)
     let some pointer := found[0]? | throw (.invalidProgram "GC: TLS pointer token missing")
     if found.size != 1 then throw (.invalidProgram "GC: TLS pointer token ambiguous")
     if pointer.definition != entry.definitionToken || pointer.thread != entry.thread then

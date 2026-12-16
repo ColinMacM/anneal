@@ -49,9 +49,9 @@ private theorem copyReturn_scalar_enumLike_ok (rp : RefProg) (c : Choice)
       (refLocalLayoutForTy rp.types retTy).layout.size Align.ONE .Uninit
       (fun n _ => some (Array.replicate n.bytes.toNat 0)) = .ok rawAlloc)
     (h_mem : st.machine.memory =
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, rawAlloc.withExtra
+      { mem1 with live := singletonLive ⟨.stack, rawAlloc.withExtra
           (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
-            (refLocalLayoutForTy rp.types retTy).layout.size)⟩)]) })
+            (refLocalLayoutForTy rp.types retTy).layout.size)⟩ })
     (h_dr : st.machine.dataRace = none)
     (h_pmd : st.machine.pendingMoveDeinit = false) :
     let h := Miri.Interpreter.ExecutionMachine.withValidation
@@ -84,7 +84,7 @@ private theorem copyReturn_scalar_enumLike_ok (rp : RefProg) (c : Choice)
       trivial h_raw h_mem h_dr
   let mem' : Miri.Memory.MemoryState Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit :=
-    { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+    { mem1 with live := singletonLive ⟨.stack, after⟩ }
   let st1 := { st with machine := { st.machine with memory := mem' } }
   have h_val : Miri.Interpreter.ValidityVisitor.validatePlace
       (refValHooks rp.types) c 8
@@ -137,9 +137,9 @@ private theorem copyReturn_scalar_enumLike_uninit_ub (rp : RefProg)
       (refLocalLayoutForTy rp.types retTy).layout.size Align.ONE .Uninit
       (fun n _ => some (Array.replicate n.bytes.toNat 0)) = .ok rawAlloc)
     (h_mem : st.machine.memory =
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, rawAlloc.withExtra
+      { mem1 with live := singletonLive ⟨.stack, rawAlloc.withExtra
           (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
-            (refLocalLayoutForTy rp.types retTy).layout.size)⟩)]) })
+            (refLocalLayoutForTy rp.types retTy).layout.size)⟩ })
     (h_dr : st.machine.dataRace = none)
     (h_pmd : st.machine.pendingMoveDeinit = false) :
     let h := Miri.Interpreter.ExecutionMachine.withValidation
@@ -166,7 +166,7 @@ private theorem copyReturn_scalar_enumLike_uninit_ub (rp : RefProg)
       mem1 st h_uns h_lsz h_raw h_mem h_dr
   let mem' : Miri.Memory.MemoryState Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit :=
-    { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+    { mem1 with live := singletonLive ⟨.stack, after⟩ }
   let st1 := { st with machine := { st.machine with memory := mem' } }
   let ⟨msg, h_vis⟩ := visit_mem_scalar_enum_uninit_ub rp.types c 7 6 rfl
     retTy ety tagW tagS info mem1 after st1 h_tr h_el rfl h_asz h_rd
@@ -224,7 +224,7 @@ theorem copyReturn_ok (rp : RefProg) (c : Choice) (retTy : MirTy) (v : Val)
         h_raw h_mem h_dr
     let mem' : Miri.Memory.MemoryState Miri.Memory.Provenance
         Miri.TreeBorrows.BorrowTree Unit :=
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, after⟩ }
     let st1 := { st with machine := { st.machine with memory := mem' } }
     have h_val : Miri.Interpreter.ValidityVisitor.validatePlace
         (refValHooks rp.types) c 8
@@ -261,7 +261,7 @@ theorem copyReturn_ok (rp : RefProg) (c : Choice) (retTy : MirTy) (v : Val)
           (if b then 1 else 0) mem1 st rfl rfl rfl trivial h_raw h_mem h_dr
       let mem' : Miri.Memory.MemoryState Miri.Memory.Provenance
           Miri.TreeBorrows.BorrowTree Unit :=
-        { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+        { mem1 with live := singletonLive ⟨.stack, after⟩ }
       let st1 := { st with machine := { st.machine with memory := mem' } }
       have h_val : Miri.Interpreter.ValidityVisitor.validatePlace
           (refValHooks rp.types) c 8
@@ -405,7 +405,7 @@ theorem copyReturn_ok (rp : RefProg) (c : Choice) (retTy : MirTy) (v : Val)
             h_raw h_mem h_dr
         let mem' : Miri.Memory.MemoryState Miri.Memory.Provenance
             Miri.TreeBorrows.BorrowTree Unit :=
-          { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+          { mem1 with live := singletonLive ⟨.stack, after⟩ }
         let st1 := { st with machine := { st.machine with memory := mem' } }
         have h_char : (Scalar.fromScalarInt (Prov := Miri.Memory.Provenance)
             (miriScalar .i32 (BitVec.ofNat 128 ch.toNat))).toChar = .ok ch := by
@@ -509,7 +509,7 @@ theorem copyReturn_uninit_ub (rp : RefProg) (c : Choice) (retTy : MirTy)
         mem1 st rfl rfl h_raw h_mem h_dr
     let mem' : Miri.Memory.MemoryState Miri.Memory.Provenance
         Miri.TreeBorrows.BorrowTree Unit :=
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, after⟩ }
     let st1 := { st with machine := { st.machine with memory := mem' } }
     let ⟨msg, h_vis⟩ := visit_mem_bool_uninit_ub rp.types c 7 initSess info
       mem1 after st1 h_res rfl h_asz h_rd
@@ -522,7 +522,7 @@ theorem copyReturn_uninit_ub (rp : RefProg) (c : Choice) (retTy : MirTy)
         mem1 st (by cases w <;> cases s <;> rfl) rfl h_raw h_mem h_dr
     let mem' : Miri.Memory.MemoryState Miri.Memory.Provenance
         Miri.TreeBorrows.BorrowTree Unit :=
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, after⟩ }
     let st1 := { st with machine := { st.machine with memory := mem' } }
     let ⟨msg, h_vis⟩ := visit_mem_int_uninit_ub rp.types c 7 initSess w s info
       mem1 after st1 h_res rfl h_asz h_rd
@@ -550,7 +550,7 @@ theorem copyReturn_uninit_ub (rp : RefProg) (c : Choice) (retTy : MirTy)
         mem1 st rfl h_lsz h_raw h_mem h_dr
     let mem' : Miri.Memory.MemoryState Miri.Memory.Provenance
         Miri.TreeBorrows.BorrowTree Unit :=
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, after⟩ }
     let st1 := { st with machine := { st.machine with memory := mem' } }
     let ⟨msg, h_vis⟩ := visit_mem_char_uninit_ub rp.types c 7 initSess info
       mem1 after st1 h_res rfl h_asz h_rd

@@ -163,7 +163,7 @@ private def bindEnvironmentMemory
         throw (.invalidProgram "errno active thread missing")
       let some token := thread.lastErrorLocation | return none
       let entries := state.machine.user.payload.payload.user.runtime.errnoPlaces.filter
-        (fun (entry : AllocId × MPlaceTy Provenance) => entry.1.value.toNat == token)
+        (fun (entry : AllocId × MPlaceTy Provenance) => entry.1.value == token)
       let some (_,place) := entries[0]? |
         throw (.invalidProgram "errno token has no typed pointer")
       unless entries.size == 1 && place.layout == u32Layout do
@@ -178,7 +178,7 @@ private def bindEnvironmentMemory
       let manager := state.machine.threads
       let some thread := manager.activeThread? |
         throw (.invalidProgram "errno active thread missing")
-      let thread := {thread with lastErrorLocation := some id.value.toNat}
+      let thread := {thread with lastErrorLocation := some id.value}
       let world := state.machine.user.payload.payload.user
       let world := {world with runtime := {world.runtime with errnoPlaces :=
         (world.runtime.errnoPlaces.filter
@@ -398,7 +398,7 @@ def environmentFromRuntime [DecidableEq MiriMemoryKind]
       throw (.invalidProgram "errno active thread missing")
     let some token := thread.lastErrorLocation | return none
     let entries := state.machine.user.payload.payload.user.runtime.errnoPlaces.filter
-      (fun (entry : AllocId × MPlaceTy Provenance) => entry.1.value.toNat == token)
+      (fun (entry : AllocId × MPlaceTy Provenance) => entry.1.value == token)
     let some (_,place) := entries[0]? |
       throw (.invalidProgram "errno token has no typed pointer")
     unless entries.size == 1 && place.layout == u32Layout do
@@ -413,7 +413,7 @@ def environmentFromRuntime [DecidableEq MiriMemoryKind]
     let manager := state.machine.threads
     let some thread := manager.activeThread? |
       throw (.invalidProgram "errno active thread missing")
-    let thread := {thread with lastErrorLocation := some id.value.toNat}
+    let thread := {thread with lastErrorLocation := some id.value}
     let world := state.machine.user.payload.payload.user
     let world := {world with runtime := {world.runtime with errnoPlaces :=
       (world.runtime.errnoPlaces.filter

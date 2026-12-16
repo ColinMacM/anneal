@@ -56,7 +56,7 @@ def visitErrno (roots : Roots) (manager : ThreadManager)
   let mut roots := roots
   for thread in manager.threads do
     if let some token := thread.lastErrorLocation then
-      let entries := storage.filter (fun entry => entry.1.value.toNat == token)
+      let entries := storage.filter (fun entry => entry.1.value == token)
       let some (_,place) := entries[0]? | throw (.invalidProgram "GC errno token has no typed place")
       if entries.size != 1 then throw (.invalidProgram "GC errno token ambiguous")
       roots ← roots.memPlace place.mplace
@@ -82,7 +82,7 @@ def visit (views : Views User Os R Payload H D O)
   -- registry slots from an already removed allocation's failing deallocation.
   let registry := views.extras user
   let registry := {registry with allocations := registry.allocations.filter fun entry =>
-    state.machine.memory.live.any (fun live => live.1 == entry.1)}
+    state.machine.memory.live.contains entry.1}
   roots ← roots.weakMemory registry
   let entry := views.entry user
   if let some place := entry.mainReturn then roots ← roots.memPlace place.mplace

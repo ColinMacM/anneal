@@ -190,7 +190,12 @@ fn verify_bundled_resources_rejects_io_dangling_symlinks_and_provenance_tampers(
     assert!(e_repo.code == 1 && e_repo.message.contains("empty provenance metadata"), "{e_repo}");
 
     pin_v["repository"] = orig_repo;
-    pin_v["patched_files"][0]["upstream_sha256"] = json!("not-hex");
+    pin_v["patched_files"] = json!([{
+        "path": "Miri/Interpreter/Call.lean",
+        "upstream_sha256": "not-hex",
+        "patched_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "rationale": "synthetic"
+    }]);
     fs::write(&pin_p, serde_json::to_vec(&pin_v).unwrap()).unwrap();
     let e_sha = verify_bundled_resources(&root).unwrap_err();
     assert!(e_sha.code == 1 && e_sha.message.contains("invalid patched_files"), "{e_sha}");

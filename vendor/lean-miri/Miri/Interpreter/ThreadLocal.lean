@@ -55,13 +55,13 @@ structure ThreadLocalQueries (P E H Params : Type) where
 cleanup protocol. A missing typed token is an obligation, never a dropped root. -/
 def ThreadLocalState.pointerForToken (state : ThreadLocalState P E H) (token : Nat) :
     Except ThreadLocalError (Pointer P) := do
-  let some entry := state.pointers.find? (fun entry => entry.runtimeId.value.toNat == token)
+  let some entry := state.pointers.find? (fun entry => entry.runtimeId.value == token)
     | throw (.missingPointerToken token)
   pure entry.pointer
 
 def ThreadLocalState.roots (state : ThreadLocalState P E H) : Except ThreadLocalError (Array (Pointer P)) := do
   state.manager.threadLocalAllocs.toArray.mapM fun entry => do
-    let some pointer := state.pointers.find? (fun pointer => pointer.runtimeId.value.toNat == entry.pointerToken)
+    let some pointer := state.pointers.find? (fun pointer => pointer.runtimeId.value == entry.pointerToken)
       | throw (.missingPointerToken entry.pointerToken)
     unless pointer.definition == entry.definitionToken && pointer.thread == entry.thread do
       throw .pointerIdentityMismatch
@@ -77,7 +77,7 @@ def getOrCreateThreadLocal [PointerProvenance P] (target : RuntimeTargetDataLayo
   let before ← EStateM.get
   let thread := before.manager.activeThread
   if let some cached := before.manager.threadLocalAllocs.find? (fun entry => entry.definitionToken == definition && entry.thread == thread) then
-    let some entry := before.pointers.find? (fun entry => entry.runtimeId.value.toNat == cached.pointerToken)
+    let some entry := before.pointers.find? (fun entry => entry.runtimeId.value == cached.pointerToken)
       | throw (.missingPointerToken cached.pointerToken)
     unless entry.definition == definition && entry.thread == thread do throw .pointerIdentityMismatch
     match before.pointerForToken cached.pointerToken with
@@ -114,7 +114,7 @@ def getOrCreateThreadLocal [PointerProvenance P] (target : RuntimeTargetDataLayo
   if after.manager.threadLocalAllocs.any (fun entry => entry.definitionToken == definition && entry.thread == thread) then
     throw .duplicateTlsEntry
   let manager := { after.manager with threadLocalAllocs :=
-    after.manager.threadLocalAllocs ++ [⟨definition, thread, id.value.toNat⟩] }
+    after.manager.threadLocalAllocs ++ [⟨definition, thread, id.value⟩] }
   EStateM.set { after with manager := manager, pointers := after.pointers.push ⟨definition, thread, id, pointer⟩ }
   pure pointer
 

@@ -1142,7 +1142,7 @@ theorem pushRaw_ref_eq (rp : RefProg)
           fnTag ctx.below.size dstLocalId dstTy retTarget?) with
         locOverride := some (.unwinding ⟨0⟩) }
     Miri.Interpreter.CallMachine.pushRaw (refLifecycle rp.types) false
-        { kind := .Item fnTag, args := List.toArray [] }
+        fnTag
         { identity := .ofCanonicalIndex fnTag, body := toMiriBody rp.types calleeRbody }
         (.frameLocal ctx.below.size dstLocalId none (refLocalLayoutForTy rp.types dstTy)
           (.ofAllocationToken 0))

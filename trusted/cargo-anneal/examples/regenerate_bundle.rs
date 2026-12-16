@@ -227,7 +227,7 @@ mod tests {
             if *source == "vendor/lean-miri/UPSTREAM_PIN.json" {
                 let sample_pin = r#"{
   "repository": "https://github.com/proofs-rs/lean-miri.git",
-  "commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+  "commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
   "upstream_lean_toolchain": "leanprover/lean4:v4.35.0",
   "build_lean_toolchain": "leanprover/lean4:v4.35.0",
   "patched_files": [

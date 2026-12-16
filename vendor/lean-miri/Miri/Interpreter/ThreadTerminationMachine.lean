@@ -37,7 +37,7 @@ def terminate (h : Hooks U C O X F A Aff Payload) (choice : C) (forExit : Bool) 
   ThreadStacks.installManager {manager with threadLocalAllocs := manager.threadLocalAllocs.filter fun entry => entry.thread != gone}
   updateData h fun data => {data with statics := data.statics.filter fun entry => entry.thread != gone}
   for entry in entries do
-    let some pointer := pointers.find? (fun pointer => pointer.runtimeId.value.toNat == entry.pointerToken) |
+    let some pointer := pointers.find? (fun pointer => pointer.runtimeId.value == entry.pointerToken) |
       throw (.invalidProgram "TLS allocation token has no canonical pointer")
     unless pointer.definition == entry.definitionToken && pointer.thread == gone do
       throw (.invalidProgram "TLS allocation pointer identity mismatch")

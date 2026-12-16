@@ -114,10 +114,10 @@ private theorem callHooks_localSpan_eq (rp : RefProg) (b : Miri.MIR.Body) (id : 
     refBaseCompilerHooks]
 
 private theorem callHooks_nonCapturingClosure_item (rp : RefProg) (c : Choice) (fnTag : Nat)
-    (gargs : Array Miri.MIR.GenericArg) (abi : Miri.ABI.FnAbi Miri.MIR.TyId)
+    (abi : Miri.ABI.FnAbi Miri.MIR.TyId)
     (st : Miri.Interpreter.MachineHooks.State Unit RefUser) :
     (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).nonCapturingClosure
-        c { kind := .Item fnTag, args := gargs } abi st =
+        c fnTag abi st =
       .ok false st := by
   dsimp only [Miri.Interpreter.ExecutionMachine.callHooks, refExecCfg,
     Miri.Interpreter.ExecutionMachine.withValidation, Miri.Interpreter.ExecutionCalls.make,
@@ -135,9 +135,9 @@ private theorem callHooks_findMirOrEvalFn_item (rp : RefProg) (c : Choice) (fnTa
     (st : Miri.Interpreter.MachineHooks.State Unit RefUser)
     (h_callee : refResolveCalleeBody rp fnTag = some (rbody, localTys)) :
     (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).findMirOrEvalFn
-        c { kind := .Item fnTag, args := Array.empty } abi args dest ret uw st =
+        c fnTag abi args dest ret uw st =
       .ok (some ({ identity := .ofCanonicalIndex fnTag, body := toMiriBody rp.types rbody },
-        { kind := .Item fnTag, args := Array.empty })) st := by
+        fnTag)) st := by
   dsimp only [Miri.Interpreter.ExecutionMachine.callHooks, refExecCfg,
     Miri.Interpreter.ExecutionMachine.withValidation, Miri.Interpreter.ExecutionCalls.make,
     Miri.Interpreter.CallDispatchMachine.findMirOrEvalFn, refExecutionConfig]
@@ -518,6 +518,11 @@ private def miriSetSpanMirror
     (span : Miri.MIR.SpanRef) : Miri.Interpreter.CallM S Unit :=
   EStateM.bind calls.getFrame fun frame =>
     calls.setFrame { frame with location := .unwinding span }
+
+private theorem eStateM_bind_assoc_fn {ε σ α β γ : Type} (m : EStateM ε σ α)
+    (f : α → EStateM ε σ β) (g : β → EStateM ε σ γ) :
+    EStateM.bind (EStateM.bind m f) g = EStateM.bind m (fun a => EStateM.bind (f a) g) :=
+  funext (fun st => eStateM_bind_assoc m f g st)
 
 private noncomputable def initFrameSimpleLoop
     {P S C E Other Extern FnABI ArgABI : Type}
@@ -1182,7 +1187,7 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
       .frameLocal ctx.below.size dst.localId none (refLocalLayoutForTy rp.types dstTy)
         (.ofAllocationToken 0)
     let act := Miri.Interpreter.Call.initStackFrame calls c
-      { kind := .Item fnTag, args := List.toArray [] } loadedBody calleeAbi argsArr false destRsp
+      fnTag loadedBody calleeAbi argsArr false destRsp
       (.goto target (toMiriUnwindAction unwind)) st
     match bDead, allSomeVals allPairs with
     | true, _ =>
@@ -1254,14 +1259,13 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
   have h_canu : calls.abiCanUnwind calleeAbi = false := by
     rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl,
       callHooks_abiCanUnwind_eq, h_abi_fields]
-  have h_rcl : calls.requiresCallerLocation { kind := .Item fnTag, args := List.toArray [] } st = .ok false st := by
+  have h_rcl : calls.requiresCallerLocation fnTag st = .ok false st := by
     rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
     exact callHooks_requiresCallerLocation_eq rp _ st
-  have h_fn_abi : calls.fnAbiOfInstance c { kind := .Item fnTag, args := List.toArray [] } (List.toArray []) st = .ok calleeAbi st := by
+  have h_fn_abi : calls.fnAbiOfInstance c fnTag (List.toArray []) st = .ok calleeAbi st := by
     rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl,
       callHooks_fnAbiOfInstance_eq]
     rw [show ((!(List.toArray [] : Array Miri.MIR.TyId).isEmpty) = false) from rfl, ite_false_eq]
-    dsimp only
     rw [h_callee_res]
     dsimp only
     rw [h_abi]
@@ -1269,7 +1273,7 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
     rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl,
       callHooks_sameConvention_eq, h_abi_fields]
     rfl
-  have h_feat : calls.checkTargetFeatures c { kind := .Item fnTag, args := List.toArray [] } st = .ok () st := by
+  have h_feat : calls.checkTargetFeatures c fnTag st = .ok () st := by
     rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
     exact callHooks_checkTargetFeatures_eq rp c _ st
   cases bDead with
@@ -1277,7 +1281,7 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
     dsimp only [act, Miri.Interpreter.Call.initStackFrame, bind, Bind.bind]
     rw [eStateM_bind_ok h_rcl, show (false != false) = false from rfl, ite_false_eq, ite_false_eq]
     dsimp only [pure, Pure.pure]
-    rw [eStateM_bind_pure, h_var, ite_false_eq, ite_false_eq, eStateM_bind_pure]
+    rw [eStateM_bind_pure]
     rw [eStateM_bind_ok h_fn_abi, h_conv, ite_true_eq]
     rw [h_var, show (false == false) = true from rfl, ite_true_eq]
     rw [show (false && _) = false from rfl, ite_false_eq]
@@ -1315,10 +1319,13 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
       rw [h_asv] at h_loop
       let ⟨err, st', h_l_err, h_fk⟩ := h_loop
       refine ⟨err, st', ?_, h_fk⟩
-      dsimp only [act, Miri.Interpreter.Call.initStackFrame, bind, Bind.bind]
+      dsimp only [act, Miri.Interpreter.Call.initStackFrame,
+        Miri.Interpreter.Call.initFrameArguments, Miri.Interpreter.Call.initFrameArgumentsBody,
+        Miri.Interpreter.Call.initFrameArgumentStep, Miri.Interpreter.Call.finishFrameInit,
+        bind, Bind.bind]
       rw [eStateM_bind_ok h_rcl, show (false != false) = false from rfl, ite_false_eq, ite_false_eq]
       dsimp only [pure, Pure.pure]
-      rw [eStateM_bind_pure, h_var, ite_false_eq, ite_false_eq, eStateM_bind_pure]
+      rw [eStateM_bind_pure]
       rw [eStateM_bind_ok h_fn_abi, h_conv, ite_true_eq]
       rw [h_var, show (false == false) = true from rfl, ite_true_eq]
       rw [show (false && _) = false from rfl, ite_false_eq]
@@ -1331,7 +1338,7 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
         blockIdx stmtIdx callerSlots callerCache' calleeBody fnTag dst.localId dstTy target mem ctrl cm
         h_cbdec rfl h_tr
       have h_push_c :
-          calls.pushRaw c { kind := .Item fnTag, args := List.toArray [] } loadedBody destRsp
+          calls.pushRaw c fnTag loadedBody destRsp
               (.goto target .Unreachable)
               (mkGenSimState rp ctx rbody blockIdx stmtIdx body.locals callerSlots callerCache' mem ctrl cm) =
             .ok () (mkGenSimState rp
@@ -1384,9 +1391,9 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
               location := Miri.Interpreter.FrameLocation.unwinding ⟨0⟩ } st2 = .ok () st2 :=
         h_sf
       rw [eStateM_bind_ok h_sf_eta]
-      have h_nc : calls.nonCapturingClosure c { kind := .Item fnTag, args := List.toArray [] } calleeAbi st2 = .ok false st2 := by
+      have h_nc : calls.nonCapturingClosure c fnTag calleeAbi st2 = .ok false st2 := by
         rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
-        exact callHooks_nonCapturingClosure_item rp c fnTag (List.toArray []) calleeAbi st2
+        exact callHooks_nonCapturingClosure_item rp c fnTag calleeAbi st2
       rw [eStateM_bind_ok h_nc, ite_false_eq]
       have h_abi_sz : calleeAbi.args.size = calleeBody.argumentCount := by
         rw [h_abi_fields]
@@ -1410,24 +1417,30 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
             EStateM.bind (calls.withRetagMode c .FnEntry bodyFn) cont st2 =
               EStateM.bind bodyFn cont st2 := fun _ _ => rfl
       rw [h_bind_retag]
-      simp only [h_spread_none, Bool.false_and,
-        show (∀ n : Nat, (none == some n) = false) from fun _ => rfl, ite_false_eq]
       rw [Std.Legacy.Range.forIn_eq_forIn_range']
       dsimp only [Std.Legacy.Range.start, Std.Legacy.Range.size, Std.Legacy.Range.step]
       rw [Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one, h_b_argc, eStateM_bind_assoc]
       dsimp only [initFrameSimpleLoop] at h_l_err
       exact eStateM_bind_forIn_congr_err
         (fun zeroIndex __s => by
-          dsimp only [calls, loadedBody]
+          dsimp only [calls, loadedBody, Miri.Interpreter.Call.initFrameArgumentStep,
+            Miri.Interpreter.Call.initOrdinaryArgument, bind, Bind.bind, pure, Pure.pure]
+          simp only [Bool.false_and,
+            show (toMiriBody rp.types calleeRbody).spreadArgument = none from rfl,
+            show (∀ n : Nat, (none == some n) = false) from fun _ => rfl, ite_false_eq]
           rw [show (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).abiArgs calleeAbi = calleeAbi.args from
             callHooks_abiArgs_eq rp calleeAbi]
-          cases argsArr[__s.fst]? <;> rfl)
+          cases argsArr[__s.fst]? <;>
+            (simp only [eStateM_bind_assoc_fn]; rfl))
         _ st2 h_l_err
     | some argVals =>
-      dsimp only [act, Miri.Interpreter.Call.initStackFrame, bind, Bind.bind]
+      dsimp only [act, Miri.Interpreter.Call.initStackFrame,
+        Miri.Interpreter.Call.initFrameArguments, Miri.Interpreter.Call.initFrameArgumentsBody,
+        Miri.Interpreter.Call.initFrameArgumentStep, Miri.Interpreter.Call.finishFrameInit,
+        bind, Bind.bind]
       rw [eStateM_bind_ok h_rcl, show (false != false) = false from rfl, ite_false_eq, ite_false_eq]
       dsimp only [pure, Pure.pure]
-      rw [eStateM_bind_pure, h_var, ite_false_eq, ite_false_eq, eStateM_bind_pure]
+      rw [eStateM_bind_pure]
       rw [eStateM_bind_ok h_fn_abi, h_conv, ite_true_eq]
       rw [h_var, show (false == false) = true from rfl, ite_true_eq]
       rw [show (false && _) = false from rfl, ite_false_eq]
@@ -1440,7 +1453,7 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
         blockIdx stmtIdx callerSlots callerCache' calleeBody fnTag dst.localId dstTy target mem ctrl cm
         h_cbdec rfl h_tr
       have h_push_c :
-          calls.pushRaw c { kind := .Item fnTag, args := List.toArray [] } loadedBody destRsp
+          calls.pushRaw c fnTag loadedBody destRsp
               (.goto target .Unreachable)
               (mkGenSimState rp ctx rbody blockIdx stmtIdx body.locals callerSlots callerCache' mem ctrl cm) =
             .ok () (mkGenSimState rp
@@ -1499,9 +1512,9 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
               location := Miri.Interpreter.FrameLocation.unwinding ⟨0⟩ } st2 = .ok () st2 :=
         h_sf
       rw [eStateM_bind_ok h_sf_eta]
-      have h_nc : calls.nonCapturingClosure c { kind := .Item fnTag, args := List.toArray [] } calleeAbi st2 = .ok false st2 := by
+      have h_nc : calls.nonCapturingClosure c fnTag calleeAbi st2 = .ok false st2 := by
         rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
-        exact callHooks_nonCapturingClosure_item rp c fnTag (List.toArray []) calleeAbi st2
+        exact callHooks_nonCapturingClosure_item rp c fnTag calleeAbi st2
       rw [eStateM_bind_ok h_nc, ite_false_eq]
       have h_abi_sz : calleeAbi.args.size = calleeBody.argumentCount := by
         rw [h_abi_fields]
@@ -1541,8 +1554,6 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
             EStateM.bind (calls.withRetagMode c .FnEntry bodyFn) cont st2 =
               EStateM.bind bodyFn cont st2 := fun _ _ => rfl
       rw [h_bind_retag]
-      simp only [h_spread_none, Bool.false_and,
-        show (∀ n : Nat, (none == some n) = false) from fun _ => rfl, ite_false_eq]
       rw [h_asv] at h_loop
       let ⟨slots', cache', h_inv', h_c'_len, h_pt', h_loop_ok⟩ := h_loop
       dsimp only [initFrameSimpleLoop] at h_loop_ok
@@ -1551,10 +1562,15 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
       rw [Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one, h_b_argc, eStateM_bind_assoc]
       rw [eStateM_bind_forIn_congr_ok
         (fun zeroIndex __s => by
-          dsimp only [calls, loadedBody]
+          dsimp only [calls, loadedBody, Miri.Interpreter.Call.initFrameArgumentStep,
+            Miri.Interpreter.Call.initOrdinaryArgument, bind, Bind.bind, pure, Pure.pure]
+          simp only [Bool.false_and,
+            show (toMiriBody rp.types calleeRbody).spreadArgument = none from rfl,
+            show (∀ n : Nat, (none == some n) = false) from fun _ => rfl, ite_false_eq]
           rw [show (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).abiArgs calleeAbi = calleeAbi.args from
             callHooks_abiArgs_eq rp calleeAbi]
-          cases argsArr[__s.fst]? <;> rfl)
+          cases argsArr[__s.fst]? <;>
+            (simp only [eStateM_bind_assoc_fn]; rfl))
         _ st2 h_loop_ok]
       dsimp only
       rw [eStateM_bind_pure]
@@ -1662,7 +1678,7 @@ private theorem initStackFrame_ref_eq (rp : RefProg) (c : Choice)
       change EStateM.bind (miriSetSpanMirror calls { id := 0 }) _ st3 = _
       rw [eStateM_bind_ok (h_set_sp { id := 0 }), eStateM_bind_ok h_ret_cmp, ite_true_eq]
       change EStateM.bind (miriSetSpanMirror calls { id := 0 }) _ st3 = _
-      rw [eStateM_bind_ok (h_set_sp { id := 0 }), eStateM_bind_pure]
+      rw [eStateM_bind_ok (h_set_sp { id := 0 }), ite_false_eq, eStateM_bind_pure]
       rw [h_req_cnt]
       change EStateM.bind (miriRequireMirror true "mismatch between callee ABI and callee body arguments") _ st3 = _
       rw [show (miriRequireMirror true "mismatch between callee ABI and callee body arguments" :
@@ -1708,7 +1724,7 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
       .frameLocal ctx.below.size dst.localId none (refLocalLayoutForTy rp.types dstTy)
         (.ofAllocationToken 0)
     let req : Miri.Interpreter.CallRequest Miri.Memory.Provenance Unit Unit (Miri.ABI.FnAbi Miri.MIR.TyId) := {
-      callee := .Instance { kind := .Item fnTag, args := List.toArray [] }
+      callee := .Instance fnTag
       callerAbi := ()
       callerFnAbi := some calleeAbi
       args := argsArr
@@ -1761,11 +1777,13 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
   have h_canu : calls.abiCanUnwind calleeAbi = false := by
     rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl,
       callHooks_abiCanUnwind_eq, h_abi_canu]
-  have h_is_for : calls.isForeignItem { kind := .Item fnTag, args := List.toArray [] } st = .ok false st :=
+  have h_is_for : calls.isForeignItem fnTag st = .ok false st :=
     callHooks_isForeignItem_eq rp _ st
-  have h_found : calls.findMirOrEvalFn c { kind := .Item fnTag, args := List.toArray [] } calleeAbi argsArr destRsp target .Unreachable st =
+  have h_ik : calls.instanceKind fnTag st = .ok (.Item fnTag) st :=
+    callHooks_instanceKind_eq rp fnTag st
+  have h_found : calls.findMirOrEvalFn c fnTag calleeAbi argsArr destRsp target .Unreachable st =
       .ok (some ({ identity := .ofCanonicalIndex fnTag, body := toMiriBody rp.types calleeRbody },
-        { kind := .Item fnTag, args := List.toArray [] })) st := by
+        fnTag)) st := by
     rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
     exact callHooks_findMirOrEvalFn_item rp c fnTag calleeAbi argsArr destRsp target .Unreachable
       calleeRbody calleeBody.locals st h_callee_res
@@ -1782,23 +1800,23 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
         EStateM.bind
             (miriCleanupMirror calls c (List.toArray [])
               (EStateM.bind
-                (calls.findMirOrEvalFn c { kind := .Item fnTag, args := List.toArray [] } calleeAbi argsArr destRsp target
+                (calls.findMirOrEvalFn c fnTag calleeAbi argsArr destRsp target
                   .Unreachable)
                 k))
             cont st =
           EStateM.bind
             (k (some ({ identity := .ofCanonicalIndex fnTag, body := toMiriBody rp.types calleeRbody },
-              { kind := .Item fnTag, args := List.toArray [] })))
+              fnTag)))
             cont st := by
     intro γ k cont
     have h_inner :
         miriCleanupMirror calls c (List.toArray [])
           (EStateM.bind
-            (calls.findMirOrEvalFn c { kind := .Item fnTag, args := List.toArray [] } calleeAbi argsArr destRsp target
+            (calls.findMirOrEvalFn c fnTag calleeAbi argsArr destRsp target
               .Unreachable)
             k) st =
           k (some ({ identity := .ofCanonicalIndex fnTag, body := toMiriBody rp.types calleeRbody },
-            { kind := .Item fnTag, args := List.toArray [] })) st := by
+            fnTag)) st := by
       rw [miriCleanupMirror_empty, eStateM_bind_ok h_found]
     dsimp only [EStateM.bind]
     rw [h_inner]
@@ -1806,7 +1824,7 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
   have h_ct1 :
       (miriCleanupMirror calls c (List.toArray [])
         (if calls.deinitMovedPlace then
-          EStateM.bind (calls.isForeignItem { kind := .Item fnTag, args := List.toArray [] }) fun b =>
+          EStateM.bind (calls.isForeignItem fnTag) fun b =>
             if b then Miri.Interpreter.Call.materializeAndDeinitArgs calls c argsArr
             else pure (argsArr, List.toArray [])
         else pure (argsArr, List.toArray []))) st = .ok (argsArr, List.toArray []) st := by
@@ -1823,10 +1841,13 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
       Nat.brecOn, Miri.Interpreter.Call.initFnCallStep, bind, Bind.bind, pure, Pure.pure]
     rw [show ((some calleeAbi).any fun abi => !calls.abiCanUnwind abi) = true from by
       dsimp only [Option.any]; rw [h_canu]; rfl, ite_true_eq]
+    rw [eStateM_bind_assoc, Miri.Interpreter.Call.cleanupTempArgsOnError_empty calls c (List.toArray []) rfl,
+      eStateM_bind_ok h_ik]
+    dsimp only
     rw [eStateM_bind_assoc, eStateM_bind_pure, eStateM_bind_assoc]
     change EStateM.bind (miriCleanupMirror calls c (List.toArray [])
       (if calls.deinitMovedPlace then
-        EStateM.bind (calls.isForeignItem { kind := .Item fnTag, args := List.toArray [] }) fun b =>
+        EStateM.bind (calls.isForeignItem fnTag) fun b =>
           if b then Miri.Interpreter.Call.materializeAndDeinitArgs calls c argsArr
           else pure (argsArr, List.toArray [])
       else pure (argsArr, List.toArray []))) _ _ = _
@@ -1835,12 +1856,12 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
     dsimp only
     rw [eStateM_bind_assoc]
     change EStateM.bind (miriCleanupMirror calls c (List.toArray [])
-      (EStateM.bind (calls.findMirOrEvalFn c { kind := .Item fnTag, args := List.toArray [] }
+      (EStateM.bind (calls.findMirOrEvalFn c fnTag
         calleeAbi argsArr destRsp target .Unreachable) _)) _ _ = _
     rw [h_cleanup_bind_found]
     dsimp only
     rw [h_rc, show (false && !argsArr.isEmpty) = false from rfl, ite_false_eq]
-    change EStateM.bind (Miri.Interpreter.Call.initStackFrame calls c { kind := .Item fnTag, args := List.toArray [] }
+    change EStateM.bind (Miri.Interpreter.Call.initStackFrame calls c fnTag
       ({ identity := .ofCanonicalIndex fnTag, body := toMiriBody rp.types calleeRbody } : Miri.Interpreter.LoadedBody)
       calleeAbi argsArr false destRsp (.goto target (toMiriUnwindAction .unreachable))) _ _ = _
     rw [eStateM_bind_err h_isf_err]
@@ -1855,10 +1876,13 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
         Nat.brecOn, Miri.Interpreter.Call.initFnCallStep, bind, Bind.bind, pure, Pure.pure]
       rw [show ((some calleeAbi).any fun abi => !calls.abiCanUnwind abi) = true from by
         dsimp only [Option.any]; rw [h_canu]; rfl, ite_true_eq]
+      rw [eStateM_bind_assoc, Miri.Interpreter.Call.cleanupTempArgsOnError_empty calls c (List.toArray []) rfl,
+        eStateM_bind_ok h_ik]
+      dsimp only
       rw [eStateM_bind_assoc, eStateM_bind_pure, eStateM_bind_assoc]
       change EStateM.bind (miriCleanupMirror calls c (List.toArray [])
         (if calls.deinitMovedPlace then
-          EStateM.bind (calls.isForeignItem { kind := .Item fnTag, args := List.toArray [] }) fun b =>
+          EStateM.bind (calls.isForeignItem fnTag) fun b =>
             if b then Miri.Interpreter.Call.materializeAndDeinitArgs calls c argsArr
             else pure (argsArr, List.toArray [])
         else pure (argsArr, List.toArray []))) _ _ = _
@@ -1867,12 +1891,12 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
       dsimp only
       rw [eStateM_bind_assoc]
       change EStateM.bind (miriCleanupMirror calls c (List.toArray [])
-        (EStateM.bind (calls.findMirOrEvalFn c { kind := .Item fnTag, args := List.toArray [] }
+        (EStateM.bind (calls.findMirOrEvalFn c fnTag
           calleeAbi argsArr destRsp target .Unreachable) _)) _ _ = _
       rw [h_cleanup_bind_found]
       dsimp only
       rw [h_rc, show (false && !argsArr.isEmpty) = false from rfl, ite_false_eq]
-      change EStateM.bind (Miri.Interpreter.Call.initStackFrame calls c { kind := .Item fnTag, args := List.toArray [] }
+      change EStateM.bind (Miri.Interpreter.Call.initStackFrame calls c fnTag
         ({ identity := .ofCanonicalIndex fnTag, body := toMiriBody rp.types calleeRbody } : Miri.Interpreter.LoadedBody)
         calleeAbi argsArr false destRsp (.goto target (toMiriUnwindAction .unreachable))) _ _ = _
       rw [eStateM_bind_err h_isf_err]
@@ -1883,10 +1907,13 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
         Nat.brecOn, Miri.Interpreter.Call.initFnCallStep, bind, Bind.bind, pure, Pure.pure]
       rw [show ((some calleeAbi).any fun abi => !calls.abiCanUnwind abi) = true from by
         dsimp only [Option.any]; rw [h_canu]; rfl, ite_true_eq]
+      rw [eStateM_bind_assoc, Miri.Interpreter.Call.cleanupTempArgsOnError_empty calls c (List.toArray []) rfl,
+        eStateM_bind_ok h_ik]
+      dsimp only
       rw [eStateM_bind_assoc, eStateM_bind_pure, eStateM_bind_assoc]
       change EStateM.bind (miriCleanupMirror calls c (List.toArray [])
         (if calls.deinitMovedPlace then
-          EStateM.bind (calls.isForeignItem { kind := .Item fnTag, args := List.toArray [] }) fun b =>
+          EStateM.bind (calls.isForeignItem fnTag) fun b =>
             if b then Miri.Interpreter.Call.materializeAndDeinitArgs calls c argsArr
             else pure (argsArr, List.toArray [])
         else pure (argsArr, List.toArray []))) _ _ = _
@@ -1895,12 +1922,12 @@ private theorem initFnCall_ref_eq (rp : RefProg) (c : Choice)
       dsimp only
       rw [eStateM_bind_assoc]
       change EStateM.bind (miriCleanupMirror calls c (List.toArray [])
-        (EStateM.bind (calls.findMirOrEvalFn c { kind := .Item fnTag, args := List.toArray [] }
+        (EStateM.bind (calls.findMirOrEvalFn c fnTag
           calleeAbi argsArr destRsp target .Unreachable) _)) _ _ = _
       rw [h_cleanup_bind_found]
       dsimp only
       rw [h_rc, show (false && !argsArr.isEmpty) = false from rfl, ite_false_eq]
-      change EStateM.bind (Miri.Interpreter.Call.initStackFrame calls c { kind := .Item fnTag, args := List.toArray [] }
+      change EStateM.bind (Miri.Interpreter.Call.initStackFrame calls c fnTag
         ({ identity := .ofCanonicalIndex fnTag, body := toMiriBody rp.types calleeRbody } : Miri.Interpreter.LoadedBody)
         calleeAbi argsArr false destRsp (.goto target (toMiriUnwindAction .unreachable))) _ _ = _
       rw [eStateM_bind_ok h_isf]
@@ -2034,7 +2061,7 @@ private theorem callTerminator_common_ref_eq (rp : RefProg) (c : Choice)
     (h_csupp : calleeBody.locals.all isSupportedScalarOrUnitTy = true) :
     let st := mkGenSimState rp ctx rbody f.blockIdx f.stmtIdx body.locals f.locals callerCache mem ctrl cm
     let funcOp : Miri.MIR.Operand :=
-      .Constant ⟨⟨0⟩, none, .Val .ZeroSized (fnTyBase rp.types + calleeFnTag)⟩
+      .Constant ⟨⟨1⟩, none, .Val .ZeroSized (fnTyBase rp.types + calleeFnTag)⟩
     let miriTerm : Miri.MIR.Terminator := {
       sourceInfo := ⟨⟨0⟩, 0⟩
       kind := .Call funcOp ⟨rargs.map (toMiriSpannedOperand rp.types)⟩ (toMiriPlace rdst) target
@@ -2218,16 +2245,17 @@ private theorem callTerminator_common_ref_eq (rp : RefProg) (c : Choice)
                 tempAllocs := evaluated.tempAllocs
               })
               fun _ =>
-                if target.isSome = true then
-                  EStateM.bind calls.frameIndex fun __do_lift =>
-                    if (__do_lift == ctx.below.size) = true then
-                      EStateM.bind calls.getFrame fun __do_lift =>
-                        if (__do_lift.location == (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx
-                            body.locals f.locals callerCache).location) = true then
-                          throw (Miri.Interpreter.StepError.invalidProgram "evaluating this call made no progress")
-                        else pure ()
-                    else pure ()
-                else pure ())
+                EStateM.bind calls.stackIsEmpty fun __do_lift =>
+                  if __do_lift = true then pure ()
+                  else
+                    EStateM.bind calls.frameIndex fun __do_lift =>
+                      if (__do_lift == ctx.below.size) = true then
+                        EStateM.bind calls.getFrame fun __do_lift =>
+                          if (__do_lift.location == (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx
+                              body.locals f.locals callerCache).location) = true then
+                            throw (Miri.Interpreter.StepError.invalidProgram "evaluating this call made no progress")
+                          else pure ()
+                      else pure ())
           (mkGenSimState rp ctx rbody f.blockIdx f.stmtIdx body.locals f.locals cache1 mem ctrl cm) := by
     dsimp only [Miri.Interpreter.Call.evalCallTerminator, miriTerm, bind, Bind.bind]
     rw [eStateM_bind_ok h_fi0, eStateM_bind_ok h_gf0]
@@ -2325,16 +2353,17 @@ private theorem callTerminator_common_ref_eq (rp : RefProg) (c : Choice)
           dsimp only
           rw [eStateM_bind_ok h_ifc]
           have h_prog_ok :
-              (if target.isSome = true then
-                EStateM.bind calls.frameIndex fun __do_lift =>
-                  if (__do_lift == ctx.below.size) = true then
-                    EStateM.bind calls.getFrame fun __do_lift =>
-                      if (__do_lift.location == (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx
-                          body.locals f.locals callerCache).location) = true then
-                        throw (Miri.Interpreter.StepError.invalidProgram "evaluating this call made no progress")
-                      else pure ()
-                  else pure ()
-              else pure ())
+              (EStateM.bind calls.stackIsEmpty fun __do_lift =>
+                if __do_lift = true then pure ()
+                else
+                  EStateM.bind calls.frameIndex fun __do_lift =>
+                    if (__do_lift == ctx.below.size) = true then
+                      EStateM.bind calls.getFrame fun __do_lift =>
+                        if (__do_lift.location == (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx
+                            body.locals f.locals callerCache).location) = true then
+                          throw (Miri.Interpreter.StepError.invalidProgram "evaluating this call made no progress")
+                        else pure ()
+                    else pure ())
               (mkGenSimState rp
                 (SimFrameCtx.call rp.types (ctx.below.push
                     (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx body.locals callerLocals' cache'))
@@ -2347,28 +2376,47 @@ private theorem callTerminator_common_ref_eq (rp : RefProg) (c : Choice)
                   (some (ctx.below.size + 1)) calleeFnTag ctx.below.size dst.localId dstTy target)
                 calleeRbody 0 0 calleeBody.locals (initLocalsLoop calleeBody argVals 0 calleeBody.locals)
                 (calleeInitCacheLoop calleeBody.argumentCount 0 calleeBody.locals) mem ctrl cm) := by
-            cases h_tg : target.isSome with
-            | false => rw [ite_false_eq]; rfl
-            | true =>
-              rw [ite_true_eq]
-              dsimp only [bind, Bind.bind, pure, Pure.pure]
-              have h_fi1 := callHooks_frameIndex_ok rp
-                (SimFrameCtx.call rp.types (ctx.below.push
+            have h_se :
+                calls.stackIsEmpty
+                  (mkGenSimState rp
+                    (SimFrameCtx.call rp.types (ctx.below.push
+                        (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx body.locals callerLocals' cache'))
+                      (some (ctx.below.size + 1)) calleeFnTag ctx.below.size dst.localId dstTy target)
+                    calleeRbody 0 0 calleeBody.locals (initLocalsLoop calleeBody argVals 0 calleeBody.locals)
+                    (calleeInitCacheLoop calleeBody.argumentCount 0 calleeBody.locals) mem ctrl cm) =
+                .ok false
+                  (mkGenSimState rp
+                    (SimFrameCtx.call rp.types (ctx.below.push
+                        (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx body.locals callerLocals' cache'))
+                      (some (ctx.below.size + 1)) calleeFnTag ctx.below.size dst.localId dstTy target)
+                    calleeRbody 0 0 calleeBody.locals (initLocalsLoop calleeBody argVals 0 calleeBody.locals)
+                    (calleeInitCacheLoop calleeBody.argumentCount 0 calleeBody.locals) mem ctrl cm) := by
+              dsimp only [calls, Miri.Interpreter.ExecutionMachine.callHooks, refExecCfg,
+                Miri.Interpreter.ExecutionMachine.withValidation, Miri.Interpreter.ExecutionCalls.make,
+                mkGenSimState, mkRefMiriStackState, bind, Bind.bind, EStateM.bind,
+                get, getThe, MonadStateOf.get, EStateM.get, pure, Pure.pure, EStateM.pure,
+                Array.isEmpty]
+              rw [Array.size_push]
+              rfl
+            rw [eStateM_bind_ok h_se, ite_false_eq]
+            dsimp only [bind, Bind.bind, pure, Pure.pure]
+            have h_fi1 := callHooks_frameIndex_ok rp
+              (SimFrameCtx.call rp.types (ctx.below.push
+                  (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx body.locals callerLocals' cache'))
+                (some (ctx.below.size + 1)) calleeFnTag ctx.below.size dst.localId dstTy target)
+              calleeRbody 0 0 calleeBody.locals (initLocalsLoop calleeBody argVals 0 calleeBody.locals)
+              (calleeInitCacheLoop calleeBody.argumentCount 0 calleeBody.locals) mem ctrl cm
+            dsimp only [calls]
+            rw [eStateM_bind_ok h_fi1]
+            have h_sz_ne :
+                ((SimFrameCtx.call rp.types (ctx.below.push
                     (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx body.locals callerLocals' cache'))
-                  (some (ctx.below.size + 1)) calleeFnTag ctx.below.size dst.localId dstTy target)
-                calleeRbody 0 0 calleeBody.locals (initLocalsLoop calleeBody argVals 0 calleeBody.locals)
-                (calleeInitCacheLoop calleeBody.argumentCount 0 calleeBody.locals) mem ctrl cm
-              dsimp only [calls]
-              rw [eStateM_bind_ok h_fi1]
-              have h_sz_ne :
-                  ((SimFrameCtx.call rp.types (ctx.below.push
-                      (mkGenSimFrame rp ctx rbody f.blockIdx f.stmtIdx body.locals callerLocals' cache'))
-                    (some (ctx.below.size + 1)) calleeFnTag ctx.below.size dst.localId dstTy target).below.size ==
-                    ctx.below.size) = false := by
-                dsimp only [SimFrameCtx.call]
-                rw [Array.size_push]
-                exact beq_false_of_ne (Nat.ne_of_gt (Nat.lt_succ_self _))
-              exact congrFun (by rw [h_sz_ne, ite_false_eq] : _ = EStateM.pure ()) _
+                  (some (ctx.below.size + 1)) calleeFnTag ctx.below.size dst.localId dstTy target).below.size ==
+                  ctx.below.size) = false := by
+              dsimp only [SimFrameCtx.call]
+              rw [Array.size_push]
+              exact beq_false_of_ne (Nat.ne_of_gt (Nat.lt_succ_self _))
+            exact congrFun (by rw [h_sz_ne, ite_false_eq] : _ = EStateM.pure ()) _
           rw [h_prog_ok]
           dsimp only
           have h_cf_sz :

@@ -17,15 +17,15 @@ unvendored build and toolchain dependencies fetched at build time.
 ### `vendor/lean-miri/` (`lean-miri`)
 
 - **Upstream repository:** `https://github.com/proofs-rs/lean-miri.git`
-- **Pinned upstream commit:** `c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a`
+- **Pinned upstream commit:** `dfb4ee6dc73190eb2e9f228e69327d1da77af9bd`
 - **Original author / contributors:** Yuichi Nishiwaki and the `lean-miri`
   contributors
 - **License:** Dual-licensed under Apache License, Version 2.0
   ([`vendor/lean-miri/LICENSE-APACHE`](vendor/lean-miri/LICENSE-APACHE)) or MIT
   License ([`vendor/lean-miri/LICENSE-MIT`](vendor/lean-miri/LICENSE-MIT)), at
   your option
-- **Modifications and pin integrity:** 13 local compatibility and
-  audit-support patches are recorded alongside SHA-256 digests in
+- **Modifications and pin integrity:** 0 local patches (verbatim upstream
+  snapshot; `patched_files` is empty) are recorded alongside SHA-256 digests in
   [`vendor/lean-miri/UPSTREAM_PIN.json`](vendor/lean-miri/UPSTREAM_PIN.json).
   `anneal-audit` cryptographically verifies the contents of `vendor/lean-miri/`
   against `UPSTREAM_PIN.json`, so upstream license files and source layout

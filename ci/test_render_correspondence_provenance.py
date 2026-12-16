@@ -100,7 +100,7 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
         self.assertEqual(len(data["correspondence_adapters"]), 7)
         self.assertEqual(len(data["correspondence_proofs"]), 55)
         self.assertEqual(len(data["trusted_lean"]), 38)
-        self.assertEqual(len(data["patched_files"]), 13)
+        self.assertEqual(len(data["patched_files"]), 0)
         mr = data["minirust_upstream"]
         self.assertEqual(
             list(mr.keys()),
@@ -214,7 +214,12 @@ class RenderCorrespondenceProvenanceTests(unittest.TestCase):
                     anneal_root=root,
                 )
             bad_pin = json.loads(orig_pin)
-            bad_pin["patched_files"][0]["path"] = 123
+            bad_pin["patched_files"] = [{
+                "path": 123,
+                "upstream_sha256": "0" * 64,
+                "patched_sha256": "1" * 64,
+                "rationale": "synthetic",
+            }]
             pin_path.write_text(json.dumps(bad_pin), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "malformed patched_files"):
                 render_provenance_json(

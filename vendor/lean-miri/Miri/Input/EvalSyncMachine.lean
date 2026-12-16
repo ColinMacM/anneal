@@ -53,7 +53,7 @@ def errors (u32Layout : LocalLayout)
       let s ← get
       let some thread := s.machine.threads.activeThread? | throw (.invalidProgram "errno active thread missing")
       let some token := thread.lastErrorLocation | return none
-      let entries := s.machine.user.payload.payload.user.runtime.errnoPlaces.filter (fun e => e.1.value.toNat == token)
+      let entries := s.machine.user.payload.payload.user.runtime.errnoPlaces.filter (fun e => e.1.value == token)
       let some (_,place) := entries[0]? | throw (.invalidProgram "errno token has no typed pointer")
       unless entries.size == 1 && place.layout == u32Layout do throw (.invalidProgram "errno pointer metadata mismatch")
       pure (some place)
@@ -63,7 +63,7 @@ def errors (u32Layout : LocalLayout)
       let s ← get
       let manager := s.machine.threads
       let some thread := manager.activeThread? | throw (.invalidProgram "errno active thread missing")
-      let thread := {thread with lastErrorLocation := some id.value.toNat}
+      let thread := {thread with lastErrorLocation := some id.value}
       let w := s.machine.user.payload.payload.user
       let w := {w with runtime := {w.runtime with errnoPlaces :=
         (w.runtime.errnoPlaces.filter fun (e : AllocId × MPlaceTy Provenance) => e.1 != id).push (id,place)}}

@@ -282,7 +282,7 @@ noncomputable def mkGenSimFrame (rp : RefProg) (ctx : SimFrameCtx)
       Miri.Interpreter.LocalLayout Miri.Interpreter.MachineHooks.FrameExtra := {
   body := toMiriBody rp.types rbody
   bodyIdentity := Miri.Interpreter.BodyIdentity.ofCanonicalIndex ctx.fnTag
-  functionInstance := { kind := .Item ctx.fnTag, args := Array.empty }
+  functionInstance := ctx.fnTag
   extra := {
     borrowTracker := none
     catchUnwind := none
@@ -824,7 +824,7 @@ theorem mkGenSimFrame_replaceLocalValue_some (rp : RefProg) (ctx : SimFrameCtx)
   change Except.ok ({
     body := toMiriBody rp.types rbody,
     bodyIdentity := Miri.Interpreter.BodyIdentity.ofCanonicalIndex ctx.fnTag,
-    functionInstance := { kind := .Item ctx.fnTag, args := Array.empty },
+    functionInstance := ctx.fnTag,
     extra := { borrowTracker := none, catchUnwind := none, userRelevance := 255, dataRace := none },
     returnContinuation := ctx.retCont,
     returnPlace := ctx.retPlace,
@@ -911,7 +911,7 @@ theorem mkGenSimFrame_getOrCacheLocalLayout_some (rp : RefProg) (ctx : SimFrameC
         Miri.Interpreter.LocalLayout Miri.Interpreter.MachineHooks.FrameExtra := {
       body := toMiriBody rp.types rbody,
       bodyIdentity := Miri.Interpreter.BodyIdentity.ofCanonicalIndex ctx.fnTag,
-      functionInstance := { kind := .Item ctx.fnTag, args := Array.empty },
+      functionInstance := ctx.fnTag,
       extra := { borrowTracker := none, catchUnwind := none, userRelevance := 255, dataRace := none },
       returnContinuation := ctx.retCont,
       returnPlace := ctx.retPlace,

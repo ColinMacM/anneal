@@ -101,10 +101,11 @@ theorem V2_C3_selfPtrMetadata_lockstep :
   let mem0 : RefMiriMem :=
     ({ (Miri.Memory.MemoryState.empty : RefMiriMem) with
         nextAllocId := 3
-        live := Array.mk [(alloc2IdV2, ⟨.machine (), ma2⟩),
-                  (retAllocIdV2, ⟨.stack, rawRet.withExtra
-                    (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
-                      Miri.ABI.Size.ZERO)⟩)] }).setIssuedIds
+        live := ((Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+          alloc2IdV2 ⟨.machine (), ma2⟩).insert
+          retAllocIdV2 ⟨.stack, rawRet.withExtra
+            (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
+              Miri.ABI.Size.ZERO)⟩ }).setIssuedIds
       (Array.mk [alloc2IdV2, retAllocIdV2])
   let unitLay := refLocalLayoutForTyV2 rp.types .unit
   let ptrLay := refLocalLayoutForTyV2 rp.types (.rawPtr .mut .unit)
@@ -121,7 +122,8 @@ theorem V2_C3_selfPtrMetadata_lockstep :
       refInsertCallerAllocsV2 (Miri.Memory.MemoryState.empty : RefMiriMem)
           Array.empty callerMemV2_C3.allocations =
         .ok ({ (Miri.Memory.MemoryState.empty : RefMiriMem) with
-          live := Array.mk [(alloc2IdV2, ⟨.machine (), ma2⟩)] },
+          live := (Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+            alloc2IdV2 ⟨.machine (), ma2⟩ },
           Array.mk [alloc2IdV2]) := by
     rw [show callerMemV2_C3.allocations = [alloc2] from rfl]
     dsimp only [refInsertCallerAllocsV2]
@@ -168,8 +170,8 @@ theorem V2_C3_selfPtrMetadata_lockstep :
       (refExecutionConfigV2 rp) refLimitsV2 0 m0 = (mkAt 1, .ok true) := by
     have h_ev : rvh.evalPlace 0 ⟨1, Array.mk [.Deref]⟩ true m0 =
         .ok a2Place m0 := rfl
-    have h_op : rvh.evalOperandAt 0
-        (Miri.Interpreter.OperandPath.rvalue "operand") (.Move ⟨1, Array.empty⟩)
+    have h_op : rvh.evalOperand 0
+        (.Move ⟨1, Array.empty⟩)
         none m0 = .ok ⟨.immediate ptrImm, ptrLay⟩ (mkAt 0) := rfl
     have h_ri : rvh.readImmediate 0 ⟨.immediate ptrImm, ptrLay⟩ (mkAt 0) =
         .ok ⟨ptrImm, ptrLay⟩ (mkAt 0) := rfl
@@ -214,8 +216,7 @@ theorem V2_C3_selfPtrMetadata_lockstep :
       ⟨.local 0 0 none (frameAt 1).localsIdentity, unitLay⟩
     have h_ev : rvh.evalPlace 0 ⟨0, Array.empty⟩ true (mkAt 1) =
         .ok dest (mkAt 1) := rfl
-    have h_op : rvh.evalOperandAt 0
-        (Miri.Interpreter.OperandPath.rvalue "operand")
+    have h_op : rvh.evalOperand 0
         (toMiriOperandV2 rp.types
           (.constant ⟨tyIdFor rp.types .unit, .zeroSized⟩))
         (some unitLay) (mkAt 1) =
@@ -292,11 +293,11 @@ theorem V2_C3_selfPtrMetadata_lockstep :
       mem0 mem0 rfl rfl rfl rfl rfl rfl rfl h_retOp h_clean h_copy
     exact execStep_term_ok rp (mkAt 2) stMid stEnd (frameAt 2) 0 2 block
       rfl rfl rfl rfl rfl h_bt h_rf
-  have h_find2 : mem0.live.find? (fun e => e.1 == alloc2IdV2) =
-      some (alloc2IdV2, ⟨.machine (), ma2⟩) := by
-    dsimp only [mem0]
-    rw [← Array.find?_toList]
-    rfl
+  have h_find2 : mem0.live[alloc2IdV2]? = some ⟨.machine (), ma2⟩ := by
+    dsimp only [mem0, Miri.Memory.MemoryState.setIssuedIds]
+    have h_cmp : compare retAllocIdV2 alloc2IdV2 ≠ Ordering.eq := by decide
+    rw [Std.ExtTreeMap.getElem?_insert, ite_not_eq_false _ _ h_cmp]
+    simp
   have h_cm : refExtractCallerMemoryV2 callerMemV2_C3 mem0 =
       callerMemV2_C3 := by
     dsimp only [refExtractCallerMemoryV2, callerMemV2_C3]
@@ -665,7 +666,7 @@ private noncomputable def abortRpCanon (msg : AssertKind)
 private theorem abortRp_eq (msg : AssertKind) (oc : Bool) :
     abortRp msg oc = abortRpCanon msg oc := rfl
 
-private noncomputable def abortMem (live : Array RefLiveRow) : RefMiriMem :=
+private noncomputable def abortMem (live : RefLiveMap) : RefMiriMem :=
   ({ (Miri.Memory.MemoryState.empty : RefMiriMem) with
       nextAllocId := 3, live := live
     }).setIssuedIds (Array.mk [alloc2IdV2, retAllocIdV2])
@@ -696,24 +697,15 @@ private noncomputable def abortA2PostExtra :=
 
 private noncomputable def abortLive0
     (rawRet : Miri.Memory.Allocation Miri.Memory.Provenance Unit) :
-    Array RefLiveRow :=
-  Array.mk [
-    (alloc2IdV2, ⟨.machine (), abortA2PreExtra⟩),
-    (retAllocIdV2, ⟨.stack, rawRet.withExtra (c2Tree 0)⟩)]
-
-private noncomputable def abortLive1
-    (rawRet : Miri.Memory.Allocation Miri.Memory.Provenance Unit) :
-    Array RefLiveRow :=
-  Array.mk [
-    (retAllocIdV2, ⟨.stack, rawRet.withExtra (c2Tree 0)⟩),
-    (alloc2IdV2, ⟨.machine (), abortA2PreExtra⟩)]
+    RefLiveMap :=
+  ((Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+    alloc2IdV2 ⟨.machine (), abortA2PreExtra⟩).insert
+    retAllocIdV2 ⟨.stack, rawRet.withExtra (c2Tree 0)⟩
 
 private noncomputable def abortLive2
     (rawRet : Miri.Memory.Allocation Miri.Memory.Provenance Unit) :
-    Array RefLiveRow :=
-  Array.mk [
-    (retAllocIdV2, ⟨.stack, rawRet.withExtra (c2Tree 0)⟩),
-    (alloc2IdV2, ⟨.machine (), abortA2PostExtra⟩)]
+    RefLiveMap :=
+  (abortLive0 rawRet).insert alloc2IdV2 ⟨.machine (), abortA2PostExtra⟩
 
 private noncomputable def abortLocals0 : List RefLocalState := [
   ⟨.live (.immediate .uninit), some abortUnitLay⟩,
@@ -724,7 +716,7 @@ private noncomputable def abortFrame (msg : AssertKind) (idx : Nat) :=
     abortRetPlace
 
 private noncomputable def abortState (msg : AssertKind) (idx : Nat)
-    (live : Array RefLiveRow) : RefMiriState :=
+    (live : RefLiveMap) : RefMiriState :=
   mkRefMiriState (abortFrame msg idx) (abortMem live) refInitControl
     callerMemV2AbortPre
 
@@ -754,8 +746,8 @@ private theorem step_term_err_hooks_v2 {P L E M C V : Type}
   cases hooks with
   | mk f1 f2 f3 f4 f5 f6 f7 f8 beforeTerminator terminator =>
     dsimp only at h_bt h_term
-    dsimp only [Miri.Interpreter.Step.step, Id.run, bind, Bind.bind, pure,
-      Pure.pure]
+    dsimp only [Miri.Interpreter.Step.step, Miri.Interpreter.Step.runTerminator,
+      Id.run, bind, Bind.bind, pure, Pure.pure]
     rw [h_cf]; dsimp only; rw [h_loc]; dsimp only; rw [h_bb]; dsimp only
     rw [h_st]; dsimp only; rw [h_bt]; dsimp only; rw [h_term]
     rfl
@@ -786,7 +778,7 @@ private theorem abortStep1_of_term (rp : RefProg) (st stMid st' : RefMiriState)
     (frame : Miri.Interpreter.Frame Miri.Memory.Provenance
       Miri.Interpreter.LocalLayout Miri.Interpreter.MachineHooks.FrameExtra)
     (block : Miri.MIR.BasicBlock) (err : Miri.Interpreter.StepError)
-    (h_pmd : st.machine.pendingMoveDeinit = false)
+    (_h_pmd : st.machine.pendingMoveDeinit = false)
     (h_fr : st.stack.frames = Array.mk [frame])
     (h_loc : frame.location = .mir ⟨0, 1⟩)
     (h_bb : frame.body.basicBlocks[0]? = some block)
@@ -797,15 +789,13 @@ private theorem abortStep1_of_term (rp : RefProg) (st stMid st' : RefMiriState)
     (h_term : (Miri.Interpreter.ExecutionMachine.stepHooks
       (refExecutionConfigV2 rp) refLimitsV2).terminator 0 block.terminator
       stMid = (st', .error err))
-    (h_pmd' : st'.machine.pendingMoveDeinit = false) :
+    (_h_pmd' : st'.machine.pendingMoveDeinit = false) :
     Miri.Interpreter.ExecutionMachine.step (refExecutionConfigV2 rp)
         refLimitsV2 0 st = (st', .error err) := by
   have h_cf := stack_currentFrame_single_v2 st frame h_fr
   dsimp only [Miri.Interpreter.ExecutionMachine.step]
-  rw [refState_with_pmd_false st h_pmd]
-  rw [step_term_err_hooks_v2 _ 0 st stMid st' frame 0 1 block err
-    h_cf h_loc h_bb h_st h_bt h_term]
-  exact congrArg (·, Except.error err) (refState_with_pmd_false st' h_pmd')
+  exact step_term_err_hooks_v2 _ 0 st stMid st' frame 0 1 block err
+    h_cf h_loc h_bb h_st h_bt h_term
 
 private theorem abort_init_and_step0 (msg : AssertKind) (oc : Bool) :
     ∃ rawRet : Miri.Memory.Allocation Miri.Memory.Provenance Unit,
@@ -844,7 +834,8 @@ private theorem abort_init_and_step0 (msg : AssertKind) (oc : Bool) :
       refInsertCallerAllocsV2 (Miri.Memory.MemoryState.empty : RefMiriMem)
           Array.empty callerMemV2AbortPre.allocations =
         .ok ({ (Miri.Memory.MemoryState.empty : RefMiriMem) with
-          live := Array.mk [(alloc2IdV2, ⟨.machine (), abortA2PreExtra⟩)] },
+          live := (Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+            alloc2IdV2 ⟨.machine (), abortA2PreExtra⟩ },
           Array.mk [alloc2IdV2]) := by
     rw [show callerMemV2AbortPre.allocations =
         [⟨2, 0, .mut, [.init 1 none], true⟩] from rfl]
@@ -873,24 +864,18 @@ private theorem abort_init_and_step0 (msg : AssertKind) (oc : Bool) :
       rfl rfl rfl
   let rng := Miri.Memory.allocRange Miri.ABI.Size.ZERO (Miri.ABI.Size.ofBytes 1)
   have h_find0 :
-      (abortMem (abortLive0 rawRet)).live.find? (fun e => e.1 == alloc2IdV2) =
-        some (alloc2IdV2, ⟨.machine (), abortA2PreExtra⟩) := rfl
-  have h_any0 :
-      ((abortMem (abortLive0 rawRet)).live.any
-        (fun e => e.1 == alloc2IdV2)) = true := by
-    rw [← Array.any_toList]; rfl
-  have h_set1 :
-      (abortMem (abortLive0 rawRet)).setLiveAllocation alloc2IdV2
-          abortA2PreExtra =
-        .ok (abortMem (abortLive1 rawRet)) := by
-    rw [Miri.Memory.MemoryState.setLiveAllocation_of_find _ _ _ _ h_find0]
-    rfl
+      (abortMem (abortLive0 rawRet)).live[alloc2IdV2]? =
+        some ⟨.machine (), abortA2PreExtra⟩ := by
+    dsimp only [abortMem, abortLive0, Miri.Memory.MemoryState.setIssuedIds]
+    have h_cmp : compare retAllocIdV2 alloc2IdV2 ≠ Ordering.eq := by decide
+    rw [Std.ExtTreeMap.getElem?_insert, ite_not_eq_false _ _ h_cmp]
+    simp
   have h_gaMut := getPtrAllocMut_live_nonghost_v2 abortTypes
     (Miri.ABI.Size.ofBytes 1) 1
-    (abortMem (abortLive0 rawRet)) (abortMem (abortLive1 rawRet))
+    (abortMem (abortLive0 rawRet))
     (.machine ()) abortA2PreExtra m0.machine alloc2IdV2 Miri.ABI.Size.ZERO
     abortA2Mp.ptr (.concrete Miri.Memory.BorTag.one)
-    h_find0 rfl h_any0 h_set1 rfl (by decide) rfl rfl rfl rfl
+    h_find0 rfl rfl (by decide) rfl rfl rfl rfl
   have h_pl :
       Miri.Interpreter.getPlaceAllocMut (abortMem (abortLive0 rawRet))
         ⟨m0.machine, none⟩
@@ -901,17 +886,17 @@ private theorem abort_init_and_step0 (msg : AssertKind) (oc : Bool) :
         refRuntimeLayoutV2 false none (refAccessConfigV2 abortTypes).globalHooks
         (Miri.Interpreter.PlaceMachine.accessHooks (refAccessConfigV2 abortTypes))
         (refAccessConfigV2 abortTypes).dynamicLayout =
-        ⟨abortMem (abortLive1 rawRet), ⟨m0.machine, none⟩,
+        ⟨abortMem (abortLive0 rawRet), ⟨m0.machine, none⟩,
           some ⟨alloc2IdV2, rng, abortA2PreExtra⟩,
           .ok (some ⟨alloc2IdV2, rng, abortA2PreExtra⟩)⟩ :=
     getPlaceAllocMut_sized_of_access_v2' _ _ _ _ _ _ _ _ _ _ rfl rfl h_gaMut
   have h_set2 :
-      (abortMem (abortLive1 rawRet)).setLiveAllocation alloc2IdV2
+      (abortMem (abortLive0 rawRet)).setLiveAllocation alloc2IdV2
           abortA2PostExtra =
         .ok (abortMem (abortLive2 rawRet)) := by
     rw [Miri.Memory.MemoryState.setLiveAllocation_of_find
-      (abortMem (abortLive1 rawRet)) alloc2IdV2
-      ⟨.machine (), abortA2PreExtra⟩ _ rfl]
+      (abortMem (abortLive0 rawRet)) alloc2IdV2
+      ⟨.machine (), abortA2PreExtra⟩ _ h_find0]
     rfl
   have h_wm :
       Miri.Interpreter.PlaceMachine.writeMemory (refAccessConfigV2 abortTypes)
@@ -929,7 +914,7 @@ private theorem abort_init_and_step0 (msg : AssertKind) (oc : Bool) :
         (refAccessConfigV2 abortTypes).dynamicLayout (fun _ => true) =
         ⟨abortMem (abortLive2 rawRet), ⟨m0.machine, none⟩,
           some ⟨alloc2IdV2, rng, abortA2PostExtra⟩, .ok ()⟩ := by
-      refine writeImmediate_scalar_u8_at_v2' _ (abortMem (abortLive1 rawRet))
+      refine writeImmediate_scalar_u8_at_v2' _ (abortMem (abortLive0 rawRet))
         _ _ _ _ _ _ _ _ _ _ _ _ _ ⟨alloc2IdV2, rng, abortA2PreExtra⟩ rng _
         h_pl ?_ ?_ ?_
       · rfl
@@ -944,8 +929,10 @@ private theorem abort_init_and_step0 (msg : AssertKind) (oc : Bool) :
     (Miri.Memory.Allocation.readScalar_int_of_bytes _ refRuntimeLayoutV2.base
       _ (Array.mk [7]) rfl rfl (by decide) (Or.inr rfl)).trans rfl
   have h_find2 :
-      (abortMem (abortLive2 rawRet)).live.find? (fun e => e.1 == alloc2IdV2) =
-        some (alloc2IdV2, ⟨.machine (), abortA2PostExtra⟩) := rfl
+      (abortMem (abortLive2 rawRet)).live[alloc2IdV2]? =
+        some ⟨.machine (), abortA2PostExtra⟩ := by
+    dsimp only [abortMem, abortLive2, Miri.Memory.MemoryState.setIssuedIds]
+    simp
   have h_gaGhost :
       Miri.Memory.AllocationAccess.getPtrAlloc stW.machine.memory
           (⟨stW.machine, none⟩ : Miri.Interpreter.PlaceMachine.AccessState Unit
@@ -1013,8 +1000,7 @@ private theorem abort_init_and_step0 (msg : AssertKind) (oc : Bool) :
     (refExecCfgV2 rp) refLimitsV2
   have h_ev : rvh.evalPlace 0 ⟨1, Array.mk [.Deref]⟩ true m0 =
       .ok abortA2Place m0 := rfl
-  have h_op : rvh.evalOperandAt 0
-      (Miri.Interpreter.OperandPath.rvalue "operand")
+  have h_op : rvh.evalOperand 0
       (toMiriOperandV2 abortTypes
         (.constant ⟨1, .scalar (BitVec.ofNat 128 7)⟩))
       (some abortU8Lay) m0 =
@@ -1227,7 +1213,9 @@ private theorem reserveAllocId_findGlobal?_v2 (mem0 mem1 : RefMiriMem)
     bind, Bind.bind, pure, Pure.pure] at h_res
   have h1 := ite_pair_error_eq_ok _ _ _ _ _ _ h_res
   have h2 := ite_pair_error_eq_ok _ _ _ _ _ _ h1
-  cases h_al : Miri.Memory.AllocId.ofUInt64 mem0.nextAllocId with
+  cases h_al : Miri.Memory.AllocId.ofNat
+      (if (mem0.idSupplyMode == .u64) = true then HMod.hMod mem0.nextAllocId UInt64.size
+       else mem0.nextAllocId) with
   | none => rw [h_al] at h2; cases h2
   | some id =>
     rw [h_al] at h2
@@ -1238,26 +1226,26 @@ private theorem reserveAllocId_findGlobal?_v2 (mem0 mem1 : RefMiriMem)
       injection h3 with h_m1 _ <;>
       rw [← h_m1] <;> rfl
 
-private theorem empty_hashmap_contains_false_v2 (k : UInt64) :
+private theorem empty_hashmap_contains_false_v2 (k : Nat) :
     (EmptyCollection.emptyCollection :
-      Std.HashMap UInt64 (Array Nat)).contains k = false := by
+      Std.HashMap Nat (Array Nat)).contains k = false := by
   have hc :
-      (Miri.Memory.KeyedArray.empty (fun (x : UInt64) => x)).contains k =
+      (Miri.Memory.KeyedArray.empty (fun (x : Nat) => x)).contains k =
         false := by
     rw [Miri.Memory.KeyedArray.contains_rows, ← Array.contains_toList,
       Array.toList_map]
     rfl
   exact hc
 
-private theorem empty_hashmap_get?_none_v2 (k : UInt64) :
+private theorem empty_hashmap_get?_none_v2 (k : Nat) :
     (EmptyCollection.emptyCollection :
-      Std.HashMap UInt64 (Array Nat)).get? k = none := by
+      Std.HashMap Nat (Array Nat)).get? k = none := by
   have hc := empty_hashmap_contains_false_v2 k
   rw [Std.HashMap.contains_eq_isSome_getElem?] at hc
   rw [Std.HashMap.get?_eq_getElem?]
   cases h :
       (EmptyCollection.emptyCollection :
-        Std.HashMap UInt64 (Array Nat))[k]? with
+        Std.HashMap Nat (Array Nat))[k]? with
   | none => rfl
   | some _ => rw [h] at hc; cases hc
 
@@ -1468,17 +1456,14 @@ private theorem getPtrAllocMut_raw_err_v2 {P E K H X : Type}
     Miri.Memory.AllocationAccess.getPtrAllocMut memory hooks
         ⟨Miri.ABI.Size.ofBytes 8⟩ ptr sz false kind global access =
       ⟨memory, hooks, none, .error (.rawAccess err)⟩ := by
-  dsimp only [Miri.Memory.AllocationAccess.getPtrAllocMut]
-  change (match Miri.Memory.sizeAsI64 sz with
-    | Except.ok _ => _ | Except.error _ => _) = _
+  unfold Miri.Memory.AllocationAccess.getPtrAllocMut
+    Miri.Memory.AllocationAccess.getPtrAllocation
+    Miri.Memory.AllocationAccess.preparePtrAllocation
   rw [h_sz]
-  change (if ((signedSize != 0) = true) then _ else _) = _
-  rw [h_nz, ite_true_eq]
-  dsimp only [pure, Pure.pure, bind, Bind.bind]
-  rw [h_res]
-  dsimp only [pure, Pure.pure, bind, Bind.bind]
-  simp only [ite_true]
-  rw [h_raw]
+  dsimp only [Id.run, pure, Pure.pure, bind, Bind.bind]
+  rw [h_nz]
+  simp only [ite_true, h_res, h_raw]
+  rfl
 
 private theorem getPlaceAllocMut_err_of_access_v2 {P E K H X : Type}
     [DecidableEq K]
@@ -1571,7 +1556,7 @@ private theorem assign_deref_u8_const_absent_ub_v2 (rp : RefProg)
     (h_ptr : resolveTy rp.types
       (tyIdFor rp.types (.rawPtr .mut (.int .i8 false))) =
       some (.rawPtr .mut (.int .i8 false)))
-    (h_live_none : st.machine.memory.live.find? (fun e => e.1 == dstId) = none)
+    (h_live_none : st.machine.memory.live[dstId]? = none)
     (h_glob_none : st.machine.memory.findGlobal? dstId = none) :
     ∃ st' msg, Miri.Interpreter.ExecutionMachine.step
         (refExecutionConfigV2 rp) refLimitsV2 0 st =
@@ -1591,14 +1576,12 @@ private theorem assign_deref_u8_const_absent_ub_v2 (rp : RefProg)
     h_pmd h_fr h_dr h_ptr h_get1
   have h_op :
       (Miri.Interpreter.ExecutionMachine.rvalueHooks
-          (refExecCfgV2 rp) refLimitsV2).evalOperandAt 0
-          (Miri.Interpreter.OperandPath.rvalue "operand")
+          (refExecCfgV2 rp) refLimitsV2).evalOperand 0
           (toMiriOperandV2 rp.types (.constant ⟨tyIdFor rp.types u8Ty,
             .scalar (BitVec.ofNat 128 v)⟩))
           (some u8Lay) st =
         .ok ⟨.immediate valImm, u8Lay⟩ st := by
     dsimp only [Miri.Interpreter.ExecutionMachine.rvalueHooks,
-      Miri.Interpreter.OperandMachine.evalOperandAt,
       Miri.Interpreter.OperandMachine.evalOperand, toMiriOperandV2]
     rw [refStepCfgV2_eq, opHooks_deinitMovedPlace_v2]
     simp only [ite_true]
@@ -1660,14 +1643,14 @@ private theorem assign_deref_u8_const_absent_ub_v2 (rp : RefProg)
           (Miri.Interpreter.PlaceMachine.accessHooks
             (refAccessConfigV2 rp.types)) =
         ⟨st.machine.memory, ⟨st.machine, none⟩, none,
-          .error (.rawAccess (.globalAccess (.notFound dstId)))⟩ :=
-    getPtrAllocMut_raw_err_v2 (Miri.ABI.Size.ofBytes 1) 1
+          .error (.rawAccess (.globalAccess (.notFound dstId)))⟩ := by
+    refine getPtrAllocMut_raw_err_v2 (Miri.ABI.Size.ofBytes 1) 1
       st.machine.memory ⟨st.machine, none⟩ dstMp.ptr none
       (refAccessConfigV2 rp.types).globalHooks
       (Miri.Interpreter.PlaceMachine.accessHooks
         (refAccessConfigV2 rp.types))
       dstId Miri.ABI.Size.ZERO (.concrete Miri.Memory.BorTag.one)
-      (.globalAccess (.notFound dstId)) rfl rfl h_res_ok h_rawMut
+      (.globalAccess (.notFound dstId)) ?_ ?_ h_res_ok h_rawMut <;> rfl
   let u8MemLay : Miri.Interpreter.MemoryOperandLayout :=
     ⟨Miri.ABI.Size.ofBytes 1, Miri.ABI.Align.ONE,
       .Scalar (.Initialized (value := .Int .I8 false)
@@ -2216,9 +2199,10 @@ theorem profileV2_entry_ref_and_provenance_isolation :
     let mem0 : RefMiriMem :=
       ({ (Miri.Memory.MemoryState.empty : RefMiriMem) with
           nextAllocId := 3
-          live := Array.mk [(alloc2IdV2, ⟨.stack, rawRet.withExtra
-            (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
-              (Miri.ABI.Size.ofBytes 1))⟩)] }).setIssuedIds
+          live := (Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+            alloc2IdV2 ⟨.stack, rawRet.withExtra
+              (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
+                (Miri.ABI.Size.ofBytes 1))⟩ }).setIssuedIds
         (Array.mk [alloc2IdV2])
     let ptr1Imm : Miri.Interpreter.Immediate Miri.Memory.Provenance :=
       .scalar (.fromPointer refRuntimeLayoutV2.base
@@ -2239,7 +2223,14 @@ theorem profileV2_entry_ref_and_provenance_isolation :
           (@GetElem.getElem _ Nat _ _ _
             (@GetElem.getElem _ Nat _ _ _ rbody.basicBlocks 0
               (by decide)).statements 0 (by decide)))
-        retAllocIdV2 7 rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl (by
+        retAllocIdV2 7 rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+        (by
+          dsimp only [m0, mkRefMiriState, mkRefMiriStackState, mem0,
+            Miri.Memory.MemoryState.setIssuedIds]
+          have h_cmp : compare alloc2IdV2 retAllocIdV2 ≠ Ordering.eq := by decide
+          rw [Std.ExtTreeMap.getElem?_insert, ite_not_eq_false _ _ h_cmp]
+          exact Std.ExtTreeMap.getElem?_empty)
+        (by
           rw [show m0.machine.memory.findGlobal? retAllocIdV2 =
               (Miri.Memory.MemoryState.empty : RefMiriMem).findGlobal?
                 retAllocIdV2 from rfl]
@@ -2336,9 +2327,10 @@ theorem profileV2_entry_ref_and_provenance_isolation :
     let mem0 : RefMiriMem :=
       ({ (Miri.Memory.MemoryState.empty : RefMiriMem) with
           nextAllocId := 3
-          live := Array.mk [(alloc2IdV2, ⟨.stack, rawRet.withExtra
-            (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
-              (Miri.ABI.Size.ofBytes 8))⟩)] }).setIssuedIds
+          live := (Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+            alloc2IdV2 ⟨.stack, rawRet.withExtra
+              (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
+                (Miri.ABI.Size.ofBytes 8))⟩ }).setIssuedIds
         (Array.mk [alloc2IdV2])
     let ptr1 : Miri.Memory.Pointer Miri.Memory.Provenance :=
       ⟨Miri.ABI.Size.ZERO, .concrete retAllocIdV2 Miri.Memory.BorTag.one⟩
@@ -2352,19 +2344,17 @@ theorem profileV2_entry_ref_and_provenance_isolation :
     have h_ev := projPlace_evalPlace_local_v2 rp m0 frame0 0 ptrLay
       (.live (.immediate .uninit)) true rfl rfl rfl
     have h_op1 := evalOperand_local_imm_v2 rp m0 frame0 1 ptrLay ptr1Imm
-      (some ptrLay) (Miri.Interpreter.OperandPath.rvalue "left") rfl rfl rfl rfl
+      (some ptrLay) rfl rfl rfl rfl
     have h_ri1 : Miri.Interpreter.PlaceMachine.readImmediate
         (refAccessConfigV2 rp.types) ⟨.immediate ptr1Imm, ptrLay⟩ m0 =
         .ok ⟨ptr1Imm, ptrLay⟩ m0 := rfl
-    have h_opc : Miri.Interpreter.OperandMachine.evalOperandAt
+    have h_opc : Miri.Interpreter.OperandMachine.evalOperand
         (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfgV2 rp)) 0
-        (Miri.Interpreter.OperandPath.rvalue "right")
         (.Constant ⟨⟨0⟩, none, .Val (.Scalar (.Int 1 16))
           (canonicalTyId rp.types 2)⟩) none m0 =
         .ok ⟨.immediate (.scalar (.fromScalarInt (miriScalar .isize 1))),
           isizeLay⟩ m0 := by
-      dsimp only [Miri.Interpreter.OperandMachine.evalOperandAt,
-        Miri.Interpreter.OperandMachine.evalOperand]
+      dsimp only [Miri.Interpreter.OperandMachine.evalOperand]
       rw [opHooks_constantAt_v2]
       exact refEvalConst_int_v2 rp.types m0 .isize true 1 2
         (miriScalar .isize 1) rfl rfl
@@ -2496,8 +2486,12 @@ theorem profileV2_entry_ref_and_provenance_isolation :
           .error (.unavailable retAllocIdV2) := by
         dsimp only [Miri.Memory.MemoryState.getAllocInfo, Except.bind,
           bind, Bind.bind, pure, Pure.pure, throw, MonadExceptOf.throw]
-        rw [show m0.machine.memory.live.find? (fun e => e.1 == retAllocIdV2) =
-            none from rfl]
+        rw [show m0.machine.memory.live[retAllocIdV2]? = none from by
+            dsimp only [m0, mkRefMiriState, mkRefMiriStackState, mem0,
+              Miri.Memory.MemoryState.setIssuedIds]
+            have h_cmp : compare alloc2IdV2 retAllocIdV2 ≠ Ordering.eq := by decide
+            rw [Std.ExtTreeMap.getElem?_insert, ite_not_eq_false _ _ h_cmp]
+            exact Std.ExtTreeMap.getElem?_empty]
         dsimp only
         rw [h_hfp]
         simp only [Bool.false_eq_true, ite_false]
@@ -2507,8 +2501,10 @@ theorem profileV2_entry_ref_and_provenance_isolation :
                 retAllocIdV2).trans
               (memoryState_empty_findGlobal?_none_v2 retAllocIdV2)]
         dsimp only
-        rw [show m0.machine.memory.dead.find?
-            (fun e => e.allocId == retAllocIdV2) = none from rfl]
+        rw [show m0.machine.memory.dead[retAllocIdV2]? = none from by
+            dsimp only [m0, mkRefMiriState, mkRefMiriStackState, mem0,
+              Miri.Memory.MemoryState.setIssuedIds, Miri.Memory.MemoryState.empty]
+            exact Std.ExtTreeMap.getElem?_empty]
         dsimp only [m0, mkRefMiriState, mkRefMiriStackState, mem0,
           Miri.Memory.MemoryState.setIssuedIds, Miri.Memory.MemoryState.empty,
           Miri.Memory.KeyedArray.empty, Miri.Memory.KeyedArray.contains]
@@ -2667,9 +2663,10 @@ theorem profileV2_entry_ref_and_provenance_isolation :
     let mem0 : RefMiriMem :=
       ({ (Miri.Memory.MemoryState.empty : RefMiriMem) with
           nextAllocId := 3
-          live := Array.mk [(retAllocIdV2, ⟨.stack, rawRet.withExtra
-            (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
-              (Miri.ABI.Size.ofBytes 1))⟩)] }).setIssuedIds
+          live := (Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+            retAllocIdV2 ⟨.stack, rawRet.withExtra
+              (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
+                (Miri.ABI.Size.ofBytes 1))⟩ }).setIssuedIds
         (Array.mk [retAllocIdV2])
     let ptr2Imm : Miri.Interpreter.Immediate Miri.Memory.Provenance :=
       .scalar (.fromPointer refRuntimeLayoutV2.base
@@ -2751,31 +2748,36 @@ theorem profileV2_entry_ref_and_provenance_isolation :
       simp only [Bool.false_eq_true, ite_false]
       rfl
     have h_nx : mem0.nextAllocId = 3 := by dsimp only [mem0]; rfl
-    have h_nxn : mem0.nextAllocId.toNat = 3 := by dsimp only [mem0]; rfl
     have h_nx_nz : mem0.nextAllocId ≠ 0 := by rw [h_nx]; decide
+    have h_u64 : mem0.idSupplyMode = .u64 → mem0.nextAllocId < UInt64.size :=
+      fun _ => by rw [h_nx]; decide
     have h_iss : ∀ id, id ∈ mem0.issuedIds →
-        id.value.toNat < mem0.nextAllocId.toNat := by
+        id.value < mem0.nextAllocId := by
       intro id h_in
-      rw [h_nxn]; dsimp only [mem0] at h_in
+      rw [h_nx]; dsimp only [mem0] at h_in
       cases h_in with | mk h_l =>
         cases h_l with | head => decide | tail _ h_t => cases h_t
-    have h_lv : ∀ row, row ∈ mem0.live →
-        row.1.value.toNat < mem0.nextAllocId.toNat := by
-      intro row h_in
-      rw [h_nxn]; dsimp only [mem0] at h_in
-      have h_lt1 : retAllocIdV2.value.toNat < 3 := by decide
-      cases h_in with | mk h_l =>
-        cases h_l with | head => exact h_lt1 | tail _ h_t => cases h_t
+    have h_lv : ∀ id, id ∈ mem0.live →
+        id.value < mem0.nextAllocId := by
+      intro id h_in
+      rw [h_nx]; dsimp only [mem0, Miri.Memory.MemoryState.setIssuedIds] at h_in
+      rw [Std.ExtTreeMap.mem_insert] at h_in
+      cases h_in with
+      | inl h_eq =>
+        have h_id : retAllocIdV2 = id := Std.LawfulEqCmp.eq_of_compare h_eq
+        rw [← h_id]; decide
+      | inr h_emp => exact False.elim (Std.ExtTreeMap.not_mem_empty h_emp)
     have h_gl : ∀ row, row ∈ mem0.globals →
-        row.allocId.value.toNat < mem0.nextAllocId.toNat := by
+        row.allocId.value < mem0.nextAllocId := by
       intro row h_in; dsimp only [mem0] at h_in
       cases h_in with | mk h_l => cases h_l
-    have h_dd : ∀ row, row ∈ mem0.dead →
-        row.allocId.value.toNat < mem0.nextAllocId.toNat := by
-      intro row h_in; dsimp only [mem0] at h_in
-      cases h_in with | mk h_l => cases h_l
+    have h_dd : ∀ id, id ∈ mem0.dead →
+        id.value < mem0.nextAllocId := by
+      intro id h_in; dsimp only [mem0, Miri.Memory.MemoryState.setIssuedIds,
+        Miri.Memory.MemoryState.empty] at h_in
+      exact False.elim (Std.ExtTreeMap.not_mem_empty h_in)
     let ⟨mem1, h_res, h_as⟩ := allocateStack_unit_v2 rp m0 alloc3IdV2 rawZst
-      h_rawZst rfl rfl rfl h_nx_nz (fun h => by cases h) (fun h => by cases h)
+      h_rawZst rfl rfl rfl h_nx_nz h_u64 (fun h => by cases h) (fun h => by cases h)
       h_iss h_lv h_gl h_dd (by
         have h_id_eq : (⟨mem0.nextAllocId, h_nx_nz⟩ : Miri.Memory.AllocId) =
             alloc3IdV2 := by
@@ -2793,10 +2795,10 @@ theorem profileV2_entry_ref_and_provenance_isolation :
          ⟨.live (.immediate .uninit), some ptrUnitLay⟩]) }
     let mem2 : RefMiriMem :=
       { mem1 with
-        live := mem1.live.push
-          (alloc3IdV2, ⟨.stack, rawZst.withExtra
+        live := mem1.live.insert
+          alloc3IdV2 ⟨.stack, rawZst.withExtra
             (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
-              Miri.ABI.Size.ZERO)⟩) }
+              Miri.ABI.Size.ZERO)⟩ }
     let m0A : RefMiriState :=
       { m0 with
         stack := ⟨Array.mk [frame0A]⟩
@@ -2886,12 +2888,16 @@ theorem profileV2_entry_ref_and_provenance_isolation :
         (toMiriRvalueV2 rp.types (.addressOf .shared ⟨2, []⟩))
         rfl rfl rfl rfl rfl rfl h_ass0 rfl rfl
     have h_live2_none :
-        m1.machine.memory.live.find? (fun e => e.1 == alloc2IdV2) = none := by
+        m1.machine.memory.live[alloc2IdV2]? = none := by
       have h_m1_live := (reserveAllocId_live_dead_v2 mem0 mem1 alloc3IdV2 h_res).1
-      change mem2.live.find? (fun e => e.1 == alloc2IdV2) = none
+      change mem2.live[alloc2IdV2]? = none
       dsimp only [mem2]
-      rw [← Array.find?_toList, Array.toList_push, h_m1_live]
-      rfl
+      have h_cmp1 : compare alloc3IdV2 alloc2IdV2 ≠ Ordering.eq := by decide
+      rw [Std.ExtTreeMap.getElem?_insert, ite_not_eq_false _ _ h_cmp1, h_m1_live]
+      dsimp only [mem0, Miri.Memory.MemoryState.setIssuedIds]
+      have h_cmp2 : compare retAllocIdV2 alloc2IdV2 ≠ Ordering.eq := by decide
+      rw [Std.ExtTreeMap.getElem?_insert, ite_not_eq_false _ _ h_cmp2]
+      exact Std.ExtTreeMap.getElem?_empty
     have h_glob2_none : m1.machine.memory.findGlobal? alloc2IdV2 = none := by
       rw [show m1.machine.memory.findGlobal? alloc2IdV2 =
           mem1.findGlobal? alloc2IdV2 from rfl,
@@ -2995,15 +3001,17 @@ theorem profileV2_entry_ref_and_provenance_isolation :
     let alloc5Id : Miri.Memory.AllocId := ⟨5, by decide⟩
     let mem0 : RefMiriMem :=
       ({ ({ (Miri.Memory.MemoryState.empty : RefMiriMem) with
-            live := Array.mk [(alloc2IdV2, ⟨.machine (), ma2⟩)] } :
+            live := (Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+              alloc2IdV2 ⟨.machine (), ma2⟩ } :
             RefMiriMem) with
           nextAllocId := 6
-          dead := Array.mk [⟨alloc3IdV2, Miri.ABI.Size.ofBytes 1, ⟨0⟩⟩]
-          live := Array.mk [
-            (alloc2IdV2, ⟨.machine (), ma2⟩),
-            (alloc5Id, ⟨.stack, rawRet.withExtra
+          dead := (Miri.Memory.MemoryState.empty : RefMiriMem).dead.insert
+            alloc3IdV2 ⟨Miri.ABI.Size.ofBytes 1, ⟨0⟩⟩
+          live := ((Miri.Memory.MemoryState.empty : RefMiriMem).live.insert
+            alloc2IdV2 ⟨.machine (), ma2⟩).insert
+            alloc5Id ⟨.stack, rawRet.withExtra
               (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one
-                Miri.ABI.Size.ZERO)⟩)] }).setIssuedIds
+                Miri.ABI.Size.ZERO)⟩ }).setIssuedIds
         (Array.mk [alloc2IdV2, alloc3IdV2, alloc5Id])
     let unitLay := refLocalLayoutForTyV2 rp.types .unit
     let retPtr : Miri.Memory.Pointer (Option Miri.Memory.Provenance) :=

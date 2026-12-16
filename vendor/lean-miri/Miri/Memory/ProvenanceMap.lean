@@ -413,95 +413,69 @@ theorem insertPtr_singleton_after (offset pointerSize finish : Size) (old newPro
   unfold insertPtr
   simp [checked,empty,bind,Bind.bind,EStateM.bind,EStateM.get,EStateM.set,pure,Pure.pure,EStateM.pure]
 
-end Miri.Memory.ProvenanceMap
+/-! Minimal public bridge equations for `ProvenanceMap.new` over module-private
+helpers (`rangeEnd`, `adjustedStart`, `rangeEntries`, `subtractSize`), used by
+`Miri.Memory.ProvenanceMapVerification`. -/
 
-namespace Miri.Memory.ProvenanceMap
-open Miri.ABI
-set_option autoImplicit false
-variable {P : Type}
-
+/-- A freshly created empty provenance map reports no overlapping provenance
+on any non-overflowing range when the target pointer size is nonzero. -/
 theorem rangeEmpty_new (range : AllocRange) (pointerSize finish : Size)
     (positive : pointerSize.bytes ≠ 0) (endEq : range.endExclusive = .ok finish) :
     (new (Prov := P)).rangeEmpty range pointerSize = .ok true :=
   empty_range range pointerSize finish positive endEq
 
-theorem readPtr_new [DecidableEq P] [PointerProvenance P]
-    (offset pointerSize finish : Size)
-    (positive : pointerSize.bytes ≠ 0)
-    (endEq : (allocRange offset pointerSize).endExclusive = .ok finish) :
-    (new (Prov := P)).readPtr offset pointerSize = .ok none := by
-  unfold readPtr getPtr rangePtrs rangeBytes adjustedStart rangeEnd rangeEntries new
-  simp [positive, endEq, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure, Except.mapError]
+/-- Querying whole-pointer provenance entries on `ProvenanceMap.new` returns
+`.ok #[]` for any non-overflowing range and nonzero pointer size. -/
+theorem rangePtrs_new (range : AllocRange) (pointerSize finish : Size)
+    (positive : pointerSize.bytes ≠ 0) (endEq : range.endExclusive = .ok finish) :
+    (new (Prov := P)).rangePtrs range pointerSize = .ok #[] := by
+  have h_pos_beq : (pointerSize.bytes == 0) = false := beq_false_of_ne positive
+  unfold rangePtrs adjustedStart rangeEnd rangeEntries new
+  simp only [h_pos_beq, Bool.false_eq_true, ↓reduceIte, endEq, Except.mapError,
+    Bind.bind, Except.bind, Pure.pure, Except.pure, Array.filter_empty]
 
-theorem prepareCopy_new (range : AllocRange) (data : Array UInt8) (pointerSize finish : Size)
-    (positive : pointerSize.bytes ≠ 0)
+/-- Querying byte-fragment provenance entries on `ProvenanceMap.new` returns
+`.ok #[]` for any non-overflowing range. -/
+theorem rangeBytes_new (range : AllocRange) (finish : Size)
     (endEq : range.endExclusive = .ok finish) :
+    (new (Prov := P)).rangeBytes range = .ok #[] := by
+  unfold rangeBytes rangeEnd rangeEntries new
+  simp only [endEq, Except.mapError, Option.getD_none,
+    Bind.bind, Except.bind, Pure.pure, Except.pure, Array.filter_empty]
+
+/-- Reduction bridge for `ProvenanceMap.prepareCopy` on `ProvenanceMap.new`
+once boundary overlaps and subtraction non-underflow are discharged. -/
+theorem prepareCopy_new_of_sub_ok (range : AllocRange) (data : Array UInt8)
+    (pointerSize finish : Size)
+    (positive : pointerSize.bytes ≠ 0)
+    (endEq : range.endExclusive = .ok finish)
+    (h_start0 : (new (Prov := P)).rangePtrs (allocRange range.start Size.ZERO) pointerSize = .ok #[])
+    (h_fin0 : (new (Prov := P)).rangePtrs (allocRange finish Size.ZERO) pointerSize = .ok #[])
+    (h_sub : pointerSize.bytes ≤ range.size.bytes → ¬(finish.bytes < pointerSize.bytes - 1)) :
     (new (Prov := P)).prepareCopy range data pointerSize = .ok ⟨#[], #[]⟩ := by
-  have h_start0 : (allocRange range.start Size.ZERO).endExclusive = .ok range.start := by
-    cases range.start
-    simp [allocRange, AllocRange.endExclusive, AllocRange.end, Size.ZERO, Size.ofBytes, Size.add, Except.mapError]
-  have h_fin0 : (allocRange finish Size.ZERO).endExclusive = .ok finish := by
-    cases finish
-    simp [allocRange, AllocRange.endExclusive, AllocRange.end, Size.ZERO, Size.ofBytes, Size.add, Except.mapError]
-  have h_rp_start : (new (Prov := P)).rangePtrs (allocRange range.start Size.ZERO) pointerSize = .ok #[] := by
-    unfold rangePtrs adjustedStart rangeEnd rangeEntries new
-    simp [positive, h_start0, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure, Except.mapError]
-  have h_rp_fin : (new (Prov := P)).rangePtrs (allocRange finish Size.ZERO) pointerSize = .ok #[] := by
-    unfold rangePtrs adjustedStart rangeEnd rangeEntries new
-    simp [positive, h_fin0, bind, Bind.bind, Except.bind, pure, Pure.pure, Except.pure, Except.mapError]
+  have h_pos_f : ¬((pointerSize.bytes == 0) = true) := by
+    rw [beq_false_of_ne positive]; exact Bool.false_ne_true
+  have h_re_end : rangeEnd range = .ok finish := by
+    unfold rangeEnd; rw [endEq]; rfl
   unfold prepareCopy
-  simp only [positive, beq_iff_eq, ↓reduceIte, rangeEnd, endEq, Except.mapError,
-    h_rp_start, h_rp_fin, Bind.bind, Except.bind, Pure.pure, Except.pure]
+  rw [ite_eq_right h_pos_f]
+  dsimp only [Bind.bind, Except.bind]
+  rw [h_re_end]
+  dsimp only
+  rw [h_start0]
+  dsimp only
+  rw [h_fin0]
+  dsimp only [Pure.pure, Except.pure]
   by_cases h_ge : pointerSize.bytes ≤ range.size.bytes
-  · have h_le_fin : pointerSize.bytes - 1 ≤ finish.bytes := by
-      have h_end_def : Size.add range.start range.size = .ok finish := by
-        unfold AllocRange.endExclusive AllocRange.end at endEq
-        cases h_add : Size.add range.start range.size with
-        | error e => simp [h_add, Except.mapError] at endEq
-        | ok f => simpa [h_add, Except.mapError] using endEq
-      unfold Size.add at h_end_def
-      by_cases h_wrap : range.start.bytes + range.size.bytes < range.start.bytes
-      · simp [h_wrap] at h_end_def
-      · simp only [h_wrap, ↓reduceIte, Except.ok.injEq] at h_end_def
-        subst h_end_def
-        have h_ge_nat : pointerSize.bytes.toNat ≤ range.size.bytes.toNat := UInt64.le_iff_toNat_le.mp h_ge
-        have h_nw : ¬((range.start.bytes + range.size.bytes).toNat < range.start.bytes.toNat) := by
-          simpa [UInt64.lt_iff_toNat_lt] using h_wrap
-        have h1 := range.start.bytes.toNat_lt
-        have h2 := range.size.bytes.toNat_lt
-        have h_fits : range.start.bytes.toNat + range.size.bytes.toNat < 2 ^ 64 := by
-          by_cases h_lt : range.start.bytes.toNat + range.size.bytes.toNat < 2 ^ 64
-          · exact h_lt
-          · have h_mod : (range.start.bytes + range.size.bytes).toNat =
-                range.start.bytes.toNat + range.size.bytes.toNat - 2 ^ 64 := by
-              rw [UInt64.toNat_add]
-              omega
-            omega
-        have h_p1 : pointerSize.bytes.toNat ≠ 0 := fun h0 => positive (UInt64.toNat_inj.mp h0)
-        have h_sub : (pointerSize.bytes - 1).toNat = pointerSize.bytes.toNat - 1 := by
-          have h_u1 : (1 : UInt64).toNat = 1 := rfl
-          rw [UInt64.toNat_sub_of_le]
-          · exact congrArg (pointerSize.bytes.toNat - ·) h_u1
-          · exact UInt64.le_iff_toNat_le.mpr (by rw [h_u1]; omega)
-        simp only [Size.ofBytes, UInt64.le_iff_toNat_le, UInt64.toNat_add, Nat.mod_eq_of_lt h_fits]
-        omega
-    have h_not_lt : ¬(finish.bytes < pointerSize.bytes - 1) := UInt64.not_lt.mpr h_le_fin
-    have h_sub_ok : subtractSize finish (Size.ofBytes (pointerSize.bytes - 1)) =
+  · have h_sub_ok : subtractSize finish (Size.ofBytes (pointerSize.bytes - 1)) =
         .ok (Size.ofBytes (finish.bytes - (pointerSize.bytes - 1))) := by
       unfold subtractSize Size.sub Size.ofBytes
-      simp [h_not_lt, Except.mapError]
-    have h_ge' : range.size.bytes ≥ pointerSize.bytes := h_ge
-    simp only [ge_iff_le, h_ge, ↓reduceIte, h_sub_ok]
-    have h_re : rangeEntries (new (Prov := P)).ptrs range.start
-        (Size.ofBytes (finish.bytes - (pointerSize.bytes - 1))) = #[] := rfl
-    rw [h_re]
+      rw [ite_eq_right (h_sub h_ge)]
+      rfl
+    rw [ite_eq_left h_ge]
+    rw [h_sub_ok]
     rfl
-  · simp only [ge_iff_le, h_ge, ↓reduceIte]
+  · rw [ite_eq_right h_ge]
     rfl
-
-theorem applyCopy_empty (range : AllocRange) (repeatCount : UInt64) (pm : ProvenanceMap P) :
-    applyCopy ⟨#[], #[]⟩ range repeatCount pm = .ok () pm := by
-  unfold applyCopy
-  simp [pure, Pure.pure, EStateM.pure]
 
 end Miri.Memory.ProvenanceMap

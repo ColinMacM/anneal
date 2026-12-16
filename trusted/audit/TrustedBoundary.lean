@@ -143,7 +143,7 @@ across eleven JSON IPC modes (`run` and `main`):
 - **`"correspondence-audit"` (Pass 2 MIR correspondence and `lean-miri` full
   standalone kernel replay and cone audit):**
   Loads `Trusted.Correspondence`, `Anneal.MirCorrespondenceProof`, and the
-  160-module `Miri.Interpreter.ExecutionMachine` closure at `trustLevel := 0`
+  183-module `Miri.Interpreter.ExecutionMachine` closure at `trustLevel := 0`
   with `plugins := #[]` and `loadExts := false`. It classifies every loaded
   module into a closed partition (`CorrOrigin`), validates `.vendorMiri` and
   `.repo` inventory/origin integrity, enforces `Trusted`/`Anneal` namespace

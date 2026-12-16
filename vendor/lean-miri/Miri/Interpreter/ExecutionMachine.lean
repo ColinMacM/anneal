@@ -69,6 +69,9 @@ structure Config (K User C Other Extern Host : Type) where
   pointeeLayout : C → TyId → M K User LocalLayout
   terminators : TerminatorMachine.Hooks K User Host
   preemptionChoice : C → M K User Bool
+  /-- Opt-in flag: when `true`, preserve `panic.driver` as configured instead of
+  wrapping it with `FunctionCalls.bindUnwind h.panic.driver helpers`. -/
+  preservePanicDriver : Bool := false
   deinitMovedPlace : Bool := false
 
 private def lift (result : Except StepError A) : M K U A :=
@@ -88,7 +91,7 @@ def scalarHooks (h : Config K U C O X Host) : ScalarOpsHooks Provenance (State K
   ExecutionScalar.hooks h.scalar h.access h.arithmetic h.isRawPointer h.usizeLayout h.pointeeLayout
     h.operands.dereference h.floats
 
-private def deinitEnabled (h : Config K U C O X Host) : Bool :=
+def deinitEnabled (h : Config K U C O X Host) : Bool :=
   h.deinitMovedPlace || h.access.deinitMovedPlace
 
 /-- Close raw reads, dynamically sized physical copies, and validation with
@@ -112,8 +115,7 @@ private def operandBase (h : Config K U C O X Host) : OperandMachine.Hooks K U C
   dereference := h.operands.dereference
   runtimeChecks := h.operands.runtimeChecks
   boolLayout := h.operands.boolLayout
-  constant := fun _ _ _ => throw (.unsupported "constant operand requires an exact structural source site")
-  constantAt := h.operands.constantAt
+  constant := h.operands.constant
 
 def projectionHooks [DecidableEq K] (h : Config K U C O X Host) :
     PlaceProjectionHooks Provenance (State K U) C FrameExtra :=
@@ -124,6 +126,20 @@ def projectionHooks [DecidableEq K] (h : Config K U C O X Host) :
     place := {h.projection.place with
       takePendingMoveDeinit := PlaceMachine.takePendingMoveDeinit (deinitEnabled h)}}
 
+theorem projectionHooks_withValidation [DecidableEq K]
+    (config : Config K U C O X Host) (limits : Limits) :
+    projectionHooks (withValidation config limits) = projectionHooks config := by
+  simp only [projectionHooks, withValidation, deinitEnabled]
+  congr 2
+  cases config.deinitMovedPlace <;> cases config.access.deinitMovedPlace <;> rfl
+
+theorem withValidation_access [DecidableEq K]
+    (config : Config K U C O X Host) (limits : Limits)
+    (hDeinit : config.deinitMovedPlace = false) :
+    (withValidation config limits).access = config.access := by
+  dsimp only [withValidation, deinitEnabled]
+  rw [hDeinit, Bool.false_or]
+
 /-- Projection/place/operand dictionaries share actual frame-local clocks,
 canonical layouts and source typed dereference; no read forces allocation. -/
 def operandHooks [DecidableEq K] (h : Config K U C O X Host) : OperandMachine.Hooks K U C :=
@@ -132,6 +148,9 @@ def operandHooks [DecidableEq K] (h : Config K U C O X Host) : OperandMachine.Ho
     checkPlaceType := fun c place value => do
       if h.compiler.debugAssertions then h.operands.checkPlaceType c place value
     deinitMovedPlace := deinitEnabled h}
+
+theorem operandHooks_deinitMovedPlace [DecidableEq K] (h : Config K U C O X Host) :
+    (operandHooks h).deinitMovedPlace = deinitEnabled h := rfl
 
 private def mutableAccess [DecidableEq K] (h : Config K U C O X Host) (c : C) (dest : Value) : M K U Unit := do
   let .memory memory := dest.ref | throw (.invalidProgram "repeat mutable access requires memory")
@@ -173,27 +192,24 @@ def castHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
     (OperandMachine.field (operandHooks h)) h.validationRecursive limits.retag limits.validation
     (some h.lifecycle.storage.deallocateStack)
 
-/-- Core expression dictionaries. Genuine compiler type/layout predicates and
-host/platform leaves in base records survive; operational actions are replaced. -/
-def rvalueHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
-    RvalueHooks Provenance (State K U) C Value :=
-  let h := withValidation h limits
-  let place := (projectionHooks h).place
-  let operands := operandHooks h
-  let eval := OperandMachine.evalOperand operands
-  let evaluate := PlaceDynamic.evalPlace (projectionHooks h)
-  let discr := discriminantHooks h
-  let aggregate : AggregateHooks Provenance (State K U) C Value := {
+private def aggregateFrom [DecidableEq K] (h : Config K U C O X Host)
+    (eval : C → MIR.Operand → Option LocalLayout → M K U (OpTy Provenance))
+    (place : PlaceHooks Provenance (State K U) C FrameExtra)
+    (discr : DiscriminantHooks Provenance (State K U) C Value) :
+    AggregateHooks Provenance (State K U) C Value :=
+  {
     target := h.access.runtime.base
     placeLayout := RuntimePlace.layout
     evalOperand := eval
-    evalOperandAt := OperandMachine.evalOperandAt operands
     readPointer := fun _ op => do lift ((← scalar (← PlaceMachine.readImmediate h.access op)).toPointer h.access.runtime.base |>.mapError ScalarOps.scalarError)
     readScalar := fun _ op => do scalar (← PlaceMachine.readImmediate h.access op)
     projectDowncast := PlaceDynamic.downcast (projectionHooks h)
     projectField := PlaceDynamic.field (projectionHooks h)
     copyOp := fun c op dest => copyRuntimePlace place h.copy c op dest false
     copyOpNoValidate := copyRuntimePlaceNoValidate place h.copy
+    writeUninit := fun c dest => do
+      let allocated ← forceAllocation place c dest
+      PlaceMachine.writeUninitMemory h.access allocated
     writeDiscriminant := Discriminant.writeDiscriminant discr
     enforceValidity := h.compiler.enforceValidity
     validate := h.compiler.validate
@@ -206,6 +222,25 @@ def rvalueHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
     placePointer := pointerOf
     wrappingOffset := aggregateWrappingOffset h.arithmetic
     memCopyRepeatedly := fun _ => GlobalMemoryCopyMachine.genericCopy h.access h.addresses h.arithmetic}
+
+/-- The aggregate and array repeat effects used by the rvalue dispatcher. -/
+def aggregateHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
+    AggregateHooks Provenance (State K U) C Value :=
+  let h := withValidation h limits
+  aggregateFrom h (OperandMachine.evalOperand (operandHooks h)) (projectionHooks h).place
+    (discriminantHooks h)
+
+/-- Core expression dictionaries. Genuine compiler type/layout predicates and
+host/platform leaves in base records survive; operational actions are replaced. -/
+def rvalueHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
+    RvalueHooks Provenance (State K U) C Value :=
+  let h := withValidation h limits
+  let place := (projectionHooks h).place
+  let operands := operandHooks h
+  let eval := OperandMachine.evalOperand operands
+  let evaluate := PlaceDynamic.evalPlace (projectionHooks h)
+  let discr := discriminantHooks h
+  let aggregate := aggregateFrom h eval place discr
   let casts := castHooks h limits
   let retag := h.retag
   {
@@ -218,7 +253,6 @@ def rvalueHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
         fun error => .invalidProgram s!"pointer immediate: {reprStr error}")
       writePlaceImmediate place c (.scalar value) dest
     threadLocalPointer := h.rvalues.threadLocalPointer
-    normalize := h.rvalues.normalize
     withRetagMode := fun _ mode body => MachineHooks.withRetagMode mode body
     copyOp := fun c source dest => copyRuntimePlace place h.copy c source dest false
     copyOpAllowTransmute := fun c source dest => copyRuntimePlace place h.copy c source dest true
@@ -235,33 +269,36 @@ def rvalueHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
         h.isRawPointer c ty
       else pure false
     evalOperand := eval
-    evalOperandAt := OperandMachine.evalOperandAt operands
     evalPlaceToOp := OperandMachine.evalPlaceToOp operands
     binaryOp := ScalarOps.binary (scalarHooks h)
     unaryOp := ScalarOps.unary (scalarHooks h)
     writeAggregate := writeAggregate aggregate
-    writeRepeat := fun c operand dest => do
-      let source ← aggregate.evalOperandAt c (OperandPath.rvalue "operand") operand none
-      if !source.layout.layout.isSized then throw (.invalidProgram "repeat source is unsized")
-      let dest ← aggregate.forceAllocation c dest
-      let length ← aggregate.length c dest
-      if length == 0 then
-        aggregate.getPlaceAllocMut c dest
-        if ← place.takePendingMoveDeinit then
-          if let .indirect mplace := source.op then
-            place.writeMemoryNoValidate c .uninit ⟨mplace, source.layout⟩
+    writeRepeat := fun c operand dest =>
+      if deinitEnabled h then do
+        let source ← aggregate.evalOperand c operand none
+        if !source.layout.layout.isSized then throw (.invalidProgram "repeat source is unsized")
+        let dest ← aggregate.forceAllocation c dest
+        let length ← aggregate.length c dest
+        if length == 0 then
+          aggregate.getPlaceAllocMut c dest
+          if ← place.takePendingMoveDeinit then
+            if let .indirect mplace := source.op then
+              place.writeMemoryNoValidate c .uninit ⟨mplace, source.layout⟩
+        else
+          let first ← aggregate.projectIndex c dest 0
+          aggregate.copyOp c source first
+          let elemSize := (aggregate.placeLayout first).layout.size
+          let firstPtr ← lift (aggregate.placePointer first)
+          let restPtr ← lift (aggregate.wrappingOffset firstPtr elemSize)
+          aggregate.memCopyRepeatedly c firstPtr restPtr elemSize (length - 1) true
       else
-        let first ← aggregate.projectIndex c dest 0
-        aggregate.copyOp c source first
-        let elemSize := (aggregate.placeLayout first).layout.size
-        let firstPtr ← lift (aggregate.placePointer first)
-        let restPtr ← lift (aggregate.wrappingOffset firstPtr elemSize)
-        aggregate.memCopyRepeatedly c firstPtr restPtr elemSize (length - 1) true
+        Miri.Interpreter.writeRepeat aggregate c operand dest
     cast := fun c op kind ty dest => Cast.cast casts c limits.casts op kind ty dest
     readDiscriminant := Discriminant.readDiscriminant discr
     discriminantForVariant := Discriminant.discriminantForVariant discr}
 
-private def intrinsicHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits)
+/-- Install canonical memory, validation, and control operations for intrinsic evaluation. -/
+def intrinsicHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits)
     (context : IntrinsicHooks Provenance (State K U) C Value) :
     IntrinsicHooks Provenance (State K U) C Value :=
   let place := (projectionHooks h).place
@@ -291,7 +328,6 @@ private def intrinsicHooks [DecidableEq K] (h : Config K U C O X Host) (limits :
     readBytesStripProvenance := fun _ pointer size => do
       return (← RawMemoryMachine.readBytes h.access h.arithmetic pointer size.bytes).data
     evalOperand := fun c op => eval c op none
-    evalOperandAt := fun c path op => OperandMachine.evalOperandAt (operandHooks h) c path op none
     scalarOps := scalarHooks h
     readImmediate := fun _ => PlaceMachine.readImmediate h.access
     writeImmediate := writePlaceImmediate place
@@ -314,16 +350,31 @@ def callHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) : Ca
   let intrinsic : C → CallInstance → Array (OpTy Provenance) → RuntimeStackPlace Provenance →
       Option BasicBlockId → UnwindAction → M K U (Option CallInstance) := fun c callee args dest ret _ => do
     let name ← h.intrinsicName callee
-    let types := callee.args.filterMap fun arg => match arg with | .Type ty => some ty | _ => none
+    let genericArgs ← h.calls.compiler.instanceArgs callee
+    let types := genericArgs.filterMap fun arg => match arg with | .Type ty => some ty | _ => none
     let context := h.intrinsics callee
     if ← IntrinsicBackend.eval h.backend (intrinsicHooks h limits context) c name types args dest.toRuntimePlace ret then return none
     if ← h.intrinsicMustOverride callee then throw (.unsupported s!"unimplemented intrinsic: {name}")
     unless ← h.intrinsicFallbackIsSpec callee do throw (.unsupported s!"intrinsic fallback is not a specification: {name}")
-    return some ⟨.Item callee.defId,callee.args⟩
+    let kind ← h.calls.compiler.instanceKind callee
+    return some (← h.calls.compiler.itemInstance kind.defId genericArgs)
   let virtual := ExecutionCalls.virtualHooks h.virtual h.access operands h.compiler.debugAssertions
   ExecutionCalls.make h.calls h.lifecycle h.access h.allocation h.compiler h.copy h.retag
     limits.retag limits.callDispatch operands (projectionHooks h) h.functions virtual
     h.varArgs h.arithmetic intrinsic
+
+private def deallocateTempStackAllocsList
+    (dealloc : Pointer (Option Provenance) → M K U Unit) :
+    List (Pointer (Option Provenance)) → Option StepError → State K U →
+      EStateM.Result StepError (State K U) Unit
+  | [], none, s => .ok () s
+  | [], some err, s => .error err s
+  | ptr :: rest, firstErr, s =>
+    match dealloc ptr s with
+    | .ok () s' => deallocateTempStackAllocsList dealloc rest firstErr s'
+    | .error err s' =>
+      deallocateTempStackAllocsList dealloc rest
+        (match firstErr with | some prev => some prev | none => some err) s'
 
 private def cleanupTempStackAllocsOnError
     (dealloc : Pointer (Option Provenance) → M K U Unit)
@@ -332,9 +383,7 @@ private def cleanupTempStackAllocsOnError
   match action s with
   | .ok val s' => .ok val s'
   | .error err s' =>
-    let freeAll : M K U Unit := do
-      for ptr in ptrs do dealloc ptr
-    match freeAll s' with
+    match deallocateTempStackAllocsList dealloc ptrs.toList none s' with
     | .ok () s'' => .error err s''
     | .error _ s'' => .error err s''
 
@@ -342,43 +391,40 @@ private def cleanupTempStackAllocs
     (dealloc : Pointer (Option Provenance) → M K U Unit)
     (ptrs : Array (Pointer (Option Provenance)))
     (action : M K U A) : M K U A := fun s =>
-  let freeAll : M K U Unit := do
-    for ptr in ptrs do dealloc ptr
   match action s with
   | .ok val s' =>
-    match freeAll s' with
+    match deallocateTempStackAllocsList dealloc ptrs.toList none s' with
     | .ok () s'' => .ok val s''
     | .error err s'' => .error err s''
   | .error err s' =>
-    match freeAll s' with
+    match deallocateTempStackAllocsList dealloc ptrs.toList none s' with
     | .ok () s'' => .error err s''
     | .error _ s'' => .error err s''
 
-private def evalCopyNonOverlappingDeinit [DecidableEq K]
+def evalCopyNonOverlappingDeinit [DecidableEq K]
     (h : Config K U C O X Host) (operands : OperandMachine.Hooks K U C)
     (baseHooks : MemoryIntrinsicHooks Provenance (State K U) C)
     (c : C) (args : MIR.CopyNonOverlapping) : M K U Unit := do
-  let evalAndSnap := fun (path : String) (mirOp : MIR.Operand)
+  let dealloc := h.lifecycle.storage.deallocateStack
+  let evalAndSnap := fun (mirOp : MIR.Operand)
       (acc : Array (Pointer (Option Provenance))) => do
     let isMove := mirOp matches .Move _
-    let origOp ← OperandMachine.evalOperandAt operands c
-      (OperandPath.instruction path) mirOp none
+    let origOp ← OperandMachine.evalOperand operands c mirOp none
     modify fun s =>
       { s with machine := { s.machine with pendingMoveDeinit := false } }
-    match ← PlaceMachine.trySnapshotMPlace h.access h.allocation origOp isMove with
+    match ← PlaceMachine.trySnapshotMPlace h.access h.allocation dealloc origOp isMove with
     | none => pure (origOp, origOp, none, isMove, acc)
     | some snap =>
       let proxyOp : OpTy Provenance := ⟨.indirect snap.mplace, origOp.layout⟩
       pure (proxyOp, origOp, some snap, isMove, acc.push snap.mplace.ptr)
-  let dealloc := h.lifecycle.storage.deallocateStack
   let (srcProxy, srcOrig, srcSnap?, srcMove, p1) ←
-    evalAndSnap "src" args.source #[]
+    evalAndSnap args.source #[]
   let (dstProxy, dstOrig, dstSnap?, dstMove, p2) ←
     cleanupTempStackAllocsOnError dealloc p1 do
-      evalAndSnap "dst" args.destination p1
+      evalAndSnap args.destination p1
   let (cntProxy, cntOrig, cntSnap?, cntMove, p3) ←
     cleanupTempStackAllocsOnError dealloc p2 do
-      evalAndSnap "count" args.count p2
+      evalAndSnap args.count p2
   cleanupTempStackAllocs dealloc p3 do
     let hooksWithSnaps : MemoryIntrinsicHooks Provenance (State K U) C := {
       baseHooks with
@@ -396,27 +442,27 @@ private def evalCopyNonOverlappingDeinit [DecidableEq K]
         PlaceMachine.readImmediate h.access op }
     Intrinsics.copyWith hooksWithSnaps c srcProxy dstProxy cntProxy true
 
-/-- The same existing small-step Step.step executes the assembled hooks. -/
-def stepHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
-    StepHooks Provenance LocalLayout FrameExtra (MachineHooks.MachineState K U) C Value :=
+/-- Assemble the canonical terminator operations used by the step driver. -/
+abbrev terminatorHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
+    TerminatorHooks Provenance LocalLayout FrameExtra (MachineHooks.MachineState K U)
+      C (OpTy Provenance) (RvalueImmTy Provenance) :=
   let h := withValidation h limits
   let operands := operandHooks h
   let eval := fun c op => OperandMachine.evalOperand operands c op none
-  let read := fun c path op => do
-    PlaceMachine.readImmediate h.access (← OperandMachine.evalOperandAt operands c path op none)
+  let read := fun c op => do
+    PlaceMachine.readImmediate h.access (← OperandMachine.evalOperand operands c op none)
   let calls := callHooks h limits
   let helpers := ExecutionCalls.helpers h.helpers calls
   let panic := {h.panic with
     evalOperand := eval
-    evalOperandAt := fun c path op => OperandMachine.evalOperandAt operands c path op none
-    driver := FunctionCalls.bindUnwind h.panic.driver helpers}
+    driver :=
+      if h.preservePanicDriver then h.panic.driver
+      else FunctionCalls.bindUnwind h.panic.driver helpers}
   let control := ExecutionControl.hooks h.control.bodySpan h.lifecycle h.access
     (projectionHooks h).place h.copy h.retag helpers h.unwindTerminateFunction
-  let discr := discriminantHooks h
-  let terminators : TerminatorHooks Provenance LocalLayout FrameExtra (MachineHooks.MachineState K U)
-      C (OpTy Provenance) (RvalueImmTy Provenance) := {
+  {
     toControlHooks := control
-    evalDiscriminant := fun c op => MachineHooks.run (read c (OperandPath.instruction "discriminant") op)
+    evalDiscriminant := fun c op => MachineHooks.run (read c op)
     compareSwitchCase := fun c value bits => MachineHooks.run do
       let caseScalar ← lift (Scalar.fromUInt (BitVec.ofNat 128 bits) value.layout.layout.size |>.mapError ScalarOps.scalarError)
       let result ← ScalarOps.binary (scalarHooks h) c .Eq value ⟨.scalar caseScalar,value.layout⟩
@@ -426,7 +472,7 @@ def stepHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
     drop := fun c mirPlace target unwind => MachineHooks.run do
       let dest ← PlaceDynamic.evalPlace (projectionHooks h) c mirPlace false
       let callee ← calls.resolveDropGlue c dest.layout.ty
-      match callee.kind with
+      match ← calls.instanceKind callee with
       | .Shim (.DropGlue _ none) =>
         let state ← get
         let (state,outcome) := ControlFlow.goToBlock target state
@@ -434,54 +480,110 @@ def stepHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
         lift outcome
       | _ => Call.initDropInPlaceCall calls c limits.callDispatch dest.stackView callee target unwind
     ignoreOptionalOverflowChecks := fun _ => h.ignoreOptionalOverflowChecks
-    readAssertCondition := fun c op => MachineHooks.run do lift ((← scalar (← read c (OperandPath.instruction "condition") op)).toBool.mapError ScalarOps.scalarError)
+    readAssertCondition := fun c op => MachineHooks.run do lift ((← scalar (← read c op)).toBool.mapError ScalarOps.scalarError)
     assertPanic := fun c message unwind => MachineHooks.run (Panic.assertPanic panic c message unwind) }
+
+/-- The memory callbacks used by nondiverging MIR intrinsics. -/
+abbrev memoryIntrinsicHooks [DecidableEq K] (h : Config K U C O X Host) :
+    MemoryIntrinsicHooks Provenance (State K U) C :=
+  {
+    target := h.access.runtime.base
+    maxSizeOfVal := h.projection.maxSizeOfVal
+    layoutOf := h.casts.layoutOf
+    pointeeType := fun c ty => do
+      let some pointee ← h.casts.builtinDeref c ty true
+        | throw (.invalidProgram "copy intrinsic requires a pointer type")
+      pure pointee
+    readImmediate := fun _ => PlaceMachine.readImmediate h.access
+    checkAlign := h.atomics.checkPointerAlign
+    memCopy := fun _ source dest size nonoverlap =>
+      GlobalMemoryCopyMachine.genericCopy h.access h.addresses h.arithmetic source dest size 1 nonoverlap}
+
+def hasMoveCopyArg (args : MIR.CopyNonOverlapping) : Bool :=
+  (args.source matches .Move _) || (args.destination matches .Move _) || (args.count matches .Move _)
+
+def evalNondivergingIntrinsic [DecidableEq K] (h : Config K U C O X Host)
+    (c : C) (intrinsic : NonDivergingIntrinsic) : M K U Unit :=
+  let operands := operandHooks h
+  let baseHooks := memoryIntrinsicHooks h
+  match intrinsic with
+  | .CopyNonOverlapping args =>
+    if operands.deinitMovedPlace && hasMoveCopyArg args then
+      evalCopyNonOverlappingDeinit h operands baseHooks c args
+    else
+      Intrinsics.evalNondivergingWith baseHooks
+        (fun c op => OperandMachine.evalOperand operands c op none)
+        c (.CopyNonOverlapping args)
+  | _ =>
+    Intrinsics.evalNondivergingWith baseHooks
+      (fun c op => OperandMachine.evalOperand operands c op none)
+      c intrinsic
+
+/-- The same existing small-step Step.step executes the assembled hooks. -/
+def stepHooks [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) :
+    StepHooks Provenance LocalLayout FrameExtra (MachineHooks.MachineState K U) C Value :=
+  let terminators := terminatorHooks h limits
+  let h := withValidation h limits
+  let discr := discriminantHooks h
   {
     assign := fun c dest value => MachineHooks.run (evalRvalueIntoPlace (rvalueHooks h limits) c value dest)
     evalPlace := fun c dest skip => MachineHooks.run (PlaceDynamic.evalPlace (projectionHooks h) c dest skip)
     writeDiscriminant := fun c variant dest => MachineHooks.run (Discriminant.writeDiscriminant discr c variant dest)
     storageLive := fun _ id => MachineHooks.run (MachineHooks.storageLiveDyn h.lifecycle.storage id .none)
     storageDead := fun _ id => MachineHooks.run (MachineHooks.storageDead h.lifecycle.storage id)
-    intrinsic := fun c intrinsic => MachineHooks.run do
-      let baseHooks : MemoryIntrinsicHooks Provenance (State K U) C := {
-        target := h.access.runtime.base
-        maxSizeOfVal := h.projection.maxSizeOfVal
-        layoutOf := h.casts.layoutOf
-        pointeeType := fun c ty => do
-          let some pointee ← h.casts.builtinDeref c ty true
-            | throw (.invalidProgram "copy intrinsic requires a pointer type")
-          pure pointee
-        readImmediate := fun _ => PlaceMachine.readImmediate h.access
-        checkAlign := h.atomics.checkPointerAlign
-        memCopy := fun _ source dest size nonoverlap =>
-          GlobalMemoryCopyMachine.genericCopy h.access h.addresses h.arithmetic source dest size 1 nonoverlap}
-      match intrinsic with
-      | .CopyNonOverlapping args =>
-        let hasMove :=
-          (args.source matches .Move _) ||
-          (args.destination matches .Move _) ||
-          (args.count matches .Move _)
-        if operands.deinitMovedPlace && hasMove then
-          evalCopyNonOverlappingDeinit h operands baseHooks c args
-        else
-          Intrinsics.evalNondivergingWith baseHooks
-            (fun c path op => OperandMachine.evalOperandAt operands c path op none)
-            c intrinsic
-      | _ =>
-        Intrinsics.evalNondivergingWith baseHooks
-          (fun c path op => OperandMachine.evalOperandAt operands c path op none)
-          c intrinsic
+    intrinsic := fun c intrinsic => MachineHooks.run (evalNondivergingIntrinsic h c intrinsic)
     -- Pinned Miri inherits rustc's empty counter hook.
     incrementConstEvalCounter := fun _ state => (state,.ok ())
-    returnFromCurrentFrame := ControlFlow.returnFromCurrentFrame control
+    returnFromCurrentFrame := ControlFlow.returnFromCurrentFrame terminators.toControlHooks
     beforeTerminator := fun c => MachineHooks.run (TerminatorMachine.beforeTerminatorWithChoice h.terminators (h.preemptionChoice c))
     terminator := ControlFlow.evalTerminator terminators }
 
+/-- Assignment uses the full place and rvalue implementation. -/
+theorem stepHooks_assign [DecidableEq K] (config : Config K U C O X Host) (limits : Limits)
+    (choice : C) (destination : Place) (rhs : Rvalue) (state : State K U) :
+    (stepHooks config limits).assign choice destination rhs state =
+      MachineHooks.run (evalRvalueIntoPlace (rvalueHooks (withValidation config limits) limits)
+        choice rhs destination) state := rfl
+
+/-- The canonical driver dispatches the actual selected terminator. -/
+theorem stepHooks_terminator [DecidableEq K] (config : Config K U C O X Host) (limits : Limits)
+    (choice : C) (term : Terminator) (state : State K U) :
+    (stepHooks config limits).terminator choice term state =
+      ControlFlow.evalTerminator (terminatorHooks config limits) choice term state := rfl
+
+/-- The intrinsic hook uses the same operand evaluation and checked memory copy
+as the standalone intrinsic action. -/
+theorem stepHooks_intrinsic [DecidableEq K] (config : Config K U C O X Host) (limits : Limits)
+    (choice : C) (intrinsic : NonDivergingIntrinsic) (state : State K U)
+    (hDeinit : config.deinitMovedPlace = false)
+    (hAccess : config.access.deinitMovedPlace = false) :
+    (stepHooks config limits).intrinsic choice intrinsic state =
+      MachineHooks.run (Intrinsics.evalNondivergingWith
+        (memoryIntrinsicHooks (withValidation config limits))
+        (fun c op => OperandMachine.evalOperand (operandHooks (withValidation config limits)) c op none)
+        choice intrinsic) state := by
+  have hOps : (operandHooks (withValidation config limits)).deinitMovedPlace = false := by
+    simp [operandHooks, deinitEnabled, withValidation, hDeinit, hAccess]
+  cases intrinsic <;> simp [stepHooks, evalNondivergingIntrinsic, hOps]
+
+/-- A jump keeps the actual target and has no other terminator effect. -/
+theorem stepHooks_goto [DecidableEq K] (config : Config K U C O X Host) (limits : Limits)
+    (choice : C) (term : Terminator) (target : BasicBlockId) (hints : Array LoopHintAttr)
+    (kind : term.kind = .Goto target hints) (state : State K U) :
+    (stepHooks config limits).terminator choice term state = ControlFlow.goToBlock target state := by
+  simp only [stepHooks, ControlFlow.evalTerminator, kind, Id.run, pure, Pure.pure]
+
+/-- A normal Return uses the assembled return operation, including copying the
+value into the caller, cleaning up the callee, and resuming its continuation. -/
+theorem stepHooks_return [DecidableEq K] (config : Config K U C O X Host) (limits : Limits)
+    (choice : C) (term : Terminator) (kind : term.kind = .Return) (state : State K U) :
+    (stepHooks config limits).terminator choice term state =
+      (stepHooks config limits).returnFromCurrentFrame choice false state := by
+  simp only [stepHooks, ControlFlow.evalTerminator, kind, Id.run, pure, Pure.pure]
+
 def step [DecidableEq K] (h : Config K U C O X Host) (limits : Limits) (c : C) (state : State K U) :
     StepResult (State K U) Bool :=
-  let (state', out) := Step.step (stepHooks h limits) c
-    { state with machine := { state.machine with pendingMoveDeinit := false } }
-  ({ state' with machine := { state'.machine with pendingMoveDeinit := false } }, out)
+  Step.step (stepHooks h limits) c state
 
 /-- Quantify runner resources as well as source choices. A bounded successful
 run alone establishes no unrestricted UB-freedom claim. -/

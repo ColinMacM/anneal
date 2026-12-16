@@ -36,15 +36,17 @@ structure AccessConfig (K User : Type) where
   memoryError : MemoryOperandError → StepError
   deinitMovedPlace : Bool := false
 
-private def treeError (status : BorrowTree.BorrowTreeAccessStatus) : StepError :=
+/-- Classify the exact status reported by the Tree Borrows access traversal. -/
+def treeError (write : Bool) (status : BorrowTree.BorrowTreeAccessStatus) : StepError :=
   match status with
   | .AccessFailure _ (.TransitionError ..)
   | .WildcardFailure _ (.TransitionError ..)
   | .WildcardFailure _ (.NoValidExposedReferences ..) =>
-    .undefinedBehavior s!"Tree Borrows: {reprStr status}"
+    .undefinedBehavior s!"Tree Borrows {if write then "write" else "read"} access: {reprStr status}"
   | _ => .invalidProgram s!"Tree Borrows invariant: {reprStr status}"
 
-private def bridge (state : AccessState K User) (action : MachineM K User A) :
+/-- Run a machine policy and retain its typed failure alongside the raw hook result. -/
+def bridge (state : AccessState K User) (action : MachineM K User A) :
     MachineHookResult (AccessState K User) A :=
   match action state.machine with
   | .ok value machine => ⟨{ state with machine }, .ok value⟩
@@ -74,7 +76,7 @@ def memoryAccess (config : AccessConfig K User) (write : Bool)
       (if write then .Write else .Read) tracker.global.protectedTags .VisitChildrenOfAccessed
     tree := accessed.tree
     if accessed.status != .Completed then
-      let error := treeError accessed.status
+      let error := treeError write accessed.status
       return ⟨{state with pendingError := some error}, tree, .error (reprStr error)⟩
   let sync := bridge state (config.syncAccess write allocId range)
   return ⟨sync.state, tree, sync.outcome⟩
@@ -86,22 +88,26 @@ def accessHooks (config : AccessConfig K User) :
   beforeMemoryRead := fun state tree _ id provenance range => memoryAccess config false state tree id provenance range
   beforeMemoryWrite := fun state tree _ id provenance range => memoryAccess config true state tree id provenance range }
 
-private def commit (config : AccessConfig K User)
+/-- Install the raw operation's memory and allocation snapshot on either exit. -/
+def commit (config : AccessConfig K User)
     (memory : MemoryState Provenance BorrowTree K) (hooks : AccessState K User)
     (touched : Option (AllocationAccessRef Provenance BorrowTree)) : M K User Unit :=
   modify fun state => { state with machine := config.retainTouched {hooks.machine with memory} touched }
 
-private def finish (config : AccessConfig K User) (hooks : AccessState K User)
+/-- Restore the typed machine error, when present, at the interpreter boundary. -/
+def finish (config : AccessConfig K User) (hooks : AccessState K User)
     (outcome : Except MemoryOperandError A) : M K User A := do
   match outcome with
   | .ok value => return value
   | .error error => throw (hooks.pendingError.getD (config.memoryError error))
 
-def takePendingMoveDeinit (deinitEnabled : Bool) : M K User Bool := do
-  let state ← get
-  let (machine', pendingFlag) := MachineHooks.takeLastPendingMoveDeinit state.machine
-  set { state with machine := machine' }
-  return deinitEnabled && pendingFlag
+def takePendingMoveDeinit (deinitEnabled : Bool) : M K User Bool :=
+  if !deinitEnabled then pure false
+  else do
+    let state ← get
+    let (machine', pendingFlag) := MachineHooks.takeLastPendingMoveDeinit state.machine
+    set { state with machine := machine' }
+    return pendingFlag
 
 def writeMemory [DecidableEq K] (config : AccessConfig K User)
     (willValidate : MemoryOperandLayout → Bool) (value : Immediate Provenance)
@@ -115,21 +121,30 @@ def writeMemory [DecidableEq K] (config : AccessConfig K User)
 
 def readImmediate [DecidableEq K] (config : AccessConfig K User) (operand : OpTy Provenance) :
     M K User (RvalueImmTy Provenance) := do
-  let shouldDeinit ← match operand.op with
-    | .indirect _ => takePendingMoveDeinit config.deinitMovedPlace
-    | .immediate _ =>
-      modify fun s => { s with machine := { s.machine with pendingMoveDeinit := false } }
-      pure false
-  let state ← get
-  let result := Miri.Interpreter.readImmediate state.machine.memory ⟨state.machine, none⟩ operand.op
-    (localMemoryLayout operand.layout) config.runtime config.ghostMode config.globalKind
-    config.globalHooks (accessHooks config) config.dynamicLayout
-  commit config result.memory result.hooks result.touched
-  let value ← finish config result.hooks result.outcome
-  if shouldDeinit then
-    if let .indirect mplace := operand.op then
-      writeMemory config (fun _ => false) .uninit ⟨mplace, operand.layout⟩
-  return ⟨value.value, operand.layout⟩
+  if !config.deinitMovedPlace then
+    let state ← get
+    let result := Miri.Interpreter.readImmediate state.machine.memory ⟨state.machine, none⟩ operand.op
+      (localMemoryLayout operand.layout) config.runtime config.ghostMode config.globalKind
+      config.globalHooks (accessHooks config) config.dynamicLayout
+    commit config result.memory result.hooks result.touched
+    let value ← finish config result.hooks result.outcome
+    return ⟨value.value, operand.layout⟩
+  else
+    let shouldDeinit ← match operand.op with
+      | .indirect _ => takePendingMoveDeinit true
+      | .immediate _ =>
+        modify fun s => { s with machine := { s.machine with pendingMoveDeinit := false } }
+        pure false
+    let state ← get
+    let result := Miri.Interpreter.readImmediate state.machine.memory ⟨state.machine, none⟩ operand.op
+      (localMemoryLayout operand.layout) config.runtime config.ghostMode config.globalKind
+      config.globalHooks (accessHooks config) config.dynamicLayout
+    commit config result.memory result.hooks result.touched
+    let value ← finish config result.hooks result.outcome
+    if shouldDeinit then
+      if let .indirect mplace := operand.op then
+        writeMemory config (fun _ => false) .uninit ⟨mplace, operand.layout⟩
+    return ⟨value.value, operand.layout⟩
 
 def readRaw [DecidableEq K] (config : AccessConfig K User) (operand : OpTy Provenance) :
     M K User (ImmediateOrPlace Provenance) := do
@@ -155,6 +170,34 @@ def writeMemoryRawUninit [DecidableEq K] (config : AccessConfig K User)
     config.globalHooks (rawAccessHooks config) config.dynamicLayout (fun _ => false)
   modify fun s => { s with machine := { result.hooks.machine with memory := result.memory } }
   finish config result.hooks result.outcome
+
+/-- Write uninitialized bytes across the full dynamic place, as required by
+retag-in-place. Unlike an immediate write, this also handles unsized places. -/
+def writeUninitMemory [DecidableEq K] (config : AccessConfig K User)
+    (place : MPlaceTy Provenance) : M K User Unit := do
+  let state ← get
+  let result := writeUninitToMplace state.machine.memory ⟨state.machine, none⟩
+    ⟨place.mplace, localMemoryLayout place.layout⟩ config.runtime config.ghostMode config.globalKind
+    config.globalHooks (accessHooks config) config.dynamicLayout
+  commit config result.memory result.hooks result.touched
+  finish config result.hooks result.outcome
+
+/-- Full-place uninitialization of a zero-sized memory place preserves every
+machine/stack field without resolving an allocation or invoking access hooks. -/
+theorem writeUninitMemory_zero [DecidableEq K]
+    (config : AccessConfig K User) (place : MPlaceTy Provenance)
+    (pointer : Pointer (Option Provenance)) (ty : Option Nat) (pointerSize : Size)
+    (unitLayout : localMemoryLayout place.layout =
+      ⟨Size.ZERO, Align.ONE, .Memory (sized := true), ty⟩)
+    (placeMemory : place.mplace = ⟨pointer, .none, none⟩)
+    (pointerMetadata : config.runtime.pointerSizeIn config.runtime.defaultAddressSpace = .ok pointerSize)
+    (retain : ∀ machine, config.retainTouched machine none = machine)
+    (state : State K User) :
+    writeUninitMemory config place state = .ok () state := by
+  simp only [writeUninitMemory, unitLayout, placeMemory]
+  simp only [zero_uninit_full_write (pointerSize := pointerSize) (pointerMetadata := pointerMetadata)]
+  simp [commit, finish, retain]
+  with_unfolding_all rfl
 
 def copyRawMPlace [DecidableEq K] (config : AccessConfig K User)
     (src dst : MPlaceTy Provenance) : M K User Unit := do
@@ -227,7 +270,7 @@ def initStackExtra (allocationTail : AllocId → Size → Align → MachineM K U
     let length := Miri.Concurrency.ByteSize.ofU64 size.bytes.toNat (by have h := UInt64.toNat_lt size.bytes; omega)
     let allocation := Miri.Concurrency.VClockAlloc.newAllocation length (clocks.clock.index index) index
     modify fun machine => {machine with raceAllocations :=
-      (machine.raceAllocations.filter fun entry => entry.1 != id).push (id, allocation)}
+      (machine.raceAllocations.insert id allocation)}
   allocationTail id size align
   return tree
 
@@ -238,9 +281,37 @@ structure AllocationConfig (K User : Type) where
   nativeDrop : Option (Allocation Provenance Unit → M K User Unit) := none
   diagnostic : AllocId → Size → Align → MachineM K User Unit
   allocationTail : AllocId → Size → Align → MachineM K User Unit
+  /-- Source allocation backtraces need the actual active stack at allocation
+  time. Disabled configurations do not inspect or retain that stack. -/
+  allocationBacktrace : Option (AllocId → MemoryKind K → M K User Unit) := none
+  /-- Per-kind source allocation spans are saved after backtrace collection. -/
+  allocationSpan : AllocId → Size → Align → MachineM K User Unit := fun _ _ _ => pure ()
+  /-- Roll back side indices only when initialization failed before insertion. -/
+  discardUninserted : AllocId → MachineM K User Unit := fun _ => pure ()
   /-- Actual address-map allocation with the existing root tag. This must not
   replace the tag or derive an absolute address from allocation identity. -/
   adjustRootAddress : AllocId → BorTag → M K User (Pointer Provenance)
+
+/-- Lift a machine-only allocation effect, retaining its result state on either exit. -/
+def allocationMachine (action : MachineM K User A) : M K User A := fun state =>
+  match action state.machine with
+  | .ok value machine => .ok value {state with machine}
+  | .error error machine => .error error {state with machine}
+
+/-- Source init_allocation order: diagnostics, tree/race/weak extras, optional
+allocation-time stack capture, then per-kind allocation span. Every callback
+sees the same reserved ID before it is published as live memory. -/
+def initializeAllocation (config : AllocationConfig K User) (id : AllocId)
+    (kind : MemoryKind K) (size : Size) (align : Align) : M K User BorrowTree := do
+  allocationMachine (config.diagnostic id size align)
+  let tree ← allocationMachine (initStackExtra config.allocationTail id size align)
+  try
+    if let some capture := config.allocationBacktrace then capture id kind
+    allocationMachine (config.allocationSpan id size align)
+    return tree
+  catch error =>
+    allocationMachine (config.discardUninserted id)
+    throw error
 
 /-- Actual uninitialized stack allocation, with root/tree/clock effects
 retained when a later root-address adjustment fails. -/
@@ -261,19 +332,9 @@ def allocateStackRaw [DecidableEq K] (config : AllocationConfig K User) (size : 
     let id ← match reserved with
       | .ok id => pure id
       | .error e => throw (.resourceExhaustion s!"stack allocation ID: {repr e}")
-    let initialized : MachineM K User BorrowTree := do
-      config.diagnostic id size align
-      initStackExtra config.allocationTail id size align
-    let state ← get
-    let tree ← match initialized state.machine with
-      | .ok tree machine =>
-        set {state with machine}
-        pure tree
-      | .error error machine =>
-        set {state with machine}
-        throw error
+    let tree ← initializeAllocation config id .stack size align
     modify fun state => {state with machine := {state.machine with memory :=
-      {state.machine.memory with live := state.machine.memory.live.push (id, ⟨.stack, allocation.withExtra tree⟩)}}}
+      {state.machine.memory with live := state.machine.memory.live.insert id ⟨.stack, allocation.withExtra tree⟩}}}
     let state ← get
     let tag ← match state.machine.borrowTracker with
       | none => pure BorTag.one
@@ -285,7 +346,7 @@ def allocateStackRaw [DecidableEq K] (config : AllocationConfig K User) (size : 
     return pointer.withOptionalProvenance
   catch error =>
     if allocation.nativeBuffer.isSome then
-      let retained := (← get).machine.memory.live.any fun (_,entry) => entry.allocation.nativeBuffer == allocation.nativeBuffer
+      let retained := (← get).machine.memory.live.any fun _ entry => entry.allocation.nativeBuffer == allocation.nativeBuffer
       unless retained do
         let some drop := config.nativeDrop | throw (.invalidProgram "native stack backing lacks drop capability")
         drop allocation
@@ -300,15 +361,31 @@ def allocateStack [DecidableEq K] (config : AllocationConfig K User) (layout : L
   let pointer ← allocateStackRaw config layout.layout.size layout.layout.align.abi
   return ⟨⟨pointer,.none,none⟩,layout⟩
 
+/-- Free a temporary stack allocation if `action` fails, preserving the original error. -/
+def cleanupStackAllocOnError
+    (deallocateStack : Pointer (Option Provenance) → M K User Unit)
+    (ptr : Pointer (Option Provenance))
+    (action : M K User A) : M K User A := fun s =>
+  match action s with
+  | .ok val s' => .ok val s'
+  | .error err s' =>
+    match deallocateStack ptr s' with
+    | .ok () s'' => .error err s''
+    | .error _ s'' => .error err s''
+
 /-- Non-failing evaluation-time snapshot for `CopyNonOverlapping` in
 `deinitMovedPlace` mode: when `origOp` is a sized indirect place backed by a
 live in-bounds allocation, copies its raw evaluation-time bytes into a fresh
 stack buffer and, when `isMove = true` and the place is aligned and mutable,
 marks the moved source bytes raw `.uninit` immediately so later operands observe
 move invalidation; otherwise returns `none` without mutating state so `copyWith`
-reports the canonical error in `(count, src, dst)` read order. -/
+reports the canonical error in `(count, src, dst)` read order. If a fallible
+operation fails after the snapshot stack slot is allocated, frees that slot
+before rethrowing the original error. -/
 def trySnapshotMPlace [DecidableEq K] (config : AccessConfig K User)
-    (allocCfg : AllocationConfig K User) (origOp : OpTy Provenance)
+    (allocCfg : AllocationConfig K User)
+    (deallocateStack : Pointer (Option Provenance) → M K User Unit)
+    (origOp : OpTy Provenance)
     (isMove : Bool) :
     M K User (Option (MPlaceTy Provenance)) := do
   let .indirect mplace := origOp.op | return none
@@ -324,16 +401,17 @@ def trySnapshotMPlace [DecidableEq K] (config : AccessConfig K User)
   | .error _ => return none
   | .ok _ =>
     let snap ← allocateStack allocCfg origOp.layout
-    copyRawMPlace config ⟨{ mplace with misaligned := none }, origOp.layout⟩ snap
-    if isMove && mplace.misaligned.isNone then
-      let state ← get
-      let checkWrite :=
-        getPlaceAllocMut state.machine.memory ⟨state.machine, none⟩ probePlace
-          config.runtime config.ghostMode config.globalKind config.globalHooks
-          (rawAccessHooks config) config.dynamicLayout
-      match checkWrite.outcome with
-      | .ok _ => writeMemoryRawUninit config ⟨mplace, origOp.layout⟩
-      | .error _ => pure ()
+    cleanupStackAllocOnError deallocateStack snap.mplace.ptr do
+      copyRawMPlace config ⟨{ mplace with misaligned := none }, origOp.layout⟩ snap
+      if isMove && mplace.misaligned.isNone then
+        let state ← get
+        let checkWrite :=
+          getPlaceAllocMut state.machine.memory ⟨state.machine, none⟩ probePlace
+            config.runtime config.ghostMode config.globalKind config.globalHooks
+            (rawAccessHooks config) config.dynamicLayout
+        match checkWrite.outcome with
+        | .ok _ => writeMemoryRawUninit config ⟨mplace, origOp.layout⟩
+        | .error _ => pure ()
     return some snap
 
 /-- Read an indirect operand whose evaluation-time bytes were snapshotted into
@@ -441,7 +519,7 @@ def retagHooks [DecidableEq K] (access : AccessConfig K User) (queries : RetagQu
   reconstructImmediate := queries.reconstructImmediate
   preparePlaceProtection := queries.preparePlaceProtection
   ensureTreeExtra := queries.ensureTreeExtra
-  writeUninit := writeMemory access (fun _ => false) .uninit }
+  writeUninit := writeUninitMemory access }
 
 /-- Bind canonical typed places and actual retag/race hooks to the existing
 rvalue interpreter. The supplied evaluator is normally PlaceDynamic.evalPlace;

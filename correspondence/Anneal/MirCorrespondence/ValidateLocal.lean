@@ -506,6 +506,7 @@ theorem readDiscriminant_validity_scalar_enum
       (.Union (value := .Int (toMiriInteger tagW) tagS)) st =
       .ok (refLocalLayoutForTy types (.int (intWidthOfMiriInteger (toMiriInteger tagW)) tagS)) st := rfl
   dsimp only [Miri.Interpreter.Discriminant.readDiscriminant,
+    Miri.Interpreter.Discriminant.readTag,
     refValidityDiscriminantHooks, bind, Bind.bind, EStateM.bind]
   rw [mem_refLocalLayoutForTy_ty, h_dl]
   dsimp only [bind, Bind.bind, EStateM.bind]

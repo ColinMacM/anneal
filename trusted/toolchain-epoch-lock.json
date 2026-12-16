@@ -5,7 +5,7 @@
   "raw_mir_wire_version": 1,
   "capture_rustc_commit": "f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1",
   "capture_rustc_channel": "nightly-2026-05-31",
-  "lean_miri_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+  "lean_miri_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
   "lean_miri_rustc_commit": "8144389c895da997dbdecaa635e41d6a50be6ffd",
   "rust_reference_commit": "a286e1ecb8ce193d50056e4bb042eea9b23876ef",
   "minirust_commit": "d821c6e3a3d358fa8a556774dc12b4aa5d0d65ed",

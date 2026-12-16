@@ -342,30 +342,22 @@ noncomputable def refOperandLeaves (types : List MirTy) :
     .error (.unsupported "RuntimeChecks unsupported on Day 1") st
   boolLayout := fun _ st => .ok (refLocalLayoutForTy types .bool) st
   -- `Miri.Interpreter.Panic.assertPanic` evaluates diagnostic operands inside
-  -- `BoundsCheck` / `MisalignedPointerDereference` via `OperandPath.assertion`
-  -- (`#[.field "kind", .field "message", .field field]`, plus `.constant`).
-  -- `toMiriAssertKind` populates them with `refAssertDummyOperand` (a zero
-  -- `usize` constant whose `TyId` may fall outside `RefProg.types`), so resolve
-  -- that path to a synthetic zero `usize` immediate without requiring `types`.
-  -- Function-item operands of `Call` terminators resolve to `fnTyBase`-tagged
-  -- zero-sized immediates.
-  constantAt := fun _ path c _ st =>
-    match path.toList with
-    | [.field "kind", .field "message", .field _, .field "constant"] =>
+  -- `BoundsCheck` / `MisalignedPointerDereference` (`refAssertDummyOperand`,
+  -- tagged with `span := ⟨2⟩`). Function-item operands of `Call` terminators
+  -- carry `span := ⟨1⟩` and resolve to `fnTyBase`-tagged zero-sized immediates.
+  -- All user `toMiriOperand` constants carry `span := ⟨0⟩` and go through
+  -- `refEvalConstOperand`.
+  constant := fun _ c _ st =>
+    match c with
+    | ⟨⟨2⟩, none, .Val (.Scalar (.Int 0 8)) _⟩ =>
       .ok ⟨.immediate (.scalar (.fromScalarInt (miriScalar .isize 0))),
         refLocalLayoutForTy types (.int .isize false)⟩ st
-    | _ =>
-      match c with
-      | ⟨_, _, .Val .ZeroSized fnTyId⟩ =>
-        if path == (Miri.Interpreter.OperandPath.instruction "function").push
-            (.field "constant") then
-          if Nat.ble (fnTyBase types) fnTyId then
-            .ok ⟨.immediate .uninit, ⟨fnTyId, refUnitLayoutData⟩⟩ st
-          else
-            .error (.unsupported "invalid function TyId") st
-        else
-          refEvalConstOperand types c st
-      | _ => refEvalConstOperand types c st
+    | ⟨⟨1⟩, none, .Val .ZeroSized fnTyId⟩ =>
+      if Nat.ble (fnTyBase types) fnTyId then
+        .ok ⟨.immediate .uninit, ⟨fnTyId, refUnitLayoutData⟩⟩ st
+      else
+        .error (.unsupported "invalid function TyId") st
+    | _ => refEvalConstOperand types c st
 }
 
 /-- Padding decision of `copy_op_no_validate`, matching
@@ -483,7 +475,6 @@ noncomputable def refValidityOperandHooks (types : List MirTy) :
   boolLayout := (refOperandLeaves types).boolLayout
   constant := fun _ _ _ st =>
     .error (.unsupported "constant unused in validity") st
-  constantAt := (refOperandLeaves types).constantAt
   deinitMovedPlace := true
 }
 
@@ -728,6 +719,7 @@ Day 1, `borrowTracker = none`). -/
 noncomputable def refRetagHooks :
     Miri.Interpreter.TypedRetag.Hooks Unit RefUser := {
   typeShape := fun _ st => .error (.unsupported "retag unsupported") st
+  instanceDefinition := fun fnTag st => .ok fnTag st
   builtinDeref := fun _ st => .error (.unsupported "retag unsupported") st
   referencePointee := fun _ st => .error (.unsupported "retag unsupported") st
   isUnpin := fun _ st => .ok true st
@@ -996,6 +988,7 @@ noncomputable def refIntrinsicHooks (types : List MirTy) :
       {
         registry := fun _ => Miri.Interpreter.FunctionPointers.Registry.empty
         putRegistry := fun u _ => u
+        instanceArgs := fun _ st => .ok Array.empty st
         crossCrateInlineAlways := false
         inlineNever := fun _ st => .ok false st
         chooseSalt := fun st => .error (.unsupported "fnPtr unsupported") st
@@ -1287,6 +1280,7 @@ noncomputable def PurePanicHooks.toMiriHooks
       .error (.unsupported "panic unsupported on Day 1") st
     langItem := fun c item st =>
       PurePanicHooks.liftLangItem st (h.langItem c item)
+    itemInstance := fun _ defId _ st => .ok defId st
     genericParameters := fun _ _ st => .ok Array.empty st
     evalOperand := h.evalOperand
   }
@@ -1373,6 +1367,7 @@ noncomputable def refExecutionConfig (rp : RefProg) :
     functions := {
       registry := fun _ => Miri.Interpreter.FunctionPointers.Registry.empty
       putRegistry := fun u _ => u
+      instanceArgs := fun _ st => .ok Array.empty st
       crossCrateInlineAlways := false
       inlineNever := fun _ st => .ok false st
       chooseSalt := fun st => .error (.unsupported "fnPtr unsupported") st
@@ -1397,22 +1392,22 @@ noncomputable def refExecutionConfig (rp : RefProg) :
           else
             .ok (.FnDef (tyId - fnTyBase types) Array.empty) st
         resolve := fun _ defId _ st =>
-          .ok { kind := .Item defId, args := Array.empty } st
+          .ok defId st
+        instanceKind := fun defId st => .ok (.Item defId) st
+        instanceArgs := fun _ st => .ok Array.empty st
+        itemInstance := fun defId _ st => .ok defId st
         fnAbiOfFnPtr := fun _ _ _ st =>
           .error (.unsupported "fnPtr calls unsupported on Day 1") st
         fnAbiOfInstance := fun _ fnInstance extra st =>
           if !extra.isEmpty then
             .error (.unsupported "variadic calls unsupported") st
           else
-            match fnInstance.kind with
-            | .Item fnTag =>
-              match refResolveCalleeBody rp fnTag with
-              | none => .error (.unsupported "missing callee ABI") st
-              | some (rbody, localTys) =>
-                match refFnAbiOfBody types rbody localTys with
-                | .ok abi => .ok abi st
-                | .error e => .error e st
-            | _ => .error (.unsupported "non-Item call unsupported") st
+            match refResolveCalleeBody rp fnInstance with
+            | none => .error (.unsupported "missing callee ABI") st
+            | some (rbody, localTys) =>
+              match refFnAbiOfBody types rbody localTys with
+              | .ok abi => .ok abi st
+              | .error e => .error e st
         isRustCall := fun _ => false
         rustAbi := ()
         checkArgumentCompat := fun _ callerAbi calleeAbi st =>
@@ -1434,16 +1429,13 @@ noncomputable def refExecutionConfig (rp : RefProg) :
         isForeignItem := fun _ st => .ok false st
         symbolName := fun _ st => .ok "" st
         loadMir := fun _ fnInstance st =>
-          match fnInstance.kind with
-          | .Item fnTag =>
-            match refResolveCalleeBody rp fnTag with
-            | none => .error (.unsupported "missing callee MIR") st
-            | some (rbody, _) =>
-              .ok {
-                identity := Miri.Interpreter.BodyIdentity.ofCanonicalIndex fnTag
-                body := toMiriBody types rbody
-              } st
-          | _ => .error (.unsupported "non-Item loadMir unsupported") st
+          match refResolveCalleeBody rp fnInstance with
+          | none => .error (.unsupported "missing callee MIR") st
+          | some (rbody, _) =>
+            .ok {
+              identity := Miri.Interpreter.BodyIdentity.ofCanonicalIndex fnInstance
+              body := toMiriBody types rbody
+            } st
         backend := { selection := fun _ => .ok .none }
         dynSymName := fun _ => ""
         foreignScope := fun act => act
@@ -1453,6 +1445,7 @@ noncomputable def refExecutionConfig (rp : RefProg) :
     }
     virtual := {
       compiler := {
+        instanceArgs := fun _ st => .ok Array.empty st
         classifyReceiver := fun _ st => .ok .other st
         fieldLayout := fun _ _ st =>
           .error (.unsupported "virtual calls unsupported on Day 1") st
@@ -1506,7 +1499,6 @@ noncomputable def refExecutionConfig (rp : RefProg) :
     rvalues := {
       threadLocalPointer := fun _ _ st =>
         .error (.unsupported "ThreadLocalRef unsupported on Day 1") st
-      normalize := fun _ ty st => .ok ty st
     }
     discriminant := refDiscriminantLeaves types
     scalar := refScalarLeaves types

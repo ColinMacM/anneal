@@ -2647,7 +2647,7 @@ theorem refExtractOneCallerAllocV2_of_allocByteSliceRel
       Miri.TreeBorrows.BorrowTree Unit)
     (h_id : cur.allocId = orig.allocId)
     (h_mid : refExactAllocIdV2 orig.allocId = some mid)
-    (h_find : memory.live.find? (fun e => e.1 == mid) = some (mid, entry))
+    (h_find : memory.live[mid]? = some entry)
     (h_rel : AllocByteSliceRel raw cur entry.allocation) :
     refExtractOneCallerAllocV2 memory orig = cur := by
   let ⟨h_live, h_al, _, h_bytes, rawAlloc, extra, h_fb, h_ma⟩ := h_rel
@@ -2694,31 +2694,7 @@ theorem refExtractOneCallerAllocV2_of_allocByteSliceRel
     subst h_id; subst h_bytes; subst h_live
     rfl
 
-private theorem allocId_ofUInt64_value {u : UInt64} {mid : Miri.Memory.AllocId}
-    (h_mid : Miri.Memory.AllocId.ofUInt64 u = some mid) :
-    mid.value = u := by
-  dsimp only [Miri.Memory.AllocId.ofUInt64] at h_mid
-  cases h_z : decide (u = 0) with
-  | true =>
-    rw [dite_pos_eq (of_decide_eq_true h_z)] at h_mid
-    cases h_mid
-  | false =>
-    have h_nz : ¬ (u = 0) := of_decide_eq_false h_z
-    rw [dite_eq_right_of_eq_false (eq_false h_nz)] at h_mid
-    injection h_mid with h_eq
-    rw [← h_eq]
-
-private theorem refExactAllocIdV2_value {aid : Trusted.MirAst.AllocId}
-    {mid : Miri.Memory.AllocId} (h_mid : refExactAllocIdV2 aid = some mid) :
-    mid.value = UInt64.ofNat aid := by
-  dsimp only [refExactAllocIdV2] at h_mid
-  cases h_fit : refAllocIdFitsU64V2 aid with
-  | false => rw [h_fit] at h_mid; cases h_mid
-  | true =>
-    rw [h_fit] at h_mid
-    exact allocId_ofUInt64_value h_mid
-
-/-- Stack framing for `refExtractCallerMemoryV2`: pushing a fresh callee stack
+/-- Stack framing for `refExtractCallerMemoryV2`: inserting a fresh callee stack
 allocation whose `allocId` does not occur in `orig.allocations` leaves
 `refExtractCallerMemoryV2 orig memory` bit-for-bit unchanged. -/
 theorem refExtractCallerMemoryV2_push_fresh_stack
@@ -2727,16 +2703,16 @@ theorem refExtractCallerMemoryV2_push_fresh_stack
     (stackEntry : Miri.Memory.LocalAllocation Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit)
     (h_fresh : ∀ a, a ∈ orig.allocations →
-      UInt64.ofNat a.allocId ≠ stackId.value) :
+      a.allocId ≠ stackId.value) :
     refExtractCallerMemoryV2 orig
-        { memory with live := memory.live.push (stackId, stackEntry) } =
+        { memory with live := memory.live.insert stackId stackEntry } =
       refExtractCallerMemoryV2 orig memory := by
   dsimp only [refExtractCallerMemoryV2]
   apply congrArg CallerMemory.mk
   have h_map : ∀ (xs : List Trusted.MirSemantics.Allocation),
-      (∀ a, a ∈ xs → UInt64.ofNat a.allocId ≠ stackId.value) →
+      (∀ a, a ∈ xs → a.allocId ≠ stackId.value) →
       xs.map (refExtractOneCallerAllocV2
-        { memory with live := memory.live.push (stackId, stackEntry) }) =
+        { memory with live := memory.live.insert stackId stackEntry }) =
       xs.map (refExtractOneCallerAllocV2 memory) := by
     intro xs
     induction xs with
@@ -2744,64 +2720,49 @@ theorem refExtractCallerMemoryV2_push_fresh_stack
     | cons a rest ih =>
       intro h_fr
       dsimp only [List.map]
-      have h_ne : UInt64.ofNat a.allocId ≠ stackId.value :=
+      have h_ne : a.allocId ≠ stackId.value :=
         h_fr a (List.Mem.head rest)
       have h_one :
           refExtractOneCallerAllocV2
-              { memory with live := memory.live.push (stackId, stackEntry) } a =
+              { memory with live := memory.live.insert stackId stackEntry } a =
             refExtractOneCallerAllocV2 memory a := by
         dsimp only [refExtractOneCallerAllocV2]
         cases h_mid : refExactAllocIdV2 a.allocId with
         | none => rfl
         | some mid =>
-          have h_mid_val := refExactAllocIdV2_value h_mid
-          have h_beq_false : (stackId == mid) = false := by
-            cases h_eq : (stackId == mid) with
-            | false => rfl
-            | true =>
-              have h_id_eq : stackId = mid := eq_of_beq h_eq
-              exact False.elim (h_ne (h_mid_val.symm.trans
-                (congrArg Miri.Memory.AllocId.value h_id_eq.symm)))
+          have h_mid_val := refExactAllocIdV2_toNat h_mid
+          have h_ne_id : stackId ≠ mid := fun h_eq =>
+            h_ne (h_mid_val.symm.trans (congrArg Miri.Memory.AllocId.value h_eq.symm))
           have h_find_eq :
-              (memory.live.push (stackId, stackEntry)).find?
-                  (fun e => e.1 == mid) =
-                memory.live.find? (fun e => e.1 == mid) := by
-            rw [← Array.find?_toList, ← Array.find?_toList, Array.toList_push]
-            induction memory.live.toList with
-            | nil =>
-              dsimp only [List.nil_append, List.find?]
-              rw [h_beq_false]
-            | cons r rs ih_l =>
-              dsimp only [List.cons_append, List.find?]
-              cases r.1 == mid with
-              | true => rfl
-              | false => exact ih_l
+              (memory.live.insert stackId stackEntry)[mid]? =
+                memory.live[mid]? := by
+            simp [Std.ExtTreeMap.getElem?_insert, h_ne_id]
           dsimp only
           rw [h_find_eq]
       rw [h_one, ih (fun x hx => h_fr x (List.Mem.tail a hx))]
   exact h_map orig.allocations h_fresh
 
-/-- Stack deallocation framing for `refExtractCallerMemoryV2`: removing a
+/-- Stack deallocation framing for `refExtractCallerMemoryV2`: erasing a
 non-caller stack allocation from `memory.live` leaves
 `refExtractCallerMemoryV2 orig memory` bit-for-bit unchanged. -/
 theorem refExtractCallerMemoryV2_filter_stack
     (orig : CallerMemory) (memory : RefMiriMem)
     (stackId : Miri.Memory.AllocId)
-    (dead' : Array Miri.Memory.DeadAllocation)
+    (dead' : Std.ExtTreeMap Miri.Memory.AllocId Miri.Memory.DeadAllocation)
     (h_fresh : ∀ a, a ∈ orig.allocations →
-      UInt64.ofNat a.allocId ≠ stackId.value) :
+      a.allocId ≠ stackId.value) :
     refExtractCallerMemoryV2 orig
         { memory with
-          live := memory.live.filter (fun e => e.1 != stackId)
+          live := memory.live.erase stackId
           dead := dead' } =
       refExtractCallerMemoryV2 orig memory := by
   dsimp only [refExtractCallerMemoryV2]
   apply congrArg CallerMemory.mk
   have h_map : ∀ (xs : List Trusted.MirSemantics.Allocation),
-      (∀ a, a ∈ xs → UInt64.ofNat a.allocId ≠ stackId.value) →
+      (∀ a, a ∈ xs → a.allocId ≠ stackId.value) →
       xs.map (refExtractOneCallerAllocV2
         { memory with
-          live := memory.live.filter (fun e => e.1 != stackId)
+          live := memory.live.erase stackId
           dead := dead' }) =
       xs.map (refExtractOneCallerAllocV2 memory) := by
     intro xs
@@ -2810,49 +2771,25 @@ theorem refExtractCallerMemoryV2_filter_stack
     | cons a rest ih =>
       intro h_fr
       dsimp only [List.map]
-      have h_ne : UInt64.ofNat a.allocId ≠ stackId.value :=
+      have h_ne : a.allocId ≠ stackId.value :=
         h_fr a (List.Mem.head rest)
       have h_one :
           refExtractOneCallerAllocV2
               { memory with
-                live := memory.live.filter (fun e => e.1 != stackId)
+                live := memory.live.erase stackId
                 dead := dead' } a =
             refExtractOneCallerAllocV2 memory a := by
         dsimp only [refExtractOneCallerAllocV2]
         cases h_mid : refExactAllocIdV2 a.allocId with
         | none => rfl
         | some mid =>
-          have h_mid_val := refExactAllocIdV2_value h_mid
+          have h_mid_val := refExactAllocIdV2_toNat h_mid
+          have h_ne_id : stackId ≠ mid := fun h_eq =>
+            h_ne (h_mid_val.symm.trans (congrArg Miri.Memory.AllocId.value h_eq.symm))
           have h_find_eq :
-              (memory.live.filter (fun e => e.1 != stackId)).find?
-                  (fun e => e.1 == mid) =
-                memory.live.find? (fun e => e.1 == mid) := by
-            rw [← Array.find?_toList, ← Array.find?_toList, Array.toList_filter]
-            induction memory.live.toList with
-            | nil => rfl
-            | cons r rs ih_l =>
-              dsimp only [List.filter, List.find?]
-              cases h_neq : (r.1 != stackId) with
-              | true =>
-                dsimp only [List.find?]
-                cases r.1 == mid with
-                | true => rfl
-                | false => exact ih_l
-              | false =>
-                have h_eq_s : r.1 = stackId := by
-                  dsimp only [bne] at h_neq
-                  cases h_b : (r.1 == stackId) with
-                  | false => rw [h_b] at h_neq; cases h_neq
-                  | true => exact eq_of_beq h_b
-                have h_beq_a : (r.1 == mid) = false := by
-                  rw [h_eq_s]
-                  cases h_b : (stackId == mid) with
-                  | false => rfl
-                  | true =>
-                    exact False.elim (h_ne (h_mid_val.symm.trans
-                      (congrArg Miri.Memory.AllocId.value (eq_of_beq h_b).symm)))
-                rw [h_beq_a]
-                exact ih_l
+              (memory.live.erase stackId)[mid]? =
+                memory.live[mid]? := by
+            simp [Std.ExtTreeMap.getElem?_erase, h_ne_id]
           dsimp only
           rw [h_find_eq]
       rw [h_one, ih (fun x hx => h_fr x (List.Mem.tail a hx))]
@@ -3048,7 +2985,8 @@ theorem evalRefStepV2_eq_liftCore_of_lt (rp : RefProg) (rs : RefState)
       | termination te => cases te <;> rfl
       | invalidProgram _ | unsupported _ | resourceExhaustion _
       | machineStop _ | invalidBlock _ | frameIndexChanged
-      | expectedMirLocation | retagWriteToReadOnly | callback _ => rfl
+      | expectedMirLocation | retagWriteToReadOnly | callback _
+      | hostStdioRequest _ => rfl
 
 /-- Whenever `rs.stepsExecuted ≥ rs.maxSteps`, `evalRefStepV2 rp 0 rs` returns
 `.exhaustedStepLimit`. -/

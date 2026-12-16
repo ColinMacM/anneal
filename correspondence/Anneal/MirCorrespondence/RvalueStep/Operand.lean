@@ -521,104 +521,26 @@ theorem operandMachine_evalPlaceToOp_eq (rp : RefProg) (c : Choice)
           rw [array_forIn_singleton]
           exact ⟨_, _, rfl, rfl⟩
 
-private theorem path_push_const_beq_fn_false
-    {path : Miri.Interpreter.OperandPath}
-    (h_ne : path ≠ Miri.Interpreter.OperandPath.instruction "function") :
-    (path.push (.field "constant") ==
-      (Miri.Interpreter.OperandPath.instruction "function").push
-        (.field "constant")) = false := by
-  cases h_b : (path.push (.field "constant") ==
-      (Miri.Interpreter.OperandPath.instruction "function").push
-        (.field "constant")) with
-  | false => rfl
-  | true =>
-    exact False.elim (h_ne (by
-      have h_arr : path.push (.field "constant") =
-          (Miri.Interpreter.OperandPath.instruction "function").push
-            (.field "constant") := eq_of_beq h_b
-      have h_list := congrArg Array.toList h_arr
-      rw [Array.toList_push, Array.toList_push] at h_list
-      have h_eq := List.append_cancel_right h_list
-      cases path; dsimp only at h_eq; exact congrArg Array.mk h_eq))
-
-/-- Function-item dispatch arm of `refOperandLeaves`'s `constantAt`, which every
-operand path outside `OperandPath.assertion` reaches. -/
-noncomputable def refConstantAtFnArm (types : List MirTy)
-    (path : Miri.Interpreter.OperandPath) (c : Miri.MIR.ConstOperand)
-    (st : Miri.Interpreter.MachineHooks.State Unit RefUser) :
-    EStateM.Result Miri.Interpreter.StepError
-      (Miri.Interpreter.MachineHooks.State Unit RefUser)
-      (Miri.Interpreter.OpTy Miri.Memory.Provenance) :=
-  match c with
-  | ⟨_, _, .Val .ZeroSized fnTyId⟩ =>
-    if path == (Miri.Interpreter.OperandPath.instruction "function").push
-        (.field "constant") then
-      if Nat.ble (fnTyBase types) fnTyId then
-        .ok ⟨.immediate .uninit, ⟨fnTyId, refUnitLayoutData⟩⟩ st
-      else
-        .error (.unsupported "invalid function TyId") st
-    else
-      refEvalConstOperand types c st
-  | _ => refEvalConstOperand types c st
-
-/-- At an operand path other than `OperandPath.instruction "function"` whose
-`constantAt` dispatch reaches `refConstantAtFnArm` (`h_arm`, closed by `rfl`
-for concrete non-assertion paths), `constantAt` is `refEvalConstOperand`. -/
-theorem refConstantAt_eq_of_ne_fn (rp : RefProg) (c : Choice)
-    (path : Miri.Interpreter.OperandPath)
-    (h_fn : path ≠ Miri.Interpreter.OperandPath.instruction "function")
-    (h_arm : ∀ (mc : Miri.MIR.ConstOperand)
-      (known : Option Miri.Interpreter.LocalLayout)
-      (st : Miri.Interpreter.MachineHooks.State Unit RefUser),
-      (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constantAt
-        c (path.push (.field "constant")) mc known st =
-        refConstantAtFnArm rp.types (path.push (.field "constant")) mc st) :
-    ∀ (mc : Miri.MIR.ConstOperand)
-      (known : Option Miri.Interpreter.LocalLayout)
-      (st : Miri.Interpreter.MachineHooks.State Unit RefUser),
-      (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constantAt
-        c (path.push (.field "constant")) mc known st =
-        refEvalConstOperand rp.types mc st := by
-  intro mc known st
-  rw [h_arm]
-  cases mc with
-  | mk sp ut v =>
-    cases v with
-    | Val cv ty =>
-      cases cv with
-      | ZeroSized =>
-        dsimp only [refConstantAtFnArm]
-        rw [path_push_const_beq_fn_false h_fn]
-        rfl
-      | _ => rfl
-    | _ => rfl
-
-theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
+theorem operandMachine_evalOperand_eq (rp : RefProg) (c : Choice)
     (ctx : SimFrameCtx) (rbody : RefBody) (blockIdx : BasicBlockId) (stmtIdx : Nat)
     (bodyLocals : List MirTy) (slots : List LocalSlot) (cache : List Bool)
     (amem : MemoryState)
     (mem : Miri.Memory.MemoryState Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit)
     (ctrl : Miri.Interpreter.TerminatorMachine.Control Unit)
-    (cm : CallerMemory) (path : Miri.Interpreter.OperandPath)
+    (cm : CallerMemory)
     (rop : RefOperand) (op : Operand) (tyOk : MirTy → Bool)
     (known : Option LocalLayout)
     (h_locs : decodeLocalTys rp.types rbody.locals = some bodyLocals)
     (h_c_len : cache.length = bodyLocals.length)
-    (h_path : ∀ (mc : Miri.MIR.ConstOperand)
-      (known' : Option Miri.Interpreter.LocalLayout)
-      (st' : Miri.Interpreter.MachineHooks.State Unit RefUser),
-      (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constantAt
-        c (path.push (.field "constant")) mc known' st' =
-        refEvalConstOperand rp.types mc st')
     (h_inv : SlotsMatchTys bodyLocals slots)
     (h_op : decodeOperand rp.types rop = some op)
     (h_known : operandKnownOk rp.types bodyLocals cache op known) :
     let st := mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots cache
       mem ctrl cm
-    let res := Miri.Interpreter.OperandMachine.evalOperandAt
+    let res := Miri.Interpreter.OperandMachine.evalOperand
       (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp))
-      c path (toMiriOperand rp.types rop) known st
+      c (toMiriOperand rp.types rop) known st
     match evalOperandToSlot bodyLocals slots amem tyOk op with
     | .error k =>
       ∃ err st', res = .error err st' ∧ stepErrorFaultKind err = some k
@@ -685,8 +607,7 @@ theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
         rw [h_ty] at h_ev
         let ⟨err, st', h_err, h_fk⟩ := h_ev
         refine ⟨err, st', ?_, h_fk⟩
-        dsimp only [res, Miri.Interpreter.OperandMachine.evalOperandAt,
-          Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
+        dsimp only [res, Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
         rw [h_deinit]
         dsimp only [Bool.not, ite_false_eq, bind, Bind.bind, EStateM.bind]
         rw [h_err]
@@ -696,8 +617,7 @@ theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
           rw [h_ty, h_sl] at h_ev
           let ⟨err, st', h_err, h_fk⟩ := h_ev
           refine ⟨err, st', ?_, h_fk⟩
-          dsimp only [res, Miri.Interpreter.OperandMachine.evalOperandAt,
-            Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
+          dsimp only [res, Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
           rw [h_deinit]
           dsimp only [Bool.not, ite_false_eq, bind, Bind.bind, EStateM.bind]
           rw [h_err]
@@ -707,8 +627,7 @@ theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
           | dead =>
             let ⟨err, st', h_err, h_fk⟩ := h_ev
             refine ⟨err, st', ?_, h_fk⟩
-            dsimp only [res, Miri.Interpreter.OperandMachine.evalOperandAt,
-              Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
+            dsimp only [res, Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
             rw [h_deinit]
             dsimp only [Bool.not, ite_false_eq, bind, Bind.bind, EStateM.bind]
             rw [h_err]
@@ -723,8 +642,7 @@ theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
               rw [h_pe] at h_ev
               let ⟨err, st', h_err, h_fk⟩ := h_ev
               refine ⟨err, st', ?_, h_fk⟩
-              dsimp only [res, Miri.Interpreter.OperandMachine.evalOperandAt,
-                Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
+              dsimp only [res, Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
               rw [h_deinit]
               dsimp only [Bool.not, ite_false_eq, bind, Bind.bind, EStateM.bind]
               rw [h_err]
@@ -756,8 +674,7 @@ theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
               have h_set_fr := setCurrentFrame_mkGenSimState rp ctx rbody blockIdx stmtIdx
                 bodyLocals slots slots' (cacheTouch cache pl.localId)
                 (cacheTouch cache pl.localId) mem ctrl cm
-              dsimp only [res, Miri.Interpreter.OperandMachine.evalOperandAt,
-                Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
+              dsimp only [res, Miri.Interpreter.OperandMachine.evalOperand, toMiriOperand]
               rw [h_deinit]
               dsimp only [Bool.not, ite_false_eq, bind, Bind.bind, pure, Pure.pure]
               rw [eStateM_bind_ok h_ev]
@@ -789,15 +706,7 @@ theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
               res =
                 refEvalConstOperand rp.types
                   ⟨⟨0⟩, none, .Val (.Scalar (.Int bits.toNat 16))
-                    (canonicalTyId rp.types tyId)⟩ st := by
-            have h_eq :
-                res =
-                  (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constantAt
-                    c (path.push (.field "constant"))
-                    ⟨⟨0⟩, none, .Val (.Scalar (.Int bits.toNat 16))
-                      (canonicalTyId rp.types tyId)⟩ known st := rfl
-            rw [h_eq]
-            exact h_path _ known st
+                    (canonicalTyId rp.types tyId)⟩ st := rfl
           dsimp only [evalOperandToSlot]
           rw [h_step]
           dsimp only [refEvalConstOperand]
@@ -811,14 +720,7 @@ theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
           have h_step :
               res =
                 refEvalConstOperand rp.types
-                  ⟨⟨0⟩, none, .Val .ZeroSized (canonicalTyId rp.types tyId)⟩ st := by
-            have h_eq :
-                res =
-                  (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constantAt
-                    c (path.push (.field "constant"))
-                    ⟨⟨0⟩, none, .Val .ZeroSized (canonicalTyId rp.types tyId)⟩ known st := rfl
-            rw [h_eq]
-            exact h_path _ known st
+                  ⟨⟨0⟩, none, .Val .ZeroSized (canonicalTyId rp.types tyId)⟩ st := rfl
           dsimp only [evalOperandToSlot]
           rw [h_step]
           dsimp only [refEvalConstOperand]
@@ -832,14 +734,7 @@ theorem operandMachine_evalOperandAt_eq (rp : RefProg) (c : Choice)
           have h_step :
               res =
                 refEvalConstOperand rp.types
-                  ⟨⟨0⟩, none, .Val (.Indirect 0 0) (canonicalTyId rp.types tyId)⟩ st := by
-            have h_eq :
-                res =
-                  (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constantAt
-                    c (path.push (.field "constant"))
-                    ⟨⟨0⟩, none, .Val (.Indirect 0 0) (canonicalTyId rp.types tyId)⟩ known st := rfl
-            rw [h_eq]
-            exact h_path _ known st
+                  ⟨⟨0⟩, none, .Val (.Indirect 0 0) (canonicalTyId rp.types tyId)⟩ st := rfl
           dsimp only [evalOperandToSlot]
           rw [h_step]
           dsimp only [refEvalConstOperand]

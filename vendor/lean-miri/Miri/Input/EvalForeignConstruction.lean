@@ -83,8 +83,8 @@ private def forKind (config : PlaceMachine.AllocationConfig MiriMemoryKind (Poin
     (spans : AllocationDriver.SpanHooks) (kind : MiriMemoryKind) :
     PointerMachine.M MiriMemoryKind U (PlaceMachine.AllocationConfig MiriMemoryKind (PointerMachine.User U)) := do
   let context ← get
-  let tail := fun id size align => do
-    config.allocationTail id size align
+  let spanTail := fun id size align => do
+    config.allocationSpan id size align
     if kind.shouldSaveAllocationSpan then
       let machine ← get
       let span ← match AllocationDriver.currentUserRelevantSpan spans {context with machine} with
@@ -92,7 +92,7 @@ private def forKind (config : PlaceMachine.AllocationConfig MiriMemoryKind (Poin
         | .error error state => set state.machine; throw error
       modify fun machine => {machine with allocationSpans :=
         (machine.allocationSpans.filter (·.1 != id)).push (id,span,none)}
-  pure {config with allocationTail := tail}
+  pure {config with allocationSpan := spanTail}
 
 /-- The common interpreter is assembled from the same source allocation,
 place, ABI and pointer dictionaries as MIR execution. `callFunction`
@@ -213,19 +213,24 @@ def core (h : Common (State Os R P H D O Aff B Host)) (spans : AllocationDriver.
     startExit := EvalForeignExit.startInnerSource spans
     specialDestination := pure}
 
-/-- math.rs uses sig.rs294–331's deprecated check for every exported arm.
-Capture this call's actual ABI, preserving symbol-clash before ABI/count checks;
-no expected ABI or scalar-layout compatibility check is added to this rule. -/
+/-- The C math arms use the same exact compiler ABI compatibility checks as
+other strict shims, before reading operands or invoking host arithmetic. -/
 def math (h : Math.Hooks Provenance (State Os R P H D O Aff B Host) C (RuntimePlace Provenance))
     (foreign : ForeignItems.Core Provenance (State Os R P H D O Aff B Host)
       (RuntimePlace Provenance) (RuntimePlace Provenance) (Pointer (Option Provenance)) LoadedBody CallInstance)
     (choice : C) (name : String) (abi : FnAbi TyId)
     (args : Array (OpTy Provenance)) (dest : RuntimePlace Provenance) :
     M Os R P H D O Aff B Host ForeignItems.EmulateItemResult := do
-  let source := {h with checkCSignature := fun _ name _ => do
-    foreign.checkSymbolClash name
-    if abi.conv != .C then throw (.undefinedBehavior "C math shim calling convention mismatch")
-    if abi.cVariadic then throw (.undefinedBehavior "nonvariadic C math shim called c-variadic")}
+  let source := {h with checkCSignature := fun _ name count => do
+    -- `erf` is the binary64 C symbol. Only `erff` has the float suffix.
+    let floating := if (name != "erf" && name.endsWith "f") || name == "lgammaf_r" then
+      ForeignItems.SignatureType.f32 else .f64
+    let parameters := if count == 1 then #[floating]
+      else if ["_ldexp","ldexp","scalbn"].contains name then #[floating,.i32]
+      else if name == "lgammaf_r" || name == "lgamma_r" then #[floating,.i32Pointer]
+      else #[floating,floating]
+    let _ ← ForeignItems.Core.checkSignature foreign name ⟨.C,parameters,floating⟩ abi args
+    pure ()}
   if ← Math.evalShim source choice name args dest then return .NeedsReturn
   return .NotSupported
 

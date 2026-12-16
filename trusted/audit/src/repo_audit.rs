@@ -1812,7 +1812,7 @@ impl Checker {
             ));
         }
 
-        // Importing the 160-module `Miri.Interpreter.ExecutionMachine` closure
+        // Importing the 183-module `Miri.Interpreter.ExecutionMachine` closure
         // consumes ~1.7 GiB of Lean's `-M` allocator at startup, so Pass 2
         // compilation uses `-M4096` rather than Pass 1 per-module compilation's
         // `-M2048`. Default Pass 2 concurrency to at most 3 workers

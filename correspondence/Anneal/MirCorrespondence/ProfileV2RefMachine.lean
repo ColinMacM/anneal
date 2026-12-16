@@ -628,7 +628,7 @@ noncomputable def miriPtrToPtrValV2 (ptr : Pointer (Option Provenance)) :
     PtrVal :=
   let aid : Option Trusted.MirAst.AllocId :=
     match ptr.provenance with
-    | some (.concrete id _) => some id.value.toNat
+    | some (.concrete id _) => some id.value
     | _ => none
   ⟨aid, ptr.offset.bytes, .isize⟩
 
@@ -726,13 +726,13 @@ noncomputable def refInsertCallerAllocsV2 (mem : RefMiriMem)
         | .error k => .error k
         | .ok miriAlloc =>
           let mem1 := { mem with
-            live := mem.live.push (mid, ⟨.machine (), miriAlloc⟩) }
+            live := mem.live.insert mid ⟨.machine (), miriAlloc⟩ }
           refInsertCallerAllocsV2 mem1 (issued.push mid) rest
       else
         let deadEntry : DeadAllocation :=
-          ⟨mid, Size.ofBytes (UInt64.ofNat a.bytes.length), ⟨a.alignLog2⟩⟩
+          ⟨Size.ofBytes (UInt64.ofNat a.bytes.length), ⟨a.alignLog2⟩⟩
         refInsertCallerAllocsV2
-          { mem with dead := mem.dead.push deadEntry } (issued.push mid) rest
+          { mem with dead := mem.dead.insert mid deadEntry } (issued.push mid) rest
 
 /-- Initialize Profile v2 `RefMiriMem` with all caller allocations plus a fresh
 non-aliasing return buffer `retPlace`, optionally validating caller-only
@@ -777,8 +777,8 @@ noncomputable def refInitCallerMemoryV2 (types : List MirTy)
             else
               let tree := Miri.TreeBorrows.BorrowTree.new BorTag.one sz
               let mem2 := ({ mem1 with
-                nextAllocId := UInt64.ofNat nextIdNat
-                live := mem1.live.push (retId, ⟨.stack, rawRet.withExtra tree⟩)
+                nextAllocId := nextIdNat
+                live := mem1.live.insert retId ⟨.stack, rawRet.withExtra tree⟩
               }).setIssuedIds (issued1.push retId)
               let ptr : Pointer (Option Provenance) :=
                 ⟨Size.ZERO, some (.concrete retId BorTag.one)⟩
@@ -792,7 +792,7 @@ noncomputable def refByteProvAtV2 (pmap : ProvenanceMap Provenance)
   match pmap.ptrs.find? (fun entry =>
       Nat.ble entry.1.bytes.toNat idx &&
         Nat.blt idx (entry.1.bytes.toNat + 8)) with
-  | some (_, .concrete id _) => some id.value.toNat
+  | some (_, .concrete id _) => some id.value
   | some _ => none
   | none =>
     match pmap.byteFragments with
@@ -801,7 +801,7 @@ noncomputable def refByteProvAtV2 (pmap : ProvenanceMap Provenance)
       match frags.find? (fun entry => Nat.beq entry.1.bytes.toNat idx) with
       | some (_, frag) =>
         match frag.prov with
-        | .concrete id _ => some id.value.toNat
+        | .concrete id _ => some id.value
         | .wildcard => none
       | none => none
 
@@ -826,9 +826,9 @@ noncomputable def refExtractOneCallerAllocV2 (memory : RefMiriMem)
   match refExactAllocIdV2 orig.allocId with
   | none => orig
   | some mid =>
-    match memory.live.find? (fun entry => entry.1 == mid) with
+    match memory.live[mid]? with
     | none => { orig with live := false }
-    | some (_, localAlloc) =>
+    | some localAlloc =>
       let alloc := localAlloc.allocation
       let len := alloc.byteSize.bytes.toNat
       match alloc.getBytesUnchecked (allocRange Size.ZERO alloc.byteSize) with
@@ -1275,9 +1275,9 @@ noncomputable def refValidateRefInMiriV2 (memory : RefMiriMem)
         match refExactAllocIdV2 aid with
         | none => .error .undefined
         | some mid =>
-          match memory.live.find? (fun entry => entry.1 == mid) with
+          match memory.live[mid]? with
           | none => .error .undefined
-          | some (_, la) =>
+          | some la =>
             let alloc := la.allocation
             let off := pv.offsetBytes.toNat
             if !Nat.ble (off + totalBytes) alloc.byteSize.bytes.toNat ||
@@ -1312,9 +1312,9 @@ noncomputable def refValidateRefInMiriV2 (memory : RefMiriMem)
         match refExactAllocIdV2 aid with
         | none => .error .undefined
         | some mid =>
-          match memory.live.find? (fun entry => entry.1 == mid) with
+          match memory.live[mid]? with
           | none => .error .undefined
-          | some (_, la) =>
+          | some la =>
             let alloc := la.allocation
             let off := pv.offsetBytes.toNat
             if !Nat.ble (off + sz) alloc.byteSize.bytes.toNat ||
@@ -1466,9 +1466,9 @@ noncomputable def refReadReturnValV2 (memory : RefMiriMem)
       | _ =>
         match retPlace.mplace.ptr.provenance with
         | some (.concrete allocId _) =>
-          match memory.live.find? (fun entry => entry.1 == allocId) with
+          match memory.live[allocId]? with
           | none => .error .unsupported
-          | some (_, la) => refReadValFromAllocV2 la.allocation 0 retTy
+          | some la => refReadValFromAllocV2 la.allocation 0 retTy
         | _ => .error .unsupported
     match rawRes with
     | .error k => .error k
@@ -2054,7 +2054,7 @@ noncomputable def refOperandLeavesV2 (types : List MirTy) :
   dereference := refDereferenceOpV2 types
   runtimeChecks := fun _ _ st => .error (.unsupported "RuntimeChecks") st
   boolLayout := fun _ st => .ok (refLocalLayoutForTyV2 types .bool) st
-  constantAt := fun _ _ c _ st => refEvalConstOperandV2 types c st
+  constant := fun _ c _ st => refEvalConstOperandV2 types c st
 }
 
 /-- Padding decision for Profile v2 `PlaceCopyHooks`. -/
@@ -2136,7 +2136,6 @@ noncomputable def refValidityOperandHooksV2 (types : List MirTy) :
   runtimeChecks := (refOperandLeavesV2 types).runtimeChecks
   boolLayout := (refOperandLeavesV2 types).boolLayout
   constant := fun _ _ _ st => .error (.unsupported "constant unused in validity") st
-  constantAt := (refOperandLeavesV2 types).constantAt
   deinitMovedPlace := true
 }
 
@@ -2248,8 +2247,8 @@ noncomputable def refValidityHooksV2 (types : List MirTy) :
         | .memory mp =>
           match mp.ptr.provenance with
           | some (.concrete id _) =>
-            match st.machine.memory.live.find? (fun e => e.1 == id) with
-            | some (_, la) => .ok (la.allocation.mutability == .Mut) st
+            match st.machine.memory.live[id]? with
+            | some la => .ok (la.allocation.mutability == .Mut) st
             | none => .ok false st
           | _ => .ok false st }
   Miri.Interpreter.ValidityMemory.bind base (refValidityMemoryEnvV2 types)
@@ -2674,7 +2673,7 @@ noncomputable def refForeignHooksV2 (types : List MirTy) :
 noncomputable def refFnAbiOfCoreCallV2 (types : List MirTy)
     (inst : Miri.Interpreter.CallInstance) :
     Except Miri.Interpreter.StepError (FnAbi TyId) :=
-  match refCoreCallOfDefId types inst.defId with
+  match refCoreCallOfDefId types inst with
   | none => .error (.unsupported "unknown coreCall instance")
   | some op =>
     let mkArg (ty : MirTy) : ArgAbi TyId :=
@@ -2709,7 +2708,7 @@ noncomputable def refFnAbiOfCoreCallV2 (types : List MirTy)
 /-- Map a synthetic `CoreCallOp` `CallInstance` to its dispatch symbol name. -/
 noncomputable def refCoreCallSymbolNameV2 (types : List MirTy)
     (inst : Miri.Interpreter.CallInstance) : String :=
-  match refCoreCallOfDefId types inst.defId with
+  match refCoreCallOfDefId types inst with
   | some .sliceLen => "__anneal_core_slice_len"
   | some .sliceGetUncheckedRangeTo =>
     "__anneal_core_slice_get_unchecked_range_to"
@@ -2770,9 +2769,9 @@ noncomputable def refExecutionConfigV2 (rp : RefProg) :
             | some _ => .ok (.FnDef defId Array.empty) st
             | none => .error (.unsupported "unknown coreCall kind") st
           else .error (.unsupported "non-coreCall call unsupported") st
-        resolve := fun _ defId args st =>
+        resolve := fun _ defId _ st =>
           match refCoreCallOfDefId types defId with
-          | some _ => .ok ⟨.Item defId, args⟩ st
+          | some _ => .ok defId st
           | none => .error (.unsupported "unknown coreCall resolve") st
         fnAbiOfInstance := fun _ inst _ st =>
           match refFnAbiOfCoreCallV2 types inst with
@@ -2786,7 +2785,7 @@ noncomputable def refExecutionConfigV2 (rp : RefProg) :
           let (st', res) := Miri.Interpreter.ControlFlow.returnToBlock target st
           match res with | .ok () => .ok () st' | .error e => .error e st'
         isForeignItem := fun inst st =>
-          .ok (refCoreCallOfDefId types inst.defId).isSome st
+          .ok (refCoreCallOfDefId types inst).isSome st
         symbolName := fun inst st =>
           .ok (refCoreCallSymbolNameV2 types inst) st
       }
@@ -2856,7 +2855,7 @@ noncomputable def initRefLocalsLoopV2 (types : List MirTy) (rbody : RefBody)
                 | .ok aid =>
                   let tree := Miri.TreeBorrows.BorrowTree.new BorTag.one sz
                   let mem2 := { mem1 with
-                    live := mem1.live.push (aid, ⟨.stack, filled.withExtra tree⟩) }
+                    live := mem1.live.insert aid ⟨.stack, filled.withExtra tree⟩ }
                   let mp : Miri.Interpreter.MemPlace Provenance :=
                     ⟨⟨Size.ZERO, some (.concrete aid BorTag.one)⟩, .none, none⟩
                   let stA : RefLocalState := ⟨.live (.indirect mp), some lay⟩
@@ -3106,10 +3105,10 @@ private theorem list_find?_append_one_ne {α : Type} {p : α → Bool}
     | false => exact ih
 
 /-- Injectivity helper: when `refExactAllocIdV2 aid = some mid`,
-`mid.value.toNat = aid`. -/
+`mid.value = aid`. -/
 theorem refExactAllocIdV2_toNat {aid : Trusted.MirAst.AllocId}
     {mid : Miri.Memory.AllocId} (h_mid : refExactAllocIdV2 aid = some mid) :
-    mid.value.toNat = aid := by
+    mid.value = aid := by
   dsimp only [refExactAllocIdV2] at h_mid
   cases h_fits : refAllocIdFitsU64V2 aid with
   | false =>
@@ -3197,41 +3196,43 @@ end
 private theorem refValidateRefInMiriV2_push_spec (mBefore mAfter : RefMiriMem)
     (row : Miri.Memory.AllocId × Miri.Memory.LocalAllocation
       Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit)
-    (h_live : mAfter.live = mBefore.live.push row)
+    (h_live : mAfter.live = mBefore.live.insert row.1 row.2)
     (reqMut : Trusted.MirAst.Mutability) (pointee : MirTy)
     (v : Trusted.MirSemantics.Val) :
-    (refValHasAllocIdV2 row.1.value.toNat v = false →
+    (refValHasAllocIdV2 row.1.value v = false →
       refValidateRefInMiriV2 mAfter reqMut pointee v =
         refValidateRefInMiriV2 mBefore reqMut pointee v) ∧
-    (refValidateRefInMiriV2 mBefore reqMut pointee v = .ok () →
+    (mBefore.live[row.1]? = none →
+      refValidateRefInMiriV2 mBefore reqMut pointee v = .ok () →
       refValidateRefInMiriV2 mAfter reqMut pointee v = .ok ()) := by
-  have h_live_mono : ∀ (mid : Miri.Memory.AllocId)
-      {r : Miri.Memory.AllocId × Miri.Memory.LocalAllocation
+  have h_live_mono : mBefore.live[row.1]? = none →
+      ∀ (mid : Miri.Memory.AllocId)
+      {r : Miri.Memory.LocalAllocation
         Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit},
-      mBefore.live.find? (fun e => e.1 == mid) = some r →
-      mAfter.live.find? (fun e => e.1 == mid) = some r := by
-    intro mid r h_f
-    rw [← Array.find?_toList] at h_f
-    rw [h_live, ← Array.find?_toList, Array.toList_push]
-    exact list_find?_append_one_some h_f
+      mBefore.live[mid]? = some r →
+      mAfter.live[mid]? = some r := by
+    intro h_fresh mid r h_f
+    have h_ne : row.1 ≠ mid := by
+      intro h_eq
+      subst h_eq
+      rw [h_fresh] at h_f
+      cases h_f
+    rw [h_live]
+    simp [Std.ExtTreeMap.getElem?_insert, h_ne, h_f]
   have h_live_ne : ∀ (aid : Trusted.MirAst.AllocId)
       (mid : Miri.Memory.AllocId),
-      Nat.beq aid row.1.value.toNat = false →
+      Nat.beq aid row.1.value = false →
       refExactAllocIdV2 aid = some mid →
-      mAfter.live.find? (fun e => e.1 == mid) =
-        mBefore.live.find? (fun e => e.1 == mid) := by
+      mAfter.live[mid]? = mBefore.live[mid]? := by
     intro aid mid h_ne h_ex
     have h_mval := refExactAllocIdV2_toNat h_ex
-    have h_beq : (row.1 == mid) = false := by
-      cases h_eq : (row.1 == mid) with
-      | false => rfl
-      | true =>
-        have h_id : row.1 = mid := eq_of_beq h_eq
-        have h_eqNat : aid = row.1.value.toNat := by rw [← h_mval, h_id]
-        rw [h_eqNat, Nat.beq_refl] at h_ne
-        cases h_ne
-    rw [h_live, ← Array.find?_toList, ← Array.find?_toList, Array.toList_push]
-    exact list_find?_append_one_ne mBefore.live.toList h_beq
+    have h_ne_id : row.1 ≠ mid := by
+      intro h_eq
+      have h_eqNat : aid = row.1.value := by rw [← h_mval, ← h_eq]
+      rw [h_eqNat, Nat.beq_refl] at h_ne
+      cases h_ne
+    rw [h_live]
+    simp [Std.ExtTreeMap.getElem?_insert, h_ne_id]
   cases v with
   | slicePtr pv len =>
     cases pointee with
@@ -3239,7 +3240,7 @@ private theorem refValidateRefInMiriV2_push_spec (mBefore mAfter : RefMiriMem)
       cases elem with
       | int w s =>
         dsimp only [refValidateRefInMiriV2]
-        refine ⟨fun h_fr => ?_, fun h_ok => ?_⟩
+        refine ⟨fun h_fr => ?_, fun h_fresh h_ok => ?_⟩
         · cases !Nat.blt (len.toNat *
               (refScalarLayoutDataV2 w false).size.bytes.toNat)
               (Nat.pow 2 63) with
@@ -3277,20 +3278,20 @@ private theorem refValidateRefInMiriV2_push_spec (mBefore mAfter : RefMiriMem)
                 rw [h_ex] at h_ok; dsimp only at h_ok; cases h_ok
               | some mid =>
                 rw [h_ex] at h_ok; dsimp only at h_ok; dsimp only
-                cases h_f : mBefore.live.find? (fun e => e.1 == mid) with
+                cases h_f : mBefore.live[mid]? with
                 | none =>
                   rw [h_f] at h_ok; dsimp only at h_ok; cases h_ok
                 | some _ =>
                   rw [h_f] at h_ok; dsimp only at h_ok
-                  rw [h_live_mono mid h_f]; exact h_ok
-      | _ => exact ⟨fun _ => rfl, id⟩
-    | _ => exact ⟨fun _ => rfl, id⟩
+                  rw [h_live_mono h_fresh mid h_f]; exact h_ok
+      | _ => exact ⟨fun _ => rfl, fun _ => id⟩
+    | _ => exact ⟨fun _ => rfl, fun _ => id⟩
   | ptr pv =>
     cases pointee with
-    | slice elem => cases elem <;> exact ⟨fun _ => rfl, id⟩
+    | slice elem => cases elem <;> exact ⟨fun _ => rfl, fun _ => id⟩
     | _ =>
       dsimp only [refValidateRefInMiriV2]
-      refine ⟨fun h_fr => ?_, fun h_ok => ?_⟩
+      refine ⟨fun h_fr => ?_, fun h_fresh h_ok => ?_⟩
       · cases !refIsSupportedPointeeTyV2 _ || !refTyLayoutFitsU64V2 _ with
         | true => rfl
         | false =>
@@ -3325,19 +3326,19 @@ private theorem refValidateRefInMiriV2_push_spec (mBefore mAfter : RefMiriMem)
               rw [h_ex] at h_ok; dsimp only at h_ok; cases h_ok
             | some mid =>
               rw [h_ex] at h_ok; dsimp only at h_ok; dsimp only
-              cases h_f : mBefore.live.find? (fun e => e.1 == mid) with
+              cases h_f : mBefore.live[mid]? with
               | none =>
                 rw [h_f] at h_ok; dsimp only at h_ok; cases h_ok
               | some _ =>
                 rw [h_f] at h_ok; dsimp only at h_ok
-                rw [h_live_mono mid h_f]; exact h_ok
+                rw [h_live_mono h_fresh mid h_f]; exact h_ok
   | scalar _ | dynMeta _ | bool _ | char _ | ordering _ | unit
   | enumVal _ _ | tuple _
   | array _ | range _ _ | rangeTo _ | rangeFrom _ | optionVal _
   | vec _ _ _ | boxPtr _ _ | bytes _ | adtVal _ _ | dynPtr _ _ =>
     cases pointee with
-    | slice elem => cases elem <;> exact ⟨fun _ => rfl, id⟩
-    | _ => exact ⟨fun _ => rfl, id⟩
+    | slice elem => cases elem <;> exact ⟨fun _ => rfl, fun _ => id⟩
+    | _ => exact ⟨fun _ => rfl, fun _ => id⟩
 
 private theorem refRefsValidInMiriV2_rangeTo_indep
     (m1 m2 : RefMiriMem) (pt : MirTy) (v : Trusted.MirSemantics.Val) :
@@ -3356,30 +3357,31 @@ private theorem refRefsValidInMiriV2_rangeFrom_indep
   | _ => cases v <;> rfl
 
 mutual
-  /-- Fresh-allocation push framing and monotonicity for
+  /-- Fresh-allocation insert framing and monotonicity for
   `refRefsValidInMiriV2`. -/
   theorem refRefsValidInMiriV2_push_spec (mBefore mAfter : RefMiriMem)
       (row : Miri.Memory.AllocId × Miri.Memory.LocalAllocation
         Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit)
-      (h_live : mAfter.live = mBefore.live.push row) :
+      (h_live : mAfter.live = mBefore.live.insert row.1 row.2) :
       ∀ (t : MirTy) (v : Trusted.MirSemantics.Val),
-        (refValHasAllocIdV2 row.1.value.toNat v = false →
+        (refValHasAllocIdV2 row.1.value v = false →
           refRefsValidInMiriV2 mAfter t v = refRefsValidInMiriV2 mBefore t v) ∧
-        (refRefsValidInMiriV2 mBefore t v = true →
+        (mBefore.live[row.1]? = none →
+          refRefsValidInMiriV2 mBefore t v = true →
           refRefsValidInMiriV2 mAfter t v = true)
     | .ref reqMut pt, v => by
       unfold refRefsValidInMiriV2
       have h_sp :=
         refValidateRefInMiriV2_push_spec mBefore mAfter row h_live reqMut pt v
-      refine ⟨fun h_f => by rw [h_sp.1 h_f], fun h_ok => ?_⟩
+      refine ⟨fun h_f => by rw [h_sp.1 h_f], fun h_fresh h_ok => ?_⟩
       cases h_val : refValidateRefInMiriV2 mBefore reqMut pt v with
       | error _ => rw [h_val] at h_ok; cases h_ok
-      | ok _ => rw [h_sp.2 h_val]
+      | ok _ => rw [h_sp.2 h_fresh h_val]
     | .tuple ts, v => by
       cases v with
       | tuple vs =>
         exact refRefsValidInMiriListV2_push_spec mBefore mAfter row h_live ts vs
-      | _ => exact ⟨fun _ => rfl, id⟩
+      | _ => exact ⟨fun _ => rfl, fun _ => id⟩
     | .array elem _, .array vs =>
       refRefsValidInMiriArrayV2_push_spec mBefore mAfter row h_live elem vs
     | .array _ _, .scalar _ | .array _ _, .bool _ | .array _ _, .char _
@@ -3390,28 +3392,28 @@ mutual
     | .array _ _, .vec _ _ _ | .array _ _, .boxPtr _ _
     | .array _ _, .bytes _ | .array _ _, .adtVal _ _
     | .array _ _, .dynPtr _ _ | .array _ _, .dynMeta _ =>
-      ⟨fun _ => rfl, id⟩
-    | .bool, v => by cases v <;> exact ⟨fun _ => rfl, id⟩
-    | .int _ _, v => by cases v <;> exact ⟨fun _ => rfl, id⟩
-    | .char, v => by cases v <;> exact ⟨fun _ => rfl, id⟩
-    | .ordering, v => by cases v <;> exact ⟨fun _ => rfl, id⟩
-    | .unit, v => by cases v <;> exact ⟨fun _ => rfl, id⟩
-    | .enum _, v => by cases v <;> exact ⟨fun _ => rfl, id⟩
+      ⟨fun _ => rfl, fun _ => id⟩
+    | .bool, v => by cases v <;> exact ⟨fun _ => rfl, fun _ => id⟩
+    | .int _ _, v => by cases v <;> exact ⟨fun _ => rfl, fun _ => id⟩
+    | .char, v => by cases v <;> exact ⟨fun _ => rfl, fun _ => id⟩
+    | .ordering, v => by cases v <;> exact ⟨fun _ => rfl, fun _ => id⟩
+    | .unit, v => by cases v <;> exact ⟨fun _ => rfl, fun _ => id⟩
+    | .enum _, v => by cases v <;> exact ⟨fun _ => rfl, fun _ => id⟩
     | .rawPtr _ pt, v => by
       cases v with
       | slicePtr _ _ =>
         cases pt with
-        | slice elem => cases elem <;> exact ⟨fun _ => rfl, id⟩
-        | _ => exact ⟨fun _ => rfl, id⟩
-      | _ => exact ⟨fun _ => rfl, id⟩
+        | slice elem => cases elem <;> exact ⟨fun _ => rfl, fun _ => id⟩
+        | _ => exact ⟨fun _ => rfl, fun _ => id⟩
+      | _ => exact ⟨fun _ => rfl, fun _ => id⟩
     | .rangeTo pt, v =>
       ⟨fun _ => refRefsValidInMiriV2_rangeTo_indep mAfter mBefore pt v,
-       fun h => by
+       fun _ h => by
          rw [refRefsValidInMiriV2_rangeTo_indep mAfter mBefore pt v]
          exact h⟩
     | .rangeFrom pt, v =>
       ⟨fun _ => refRefsValidInMiriV2_rangeFrom_indep mAfter mBefore pt v,
-       fun h => by
+       fun _ h => by
          rw [refRefsValidInMiriV2_rangeFrom_indep mAfter mBefore pt v]
          exact h⟩
     | .never, v | .slice _, v | .str, v | .range _, v | .option _, v
@@ -3433,29 +3435,30 @@ mutual
     | .union_ _ _, v
     | .unsafeCell _, v
     | .atomic _, v => by
-      cases v <;> exact ⟨fun _ => rfl, id⟩
+      cases v <;> exact ⟨fun _ => rfl, fun _ => id⟩
 
-  /-- Fresh-allocation push framing and monotonicity for
+  /-- Fresh-allocation insert framing and monotonicity for
   `refRefsValidInMiriListV2`. -/
   theorem refRefsValidInMiriListV2_push_spec
       (mBefore mAfter : RefMiriMem)
       (row : Miri.Memory.AllocId × Miri.Memory.LocalAllocation
         Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit)
-      (h_live : mAfter.live = mBefore.live.push row) :
+      (h_live : mAfter.live = mBefore.live.insert row.1 row.2) :
       ∀ (ts : List MirTy) (vs : List Trusted.MirSemantics.Val),
-        (refValListHasAllocIdV2 row.1.value.toNat vs = false →
+        (refValListHasAllocIdV2 row.1.value vs = false →
           refRefsValidInMiriListV2 mAfter ts vs =
             refRefsValidInMiriListV2 mBefore ts vs) ∧
-        (refRefsValidInMiriListV2 mBefore ts vs = true →
+        (mBefore.live[row.1]? = none →
+          refRefsValidInMiriListV2 mBefore ts vs = true →
           refRefsValidInMiriListV2 mAfter ts vs = true)
-    | [], [] => ⟨fun _ => rfl, fun _ => rfl⟩
+    | [], [] => ⟨fun _ => rfl, fun _ _ => rfl⟩
     | t :: ts, v :: vs => by
       have h1 := refRefsValidInMiriV2_push_spec mBefore mAfter row h_live t v
       have h2 :=
         refRefsValidInMiriListV2_push_spec mBefore mAfter row h_live ts vs
-      refine ⟨fun h_f => ?_, fun h_ok => ?_⟩
+      refine ⟨fun h_f => ?_, fun h_fresh h_ok => ?_⟩
       · dsimp only [refValListHasAllocIdV2] at h_f
-        cases h_fv : refValHasAllocIdV2 row.1.value.toNat v with
+        cases h_fv : refValHasAllocIdV2 row.1.value v with
         | true => rw [h_fv] at h_f; cases h_f
         | false =>
           rw [h_fv] at h_f
@@ -3469,32 +3472,33 @@ mutual
         | true =>
           rw [h_t] at h_ok
           simp only [Bool.true_and] at h_ok
-          rw [h1.2 h_t, h2.2 h_ok]; rfl
-    | [], _ :: _ | _ :: _, [] => ⟨fun _ => rfl, id⟩
+          rw [h1.2 h_fresh h_t, h2.2 h_fresh h_ok]; rfl
+    | [], _ :: _ | _ :: _, [] => ⟨fun _ => rfl, fun _ => id⟩
 
-  /-- Fresh-allocation push framing and monotonicity for
+  /-- Fresh-allocation insert framing and monotonicity for
   `refRefsValidInMiriArrayV2`. -/
   theorem refRefsValidInMiriArrayV2_push_spec
       (mBefore mAfter : RefMiriMem)
       (row : Miri.Memory.AllocId × Miri.Memory.LocalAllocation
         Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit)
-      (h_live : mAfter.live = mBefore.live.push row)
+      (h_live : mAfter.live = mBefore.live.insert row.1 row.2)
       (elem : MirTy) :
       ∀ (vs : List Trusted.MirSemantics.Val),
-        (refValListHasAllocIdV2 row.1.value.toNat vs = false →
+        (refValListHasAllocIdV2 row.1.value vs = false →
           refRefsValidInMiriArrayV2 mAfter elem vs =
             refRefsValidInMiriArrayV2 mBefore elem vs) ∧
-        (refRefsValidInMiriArrayV2 mBefore elem vs = true →
+        (mBefore.live[row.1]? = none →
+          refRefsValidInMiriArrayV2 mBefore elem vs = true →
           refRefsValidInMiriArrayV2 mAfter elem vs = true)
-    | [] => ⟨fun _ => rfl, fun _ => rfl⟩
+    | [] => ⟨fun _ => rfl, fun _ _ => rfl⟩
     | v :: vs => by
       have h1 :=
         refRefsValidInMiriV2_push_spec mBefore mAfter row h_live elem v
       have h2 :=
         refRefsValidInMiriArrayV2_push_spec mBefore mAfter row h_live elem vs
-      refine ⟨fun h_f => ?_, fun h_ok => ?_⟩
+      refine ⟨fun h_f => ?_, fun h_fresh h_ok => ?_⟩
       · dsimp only [refValListHasAllocIdV2] at h_f
-        cases h_fv : refValHasAllocIdV2 row.1.value.toNat v with
+        cases h_fv : refValHasAllocIdV2 row.1.value v with
         | true => rw [h_fv] at h_f; cases h_f
         | false =>
           rw [h_fv] at h_f
@@ -3508,7 +3512,7 @@ mutual
         | true =>
           rw [h_t] at h_ok
           simp only [Bool.true_and] at h_ok
-          rw [h1.2 h_t, h2.2 h_ok]; rfl
+          rw [h1.2 h_fresh h_t, h2.2 h_fresh h_ok]; rfl
 end
 
 end Anneal.MirCorrespondence

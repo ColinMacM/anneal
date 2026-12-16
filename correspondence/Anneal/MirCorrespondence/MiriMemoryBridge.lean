@@ -1208,43 +1208,18 @@ theorem miriMemoryState_setLiveAllocation_self_and_other
     (mid : Miri.Memory.AllocId)
     (entry : Miri.Memory.LocalAllocation Prov Extra MachineKind)
     (ma' : Miri.Memory.Allocation Prov Extra)
-    (h_find : st.live.find? (fun row => row.1 == mid) = some (mid, entry)) :
+    (h_find : st.live[mid]? = some entry) :
     ∃ st' : Miri.Memory.MemoryState Prov Extra MachineKind,
       st.setLiveAllocation mid ma' = .ok st' ∧
-      st'.live.find? (fun row => row.1 == mid) =
-        some (mid, { entry with allocation := ma' }) ∧
+      st'.live[mid]? = some { entry with allocation := ma' } ∧
       (∀ mid2 : Miri.Memory.AllocId, mid2 ≠ mid →
-        st'.live.find? (fun row => row.1 == mid2) =
-          st.live.find? (fun row => row.1 == mid2)) := by
+        st'.live[mid2]? = st.live[mid2]?) := by
   have h_set := Miri.Memory.MemoryState.setLiveAllocation_of_find
     st mid entry ma' h_find
   refine ⟨_, h_set, ?_, ?_⟩
-  · rw [← Array.find?_toList, Array.toList_push, Array.toList_filter]
-    apply list_find?_filter_push_self
-    · intro y hy
-      cases h_eq : (y.1 == mid) with
-      | false => rfl
-      | true =>
-        dsimp only [bne] at hy
-        rw [h_eq] at hy
-        cases hy
-    · exact beq_self_eq_true mid
+  · simp
   · intro mid2 h_ne
-    rw [← Array.find?_toList, ← Array.find?_toList, Array.toList_push,
-      Array.toList_filter]
-    apply list_find?_filter_push_other
-    · intro y hy
-      have h_ym : y.1 = mid2 := eq_of_beq hy
-      rw [h_ym]
-      cases h_eq : (mid2 == mid) with
-      | false =>
-        dsimp only [bne]
-        rw [h_eq]
-        rfl
-      | true => exact False.elim (h_ne (eq_of_beq h_eq))
-    · cases h_eq : (mid == mid2) with
-      | false => rfl
-      | true => exact False.elim (h_ne (eq_of_beq h_eq).symm)
+    simp [Std.ExtTreeMap.getElem?_insert, Ne.symm h_ne]
 
 /-- Whenever `(mid, entry)` is present in `st.live`, `st.getAllocInfo mid`
 returns `.liveData` with `entry.allocation`'s size, alignment, and mutability.
@@ -1253,7 +1228,7 @@ theorem miriMemoryState_getAllocInfo_live {Prov Extra MachineKind : Type}
     (st : Miri.Memory.MemoryState Prov Extra MachineKind)
     (mid : Miri.Memory.AllocId)
     (entry : Miri.Memory.LocalAllocation Prov Extra MachineKind)
-    (h_find : st.live.find? (fun row => row.1 == mid) = some (mid, entry)) :
+    (h_find : st.live[mid]? = some entry) :
     st.getAllocInfo mid =
       .ok ⟨entry.allocation.byteSize, entry.allocation.align, .liveData,
         entry.allocation.mutability⟩ := by
@@ -1277,9 +1252,9 @@ def TrackedSliceMemRel
       (mid : Miri.Memory.AllocId)
       (entry : Miri.Memory.LocalAllocation Miri.Memory.Provenance
         Miri.TreeBorrows.BorrowTree Unit),
-      mid.value = UInt64.ofNat id ∧
+      mid.value = id ∧
       findAllocation id m.allocations = some a ∧
-      miriMem.live.find? (fun row => row.1 == mid) = some (mid, entry) ∧
+      miriMem.live[mid]? = some entry ∧
       AllocByteSliceRel raw a entry.allocation
 
 /-- Snapshot bridge between `Trusted.MirSemantics.CallerMemory`
@@ -1448,11 +1423,9 @@ theorem trackedSliceMemRel_writeBytes_tracked_step
         Miri.TreeBorrows.BorrowTree)
       (miriMem' : Miri.Memory.MemoryState Miri.Memory.Provenance
         Miri.TreeBorrows.BorrowTree Unit),
-      mid.value = UInt64.ofNat targetId ∧
-      miriMem.live.find? (fun row => row.1 == mid) =
-        some (mid, ⟨kind, ma⟩) ∧
-      miriMem'.live.find? (fun row => row.1 == mid) =
-        some (mid, ⟨kind, ma'⟩) ∧
+      mid.value = targetId ∧
+      miriMem.live[mid]? = some ⟨kind, ma⟩ ∧
+      miriMem'.live[mid]? = some ⟨kind, ma'⟩ ∧
       writeBytes m ⟨targetId, off⟩ alignLog2 patchBytes = .ok m' ∧
       findAllocation targetId m'.allocations = some a' ∧
       Miri.Memory.Allocation.writeBytes
@@ -1464,8 +1437,7 @@ theorem trackedSliceMemRel_writeBytes_tracked_step
         findAllocation id2 m'.allocations =
           findAllocation id2 m.allocations) ∧
       (∀ mid2 : Miri.Memory.AllocId, mid2 ≠ mid →
-        miriMem'.live.find? (fun row => row.1 == mid2) =
-          miriMem.live.find? (fun row => row.1 == mid2)) := by
+        miriMem'.live[mid2]? = miriMem.live[mid2]?) := by
   intro patchBytes a' cm'
   let ⟨h_tr, h_cm_eq⟩ := h_cm
   let ⟨_, _, _, a0, raw, mid, entry, h_mid, h_fa0, h_mf, h_rel⟩ :=
@@ -1538,10 +1510,9 @@ theorem trackedSliceMemRel_writeBytes_tracked_step
         rw [h_aid]
         exact h_ne
       have h_mid_ne : mid2 ≠ mid := fun hm_eq => by
-        have hv : mid2.value.toNat = mid.value.toNat :=
-          congrArg (fun x : Miri.Memory.AllocId => x.value.toNat) hm_eq
-        rw [hm2, h_mid, u64_ofNat_toNat_of_lt hlt64_2,
-          u64_ofNat_toNat_of_lt (h_tr targetId h_mem_tr).2.2.1] at hv
+        have hv : mid2.value = mid.value :=
+          congrArg (fun x : Miri.Memory.AllocId => x.value) hm_eq
+        rw [hm2, h_mid] at hv
         exact h_ne hv
       refine ⟨hp2, hlt2, hlt64_2, a2, raw2, mid2, entry2, hm2, ?_, ?_, hr2⟩
       · rw [h_other id2 h_ne_aid]
@@ -1998,12 +1969,11 @@ present in `st.dead`, `st.getAllocInfo id` returns `.ok ⟨..., .dead, .Not⟩`.
 theorem miriMemoryState_getAllocInfo_dead {Prov Extra MachineKind : Type}
     (st : Miri.Memory.MemoryState Prov Extra MachineKind)
     (id : Miri.Memory.AllocId) (deadEntry : DeadAllocation)
-    (h_live : st.live.find? (fun entry => entry.1 == id) = none)
+    (h_live : st.live[id]? = none)
     (h_fn : st.hasFunctionPointer id = false)
     (h_va : st.hasVaListId id = false)
     (h_gl : st.findGlobal? id = none)
-    (h_dead : st.dead.find? (fun entry => entry.allocId == id) =
-      some deadEntry) :
+    (h_dead : st.dead[id]? = some deadEntry) :
     st.getAllocInfo id = .ok ⟨deadEntry.size, deadEntry.align, .dead, .Not⟩
     := by
   unfold Miri.Memory.MemoryState.getAllocInfo
@@ -2436,7 +2406,9 @@ theorem witness_trackedSlice_stack_and_dead_coexistence :
       (Extra := Miri.TreeBorrows.BorrowTree)
       (MachineKind := Unit) with
     nextAllocId := 3
-    live := Array.mk [(id1, ⟨.stack, ma1⟩), (id2, ⟨.stack, ma2⟩)]
+    live := (((Std.ExtTreeMap.empty : Std.ExtTreeMap Miri.Memory.AllocId
+        (Miri.Memory.LocalAllocation Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit)).insert
+        id1 ⟨.stack, ma1⟩).insert id2 ⟨.stack, ma2⟩)
   }
   have h_fr0 : MemoryAllIdsLt m0 := by
     intro b hb
@@ -2447,20 +2419,21 @@ theorem witness_trackedSlice_stack_and_dead_coexistence :
       | head => decide
       | tail _ hb3 => cases hb3
   have h_tr0 : TrackedSliceMemRel [1, 2] m0 miriMem0 := by
+    have h_ne12 : id1 ≠ id2 := by decide
     intro id h_in
     cases h_in with
     | head =>
       refine ⟨by decide, by decide, by decide, a1, [10, 20, 30, 40], id1,
         ⟨.stack, ma1⟩, rfl, rfl, ?_, h_rel1⟩
-      rw [← Array.find?_toList]
-      rfl
+      dsimp only [miriMem0]
+      rw [Std.ExtTreeMap.getElem?_insert]
+      simp [h_ne12.symm]
     | tail _ h_in2 =>
       cases h_in2 with
       | head =>
         refine ⟨by decide, by decide, by decide, a2, [99, 88], id2,
           ⟨.stack, ma2⟩, rfl, rfl, ?_, h_rel2⟩
-        rw [← Array.find?_toList]
-        rfl
+        simp [miriMem0]
       | tail _ h_nil => cases h_nil
   let ⟨h_untr1, h_fr1, h_tr1⟩ :=
     trackedSliceMemRel_allocateStack (intLayout .i32) h_fr0 h_tr0
@@ -2510,14 +2483,9 @@ theorem witness_trackedSlice_stack_and_dead_coexistence :
       rfl
   subst h_mid_eq
   have h_ma1_eq : ma1_got = ma1 := by
-    rw [← Array.find?_toList] at h_f0_got
-    dsimp only [miriMem0, List.find?] at h_f0_got
-    rw [beq_self_eq_true] at h_f0_got
-    dsimp only at h_f0_got
-    injection h_f0_got with h_pair
-    injection h_pair with _ h_loc
-    injection h_loc with _ h_a
-    exact h_a.symm
+    have h_ne12 : id2 ≠ id1 := by decide
+    simp [miriMem0, h_ne12] at h_f0_got
+    exact (congrArg Miri.Memory.LocalAllocation.allocation h_f0_got).symm
   rw [h_ma1_eq] at h_mw1
   have h_w1_eq := h_w1
   rw [← h_mde_def] at h_w1_eq
@@ -2534,8 +2502,7 @@ theorem witness_trackedSlice_stack_and_dead_coexistence :
   subst h_mid1_eq
   have h_entry1_eq : entry1_fin.allocation = ma1' := by
     rw [h_f1_got] at hmf1_fin
-    injection hmf1_fin with h_p
-    injection h_p with _ h_e
+    injection hmf1_fin with h_e
     exact congrArg (fun x => x.allocation) h_e.symm
   have h_a1_fin :
       a1_fin = {
@@ -2607,41 +2574,41 @@ theorem witness_trackedSlice_stack_and_dead_coexistence :
     h_st, h_de, h_cm_de, h_w1, h_mw1, h_set1, h_cm1, rfl, rfl, h_rd1, h_mgb1,
     h_rd2, h_mgb2, h_li_live, h_li_uninit, h_li_dead, h_ro_a, h_ro_m⟩
 
-private theorem empty_hashmap_contains_false (k : UInt64) :
+private theorem empty_hashmap_contains_false (k : Nat) :
     (EmptyCollection.emptyCollection :
-      Std.HashMap UInt64 (Array Nat)).contains k = false := by
+      Std.HashMap Nat (Array Nat)).contains k = false := by
   have hc :
-      (KeyedArray.empty (fun (x : UInt64) => x)).contains k = false := by
+      (KeyedArray.empty (fun (x : Nat) => x)).contains k = false := by
     rw [KeyedArray.contains_rows, ← Array.contains_toList, Array.toList_map]
     rfl
   exact hc
 
-private theorem empty_hashmap_get?_none (k : UInt64) :
+private theorem empty_hashmap_get?_none (k : Nat) :
     (EmptyCollection.emptyCollection :
-      Std.HashMap UInt64 (Array Nat)).get? k = none := by
+      Std.HashMap Nat (Array Nat)).get? k = none := by
   have hc := empty_hashmap_contains_false k
   rw [Std.HashMap.contains_eq_isSome_getElem?] at hc
   rw [Std.HashMap.get?_eq_getElem?]
   cases h :
       (EmptyCollection.emptyCollection :
-        Std.HashMap UInt64 (Array Nat))[k]? with
+        Std.HashMap Nat (Array Nat))[k]? with
   | none => rfl
   | some _ => rw [h] at hc; cases hc
 
 private theorem keyedArray_empty_contains_false {V : Type}
-    (f : V → UInt64) (k : UInt64) :
+    (f : V → Nat) (k : Nat) :
     (KeyedArray.empty f).contains k = false :=
   empty_hashmap_contains_false k
 
 private theorem keyedArray_empty_any?_false {V : Type}
-    (f : V → UInt64) (k : UInt64) (p : V → Bool) :
+    (f : V → Nat) (k : Nat) (p : V → Bool) :
     (KeyedArray.empty f).any? k p = false := by
   dsimp only [KeyedArray.empty, KeyedArray.any?]
   rw [empty_hashmap_get?_none k]
   rfl
 
 private theorem keyedArray_empty_find?_none {V : Type}
-    (f : V → UInt64) (k : UInt64) :
+    (f : V → Nat) (k : Nat) :
     (KeyedArray.empty f).find? k = none := by
   dsimp only [KeyedArray.empty, KeyedArray.find?]
   rw [empty_hashmap_get?_none k]
@@ -2664,7 +2631,8 @@ theorem witness_indirect_stack_and_uaf :
         (Prov := Miri.Memory.Provenance)
         (Extra := Miri.TreeBorrows.BorrowTree)
         (MachineKind := Unit) with
-      dead := Array.mk [⟨deadId, Size.ofBytes 4, ⟨2⟩⟩]
+      dead := (Std.ExtTreeMap.empty : Std.ExtTreeMap Miri.Memory.AllocId DeadAllocation).insert
+        deadId ⟨Size.ofBytes 4, ⟨2⟩⟩
     }
     let deadPtr : Miri.Memory.Pointer (Option Miri.Memory.Provenance) :=
       ⟨Size.ZERO, some (.concrete deadId BorTag.one)⟩
@@ -2687,15 +2655,16 @@ theorem witness_indirect_stack_and_uaf :
       (Prov := Miri.Memory.Provenance)
       (Extra := Miri.TreeBorrows.BorrowTree)
       (MachineKind := Unit) with
-    dead := Array.mk [⟨deadId, Size.ofBytes 4, ⟨2⟩⟩]
+    dead := (Std.ExtTreeMap.empty : Std.ExtTreeMap Miri.Memory.AllocId DeadAllocation).insert
+      deadId ⟨Size.ofBytes 4, ⟨2⟩⟩
   }
   let deadPtr : Miri.Memory.Pointer (Option Miri.Memory.Provenance) :=
     ⟨Size.ZERO, some (.concrete deadId BorTag.one)⟩
   have h_info : deadMem.getAllocInfo deadId =
       .ok ⟨Size.ofBytes 4, ⟨2⟩, .dead, .Not⟩ := by
     apply miriMemoryState_getAllocInfo_dead deadMem deadId
-      ⟨deadId, Size.ofBytes 4, ⟨2⟩⟩
-    · rw [← Array.find?_toList]; rfl
+      ⟨Size.ofBytes 4, ⟨2⟩⟩
+    · simp [deadMem, Miri.Memory.MemoryState.empty]
     · dsimp only [deadMem, Miri.Memory.MemoryState.empty,
         Miri.Memory.MemoryState.hasFunctionPointer]
       rw [keyedArray_empty_contains_false, keyedArray_empty_any?_false]
@@ -2706,9 +2675,7 @@ theorem witness_indirect_stack_and_uaf :
     · dsimp only [deadMem, Miri.Memory.MemoryState.empty,
         Miri.Memory.MemoryState.findGlobal?]
       rw [keyedArray_empty_find?_none]
-    · rw [← Array.find?_toList]
-      dsimp only [deadMem, List.find?]
-      rw [beq_self_eq_true]
+    · simp [deadMem]
   have h_uaf_miri := checkAndDerefPtr_nonzero_dead_err
     ptrArith64 deadPtr 4 .memoryAccess
     Trusted.Correspondence.refResolvePointerPure deadMem.getAllocInfo

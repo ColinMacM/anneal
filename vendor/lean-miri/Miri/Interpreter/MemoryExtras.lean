@@ -16,10 +16,14 @@ structure Entry (Payload : Type) where
   deleteOnWrite : Bool
   /-- Captured provenance must be supplied, including references in callbacks. -/
   roots : Array Provenance
+  size : Size
 
 structure AllocationExtra (Payload : Type) where
   weakMemory : Option (StoreBufferAlloc (Scalar Provenance))
   sync : Array (Size × Entry Payload) := #[]
+  /-- Immutable source FrameInfo sequence captured at allocation, top frame
+  first, including MIR inline scopes. It contains no guest provenance roots. -/
+  backtrace : Option (Array (CallInstance × Miri.MIR.SpanRef)) := none
 
 structure Registry (Payload : Type) where
   allocations : Array (AllocId × AllocationExtra Payload) := #[]
@@ -38,14 +42,14 @@ this cleanup is deliberately keyed to the reserved ID alone. -/
 def discardUninserted [DecidableEq K] (h : Hooks K User Payload)
     (id : AllocId) (machine : Machine K User) (cleanRegistry := true)
     (cleanRace := true) (cleanSpan := true) : Machine K User := Id.run do
-  if machine.memory.live.any (fun entry => entry.1 == id) then return machine
+  if machine.memory.live.contains id then return machine
   let registry := h.get machine.user
   let registry := if cleanRegistry then
     {registry with allocations := registry.allocations.filter (fun entry => entry.1 != id)}
     else registry
   return {machine with
     user := h.put machine.user registry
-    raceAllocations := if cleanRace then machine.raceAllocations.filter (fun entry => entry.1 != id)
+    raceAllocations := if cleanRace then machine.raceAllocations.erase id
       else machine.raceAllocations
     allocationSpans := if cleanSpan then machine.allocationSpans.filter (fun entry => entry.1 != id)
       else machine.allocationSpans}
@@ -66,6 +70,15 @@ def putAllocation (h : Hooks K User Payload) (machine : Machine K User)
 private def liftResult (result : Except StepError A) : M K User A :=
   match result with | .ok value => pure value | .error error => throw error
 
+/-- Store only a trace collected for this allocation's actual reserved ID.
+No later diagnostic reconstructs an allocation origin from the current stack. -/
+def recordBacktrace (h : Hooks K User Payload) (id : AllocId)
+    (trace : Array (CallInstance × Miri.MIR.SpanRef)) : M K User Unit := do
+  let machine ← get
+  let extra ← liftResult (lookup h machine id)
+  if extra.backtrace.isSome then throw (.invalidProgram "allocation backtrace initialized twice")
+  set (putAllocation h machine id {extra with backtrace := some trace})
+
 /-- Called in the allocation tail after the actual race allocation was installed. -/
 def initAllocation [DecidableEq K] (h : Hooks K User Payload) (id : AllocId) (weak : Bool) : M K User Unit := do
   let initial ← get
@@ -76,9 +89,9 @@ def initAllocation [DecidableEq K] (h : Hooks K User Payload) (id : AllocId) (we
       throw (.invalidProgram "allocation extras initialized twice")
     if weak then
       if machine.dataRace.isNone then throw (.invalidProgram "weak memory requires vector clocks")
-      unless machine.raceAllocations.any (fun entry => entry.1 == id) do
+      unless machine.raceAllocations.contains id do
         throw (.invalidProgram "weak memory requires allocation race clocks")
-    set (putAllocation h machine id ⟨if weak then some StoreBufferAlloc.newAllocation else none, #[]⟩)
+    set (putAllocation h machine id {weakMemory := if weak then some StoreBufferAlloc.newAllocation else none})
   catch error =>
     unless alreadyHadExtras do
       modify (fun machine => discardUninserted h id machine false true true)
@@ -112,12 +125,24 @@ def insertSync (h : Hooks K User Payload) (address : SyncObject.Address)
   let machine ← get
   let extra ← liftResult (lookup h machine address.allocation)
   set (putAllocation h machine address.allocation {extra with sync :=
-    (extra.sync.filter fun item => item.1 != address.offset).push (address.offset, entry)})
+    (extra.sync.filter fun (start,old) =>
+      start.bytes.toNat + old.size.bytes.toNat <= address.offset.bytes.toNat ||
+      address.offset.bytes.toNat + entry.size.bytes.toNat <= start.bytes.toNat).push (address.offset, entry)})
+
+/-- remove_meta only removes an exactly matching range, before downcasting. -/
+def removeSync (h : Hooks K User Payload) (address : SyncObject.Address) (size : Size) :
+    M K User (Option (SyncObject.Object (Machine K User) Payload)) := do
+  let machine ← get
+  let extra ← liftResult (lookup h machine address.allocation)
+  let some (_,entry) := extra.sync.find? (fun (offset,entry) => offset == address.offset && entry.size == size)
+    | return none
+  set (putAllocation h machine address.allocation {extra with sync := extra.sync.filter (·.1 != address.offset)})
+  return some {payload := entry.payload,deleteOnWrite := entry.deleteOnWrite,onAccess := h.onAccess entry.payload}
 
 def accessHooks (h : Hooks K User Payload) : SyncObject.AccessHooks (Machine K User) Payload where
   entries := fun id => do
     let extra ← liftResult (lookup h (← get) id)
-    return extra.sync.map fun (offset,entry) => (offset,
+    return extra.sync.map fun (offset,entry) => (⟨offset,entry.size⟩,
       {payload := entry.payload, deleteOnWrite := entry.deleteOnWrite,
        onAccess := h.onAccess entry.payload})
   remove := fun id offset => do
@@ -155,7 +180,7 @@ weak buffer as non-atomic accesses. Missing clocks remain an explicit error. -/
 def getAtomic (h : Hooks K User Payload) (machine : Machine K User) (id : AllocId) :
     Except StepError (AtomicState (Scalar Provenance)) := do
   let some global := machine.dataRace | throw (.invalidProgram "atomic vector clocks disabled")
-  let some (_,allocation) := machine.raceAllocations.find? (fun entry => entry.1 == id) |
+  let some allocation := machine.raceAllocations[id]? |
     throw (.invalidProgram "atomic allocation race clocks missing")
   let extra ← lookup h machine id
   return ⟨global, allocation, extra.weakMemory⟩
@@ -167,7 +192,7 @@ def setAtomic (h : Hooks K User Payload) (machine : Machine K User) (id : AllocI
   let extra ← lookup h machine id
   return putAllocation h {machine with
     dataRace := some atomic.global
-    raceAllocations := (machine.raceAllocations.filter fun entry => entry.1 != id).push (id,atomic.allocation)}
+    raceAllocations := machine.raceAllocations.insert id atomic.allocation}
     id {extra with weakMemory := atomic.weakMemoryAllocation}
 
 /-- Checked effectful setter for IntrinsicAtomic: absence is an error rather
@@ -187,13 +212,15 @@ def bindAtomic (h : Hooks K User Payload)
 other compiler/machine tail effects execute after extras are installed. -/
 def bindAllocation [DecidableEq K] (h : Hooks K User Payload) (weak : Bool)
     (base : PlaceMachine.AllocationConfig K User) : PlaceMachine.AllocationConfig K User :=
-  {base with allocationTail := fun id size align => do
-    initAllocation h id weak
-    try
-      base.allocationTail id size align
-    catch error =>
-      modify (discardUninserted h id)
-      throw error}
+  {base with
+    discardUninserted := fun id => modify (fun machine => discardUninserted h id machine)
+    allocationTail := fun id size align => do
+      initAllocation h id weak
+      try
+        base.allocationTail id size align
+      catch error =>
+        modify (discardUninserted h id)
+        throw error}
 
 /-- All retained store-buffer values, including old modification-order entries,
 are roots. Consumers inspect scalar provenance using the canonical scalar API. -/

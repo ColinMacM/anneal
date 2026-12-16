@@ -286,12 +286,9 @@ noncomputable def liftStackStep (rp : RefProg) (body : Body) (f : FrameState)
       match popped.back?, f.retDst? with
       | some rfCaller, some dst =>
         let callerTys :=
-          match rfCaller.functionInstance.kind with
-          | .Item fnTag =>
-            match refResolveCalleeBody rp fnTag with
-            | some (_, tys) => tys
-            | none => []
-          | _ => []
+          match refResolveCalleeBody rp rfCaller.functionInstance with
+          | some (_, tys) => tys
+          | none => []
         let callerLocals :=
           updateMiriLocalsLoop rp.types (fun idx => Nat.beq idx dst.localId) 0
             callerTys fTop.locals rfCaller.locals.toList

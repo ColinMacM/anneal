@@ -141,7 +141,7 @@ def metadataFromSource [DecidableEq MiriMemoryKind]
       (Sum (Except (IoError.HostError E) HM) String))
     (host : HostEffects
       (MachineHooks.State MiriMemoryKind (ValidityMachine.UserState U)) H D O Path HM Time E ReadDir Entry)
-    (os : String) (isolatedOp : EvalUnixConstruction.IsolatedOp) :
+    (os : String) (communicate : Bool) (isolatedOp : EvalUnixConstruction.IsolatedOp) :
     Except StepError (UnixFsMetadata.Hooks
       (MachineHooks.State MiriMemoryKind (ValidityMachine.UserState U))
       (Files.Ref (Files.Description H D O)) D Path HM Time E) := do
@@ -245,7 +245,7 @@ def metadataFromSource [DecidableEq MiriMemoryKind]
       | .memory memory => pure (MPlaceTy.mk memory place.layout)
       | .local .. => throw (.invalidProgram "filesystem array field projection became local")
     writeInt }
-  let metadata := UnixFsMachine.bindMetadata registry files otherMetadata result
+  let metadata := UnixFsMachine.bindMetadata registry files communicate otherMetadata result
   pure metadata
 
 /-- Build the path string codec over the same EvalWorld memory, but expose
@@ -537,27 +537,14 @@ def directoriesFromSource [DecidableEq MiriMemoryKind]
     let node ← match p.runtime.node parent.layout.ty with
       | .ok value => pure value
       | .error error => throw (.unsupported s!"compiler type shape for optional dirent field: {error}")
-    unless node.shapeStatus == .supported do
-      throw (.unsupported "compiler type shape for optional dirent field")
-    let shape ← match node.payload.getObjVal? "shape" with
-      | .ok value => pure value
-      | .error error => throw (.invalidProgram s!"compiler dirent shape field: {error}")
-    let variants ← match shape.getObjVal? "variants" >>= Lean.Json.getArr? with
-      | .ok value => pure value
-      | .error error => throw (.invalidProgram s!"compiler dirent variants: {error}")
-    if variants.size != 1 then throw (.unsupported "optional dirent fields require non-enum compiler ADT")
-    let some variant := variants[0]? | throw (.invalidProgram "compiler dirent missing variant")
-    let fields ← match variant.getObjVal? "fields" >>= Lean.Json.getArr? with
-      | .ok value => pure value
-      | .error error => throw (.invalidProgram s!"compiler dirent fields: {error}")
-    let matching := fields.filter fun field =>
-      ((field.getObjVal? "name").bind Lean.Json.getStr?).toOption == some name
+    let .adt data := node.shape | throw (.invalidProgram "compiler dirent shape is not ADT")
+    if data.variants.size != 1 then throw (.unsupported "optional dirent fields require non-enum compiler ADT")
+    let some variant := data.variants[0]? | throw (.invalidProgram "compiler dirent missing variant")
+    let matching := variant.fields.filter (·.name == name)
     if matching.isEmpty then return none
     if matching.size != 1 then throw (.invalidProgram s!"ambiguous compiler dirent field {name}")
     let some field := matching[0]? | throw (.invalidProgram "compiler dirent field lookup failed")
-    let index ← match field.getObjVal? "index" >>= Lean.Json.getNat? with
-      | .ok value => pure value
-      | .error error => throw (.invalidProgram s!"compiler dirent field index: {error}")
+    let index := field.index
     let _ ← match p.runtime.field parent.layout index with
       | .ok value => pure value
       | .error error => throw (.unsupported s!"compiler dirent field layout: {error}")

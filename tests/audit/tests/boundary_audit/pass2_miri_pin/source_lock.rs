@@ -36,7 +36,7 @@ fn verifies_source_lock_schema_and_rejects_malformed_records() {
         fs::read(checkout.join("vendor/lean-miri/upstream/source-lock.json")).unwrap();
     let parsed = anneal_audit::verify_source_lock_bytes(&source_lock_bytes).unwrap();
     assert_eq!(parsed.schema_version, 1);
-    assert_eq!(parsed.files.len(), 707);
+    assert_eq!(parsed.files.len(), 710);
     assert_eq!(parsed.supporting_files.len(), 12);
 
     // Future upstream lockfiles that remove the legacy `"**HASH**": null` on

@@ -72,13 +72,9 @@ def make [DecidableEq K] (leaves : ExecutionCallLeaves.Hooks (State K U) C Other
    setFrame := MachineHooks.setCurrentFrame
    frameIndex := do match (← get).stack.frameIndex with
       | .ok index => pure index | .error error => throw (.stack error)
+   stackIsEmpty := return (← get).stack.frames.isEmpty
    evalOperand := fun c operand => do
       let op ← OperandMachine.evalOperand operands c operand none
-      if operands.deinitMovedPlace then
-        modify fun s => { s with machine := { s.machine with pendingMoveDeinit := false } }
-      return op
-   evalOperandAt := fun c path operand => do
-      let op ← OperandMachine.evalOperandAt operands c path operand none
       if operands.deinitMovedPlace then
         modify fun s => { s with machine := { s.machine with pendingMoveDeinit := false } }
       return op
@@ -93,6 +89,9 @@ def make [DecidableEq K] (leaves : ExecutionCallLeaves.Hooks (State K U) C Other
       lift (scalar.toPointer access.runtime.base |>.mapError ScalarOps.scalarError)
    getPtrFn := fun _ pointer => FunctionPointers.getPtrFn functions pointer
    resolve := leaves.compiler.resolve
+   instanceKind := leaves.compiler.instanceKind
+   instanceArgs := leaves.compiler.instanceArgs
+   itemInstance := leaves.compiler.itemInstance
    fnAbiOfFnPtr := leaves.compiler.fnAbiOfFnPtr
    fnAbiOfInstance := leaves.compiler.fnAbiOfInstance
    requiresCallerLocation := virtual.compiler.requiresCallerLocation

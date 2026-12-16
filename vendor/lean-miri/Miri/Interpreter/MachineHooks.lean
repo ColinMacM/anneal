@@ -33,7 +33,7 @@ structure MachineState (K User : Type) where
   borrowTracker : Option BorrowState
   dataRace : Option Miri.Concurrency.GlobalState
   threads : Miri.Concurrency.ThreadManager
-  raceAllocations : Array (AllocId × Miri.Concurrency.VClockAlloc)
+  raceAllocations : Std.ExtTreeMap AllocId Miri.Concurrency.VClockAlloc
   allocationSpans : Array (AllocId × SpanRef × Option SpanRef)
   user : User
   /-- Transient flag armed when `OperandMachine.evalOperand` evaluates
@@ -150,6 +150,19 @@ lets client proofs use the storage driver without naming its private adapter. -/
 @[simp] theorem deallocateLocal_dead (hooks : StorageHooks K User) :
     deallocateLocal hooks .dead = (pure () : M K User Unit) := rfl
 
+/-- The stack result used by storage operations, with typed errors preserved. -/
+def storageResult (result : Except StackError A) : M K User A := fromStack result
+
+theorem storageResult_eq (result : Except StackError A) :
+    (fromStack result : M K User A) = storageResult result := rfl
+
+/-- The allocation cleanup used by storage operations. -/
+def deallocateStorage (hooks : StorageHooks K User) (value : LocalValue Provenance) :
+    M K User Unit := deallocateLocal hooks value
+
+theorem deallocateLocal_eq (hooks : StorageHooks K User) (value : LocalValue Provenance) :
+    deallocateLocal hooks value = deallocateStorage hooks value := rfl
+
 /-- Canonical whole-state source storage_live_dyn. The generic Frame operation
 cannot itself install FrameExtra mutations made by a machine hook; this binding
 uses current Frame methods after each hook so local-race/protector state survives. -/
@@ -225,16 +238,16 @@ def afterLocalMovedToMemory (localId : LocalId) (place : MPlaceTy Provenance)
   modify fun state => { state with machine := { state.machine with allocationSpans :=
     (state.machine.allocationSpans.filter fun entry => entry.1 != allocId).push (allocId, span, none) } }
   let state ← get
-  unless (state.machine.memory.live.any fun entry => entry.1 == allocId) do
+  unless (state.machine.memory.live.contains allocId) do
     throw (.invalidProgram "fresh local allocation has no allocation extra")
   if let some clocks := frame.extra.dataRace then
     let global ← requireGlobal state.machine
-    let allocation ← match state.machine.raceAllocations.find? fun entry => entry.1 == allocId with
+    let allocation ← match state.machine.raceAllocations[allocId]? with
       | none => throw (.invalidProgram "local allocation missing vector-clock extra")
-      | some entry => pure entry.2
+      | some entry => pure entry
     let result := Miri.Concurrency.LocalRace.localMovedToMemory clocks global state.machine.threads localId allocation
     modify fun state => { state with machine := { state.machine with raceAllocations :=
-      (state.machine.raceAllocations.filter fun entry => entry.1 != allocId).push (allocId, result.allocation) } }
+      (state.machine.raceAllocations.insert allocId result.allocation) } }
     setCurrentFrame { frame with extra := { frame.extra with dataRace := some result.frame } }
     match result.outcome with
     | .ok () => pure ()
@@ -253,9 +266,9 @@ def memoryRaceAccess (machine : MachineState K User) (allocId : AllocId)
   let global ← match machine.dataRace with
     | none => return (machine, .ok ())
     | some global => pure global
-  let allocation ← match machine.raceAllocations.find? fun entry => entry.1 == allocId with
+  let allocation ← match machine.raceAllocations[allocId]? with
     | none => return (machine, .error (.invalidProgram "allocation missing vector-clock extra"))
-    | some entry => pure entry.2
+    | some entry => pure entry
   if !global.raceDetecting then return (machine, .ok ())
   let (index, clocks) ← match global.activeThreadState machine.threads with
     | .error error => return (machine, .error (.callback s!"memory race active clock: {reprStr error}"))
@@ -267,10 +280,11 @@ def memoryRaceAccess (machine : MachineState K User) (allocId : AllocId)
   let global := { global with vectorClocks := global.vectorClocks.set index.toNat result.thread }
   let machine := { machine with
     dataRace := some global
-    raceAllocations := (machine.raceAllocations.filter fun entry => entry.1 != allocId).push (allocId, result.allocation) }
+    raceAllocations := machine.raceAllocations.insert allocId result.allocation }
   let outcome := match result.result with
     | .ok => .ok ()
     | .race => .error (.undefinedBehavior "DataRace")
+    | .mixedSizeRace => .error (.undefinedBehavior "MixedSizeRace")
     | other => .error (.invalidProgram s!"memory race detector invariant: {reprStr other}")
   return (machine, outcome)
 
@@ -323,13 +337,30 @@ structure Hooks (K User : Type) where
   /-- Source get_alloc_extra may materialize a compiler global or fail (extern static). -/
   ensureTreeExtra : AllocId → M K User Unit
 
-private def borrowAccessError (status : Miri.TreeBorrows.BorrowTree.BorrowTreeAccessStatus) : StepError :=
+/-- Retain the source access cause only at its actual origin. The parent
+access in tb_reborrow uses AccessCause::Reborrow; protector-release failures
+keep their existing diagnostic instead of being relabelled as reborrows. -/
+private def borrowAccessError (status : Miri.TreeBorrows.BorrowTree.BorrowTreeAccessStatus)
+    (isReborrow : Bool := false) : StepError :=
   match status with
   | .AccessFailure _ (.TransitionError ..)
   | .WildcardFailure _ (.TransitionError ..)
   | .WildcardFailure _ (.NoValidExposedReferences ..) =>
-    .undefinedBehavior s!"Tree Borrows: {reprStr status}"
+    .undefinedBehavior s!"Tree Borrows{if isReborrow then " reborrow" else ""}: {reprStr status}"
   | _ => .invalidProgram s!"Tree Borrows invariant: {reprStr status}"
+
+/-- Protector release retains the entire preceding diagnostic classification,
+including its exact message and all invariant-error alternatives. -/
+private theorem borrowAccessError_release_unchanged
+    (status : Miri.TreeBorrows.BorrowTree.BorrowTreeAccessStatus) :
+    borrowAccessError status =
+      (match status with
+       | .AccessFailure _ (.TransitionError ..)
+       | .WildcardFailure _ (.TransitionError ..)
+       | .WildcardFailure _ (.NoValidExposedReferences ..) =>
+         .undefinedBehavior s!"Tree Borrows: {reprStr status}"
+       | _ => .invalidProgram s!"Tree Borrows invariant: {reprStr status}") := by
+  cases status <;> rfl
 
 private def applyRetag [DecidableEq K] (request : Miri.TreeBorrows.RetagPipeline.Request) :
     M K User (Option Provenance × Bool) := do
@@ -355,7 +386,7 @@ private def applyRetag [DecidableEq K] (request : Miri.TreeBorrows.RetagPipeline
   setCurrentFrame { frame with extra := { frame.extra with borrowTracker := some result.state.frame } }
   match result.outcome with
   | .error (.hook error) => throw error
-  | .error (.core (.treeAccess _ status)) => throw (borrowAccessError status)
+  | .error (.core (.treeAccess _ status)) => throw (borrowAccessError status true)
   | .error (.core (.writeToReadOnly _)) => throw .retagWriteToReadOnly
   | .error (.core error) => fail "Tree Borrows retag" error
   | .ok provenance => return (provenance, result.events.contains .retaggedValueReconstructed)
@@ -427,9 +458,9 @@ def beforeStackPopWithEnsure [DecidableEq K]
       if info.kind == .liveData then
         ensureTreeExtra allocId
         let machine := (← get).machine
-        let entry ← match machine.memory.live.find? fun entry => entry.1 == allocId with
+        let entry ← match machine.memory.live[allocId]? with
           | none => throw (.invalidProgram "live protected allocation missing Tree Borrows extra")
-          | some entry => pure entry.2
+          | some entry => pure entry
         let currentTracker ← match machine.borrowTracker with
           | none => throw (.invalidProgram "borrow tracker removed during protector release")
           | some tracker => pure tracker

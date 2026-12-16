@@ -1,4 +1,3 @@
-import Miri.Interpreter.OperandPath
 import Miri.Interpreter.Cast
 import Miri.Interpreter.IntrinsicFloat
 import Miri.Interpreter.Discriminant
@@ -33,7 +32,6 @@ structure IntrinsicHooks (P S C V : Type) where
   isizeLayout : C → RvalueM S (TyAndLayout TyId)
   readImmediate : C → OpTy P → RvalueM S (RvalueImmTy P)
   evalOperand : C → MIR.Operand → RvalueM S (OpTy P)
-  evalOperandAt : C → OperandPath → MIR.Operand → RvalueM S (OpTy P) := fun c _ => evalOperand c
   writeImmediate : C → Immediate P → V → RvalueM S Unit
   writePointer : C → Pointer (Option P) → V → RvalueM S Unit
   copyOp : C → OpTy P → V → RvalueM S Unit
@@ -59,7 +57,7 @@ structure IntrinsicHooks (P S C V : Type) where
   validatePlace : C → V → Bool → Bool → RvalueM S Unit
   tryAllocId : C → Pointer (Option P) → RvalueM S (Except UInt64 (AllocId × Size))
   checkSignedAccess : C → Pointer (Option P) → Int64 → RvalueM S (Except StepError Unit)
-  vtableSizeAlign : C → Pointer (Option P) → Option Nat → RvalueM S (Size × Align)
+  vtableSizeAlign : C → Pointer (Option P) → Option PredicateList → RvalueM S (Size × Align)
   readDiscriminant : C → OpTy P → RvalueM S VariantIndex
   discriminantForVariant : C → TyId → VariantIndex → RvalueM S (RvalueImmTy P)
   variantLayout : C → TyAndLayout TyId → Nat → RvalueM S (TyAndLayout TyId)
@@ -169,6 +167,7 @@ def writeBytes [PointerProvenance P] (h : IntrinsicHooks P S C V) (choice : C)
   let count ← usize h choice count
   let some size := IntegerOps.computeSizeInBytes layout.layout.size count h.maxSizeOfVal
     | ub "overflow computing total size of write_bytes"
+  h.checkAlign choice dest layout.layout.align.abi
   h.writeBytes choice dest byte size
 
 private def bytesCompare : List UInt8 → List UInt8 → Ordering
@@ -285,11 +284,16 @@ private def writeFloat (h : IntrinsicHooks P S C V) (choice : C) (value : FloatB
   let scalar ← liftResult (Memory.Scalar.fromUInt value.bits value.format.size |>.mapError ScalarOps.scalarError)
   writeScalar h choice scalar dest
 
-/-- Portable suffixed float intrinsic families, including genuinely fused FMA.
+/-- Portable float intrinsic families, including genuinely fused FMA.
 Only the machine's choice of fusion/equal operand/NaN remains effectful. -/
 def floatIntrinsic [PointerProvenance P] (h : IntrinsicHooks P S C V) (choice : C)
     (name : String) (args : Array (OpTy P)) (dest : V) : RvalueM S Bool := do
-  let some (base, format) := floatName name | return false
+  let parsed ← if ["floor","ceil","trunc","round","round_ties_even","fma","fmuladd"].contains name then do
+      let operand ← arg args 0
+      let format ← h.floatOps.formatOf choice operand.layout.ty
+      pure (some (if name == "round_ties_even" then "round_ties_even_" else name,format))
+    else pure (floatName name)
+  let some (base, format) := parsed | return false
   match base with
   | "floor" | "ceil" | "trunc" | "round" | "round_ties_even_" =>
     let value ← floatValue h choice (← arg args 0) format
@@ -421,6 +425,24 @@ def eval [PointerProvenance P] (h : IntrinsicHooks P S C V) (choice : C) (name :
           liftResult (Memory.Scalar.fromUInt bound left.layout.layout.size |>.mapError ScalarOps.scalarError)
       writeScalar h choice value dest
   | "copy" => copy h choice (← arg args 0) (← arg args 1) (← arg args 2) false
+  | "unchecked_funnel_shl" | "unchecked_funnel_shr" =>
+    arity args 3
+    let left ← h.readImmediate choice (← arg args 0)
+    let right ← h.readImmediate choice (← arg args 1)
+    let shift ← h.readImmediate choice (← arg args 2)
+    let size := left.layout.layout.size
+    let left ← liftResult ((← liftResult (left.imm.toScalar.mapError ScalarOps.immediateError)).toBits size |>.mapError ScalarOps.scalarError)
+    let right ← liftResult ((← liftResult (right.imm.toScalar.mapError ScalarOps.immediateError)).toBits size |>.mapError ScalarOps.scalarError)
+    let amount ← liftResult ((← liftResult (shift.imm.toScalar.mapError ScalarOps.immediateError)).toBits shift.layout.layout.size |>.mapError ScalarOps.scalarError)
+    let width ← liftResult (size.bitsNat |>.mapError fun e => .invalidProgram (toString e))
+    if amount.toNat >= width then ub "overflowing scalar funnel shift"
+    let shift := amount.toNat
+    let inverse := width-shift
+    let bits := if name == "unchecked_funnel_shl" then
+        Nat.lor (left.toNat * 2^shift) (right.toNat / 2^inverse)
+      else Nat.lor (left.toNat * 2^inverse) (right.toNat / 2^shift)
+    let (result,_) ← liftResult (ScalarInt.truncateFromUInt (BitVec.ofNat 128 bits) size |>.mapError ScalarOps.scalarIntError)
+    writeScalar h choice (.fromScalarInt result) dest
   | "write_bytes" | "volatile_set_memory" =>
     if name == "volatile_set_memory" then coreArity args 3
     writeBytes h choice (← arg args 0) (← arg args 1) (← arg args 2)
@@ -559,24 +581,24 @@ def memoryCopyAdapter [DecidableEq K]
 
 /-- Source statement intrinsics preserve operand evaluation order and UB. -/
 def evalNondivergingWith [PointerProvenance P] (h : MemoryIntrinsicHooks P S C)
-    (evalOperandAt : C → OperandPath → MIR.Operand → RvalueM S (OpTy P)) (choice : C)
+    (evalOperand : C → MIR.Operand → RvalueM S (OpTy P)) (choice : C)
     (intrinsic : NonDivergingIntrinsic) : RvalueM S Unit := do
   match intrinsic with
   | .Assume condition =>
-    let op ← evalOperandAt choice (OperandPath.instruction "value") condition
+    let op ← evalOperand choice condition
     let value ← h.readImmediate choice op
     let scalar ← liftResult (value.imm.toScalar |>.mapError ScalarOps.immediateError)
     let condition ← liftResult (scalar.toBool |>.mapError ScalarOps.scalarError)
     if !condition then ub "assume called with false"
   | .CopyNonOverlapping args =>
-    let source ← evalOperandAt choice (OperandPath.instruction "src") args.source
-    let dest ← evalOperandAt choice (OperandPath.instruction "dst") args.destination
-    let count ← evalOperandAt choice (OperandPath.instruction "count") args.count
+    let source ← evalOperand choice args.source
+    let dest ← evalOperand choice args.destination
+    let count ← evalOperand choice args.count
     copyWith h choice source dest count true
 
 def evalNondiverging [PointerProvenance P] (h : IntrinsicHooks P S C V) (choice : C)
     (intrinsic : NonDivergingIntrinsic) : RvalueM S Unit :=
-  evalNondivergingWith h.memory h.evalOperandAt choice intrinsic
+  evalNondivergingWith h.memory h.evalOperand choice intrinsic
 
 end Intrinsics
 end Miri.Interpreter

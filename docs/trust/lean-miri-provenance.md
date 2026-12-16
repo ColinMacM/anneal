@@ -25,6 +25,6 @@ the value in acquisition.rustc_selected_archive_paths.sha256. Use
 the file list at the pinned commit and the Rust pin's digest when
 checking the extracted rustc paths.
 
-[upstream]: https://github.com/proofs-rs/lean-miri/tree/c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a/upstream
-[fetch]: https://github.com/proofs-rs/lean-miri/blob/c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a/upstream/fetch-sources.sh
-[paths]: https://github.com/proofs-rs/lean-miri/blob/c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a/upstream/rustc-selected-files.txt
+[upstream]: https://github.com/proofs-rs/lean-miri/tree/dfb4ee6dc73190eb2e9f228e69327d1da77af9bd/upstream
+[fetch]: https://github.com/proofs-rs/lean-miri/blob/dfb4ee6dc73190eb2e9f228e69327d1da77af9bd/upstream/fetch-sources.sh
+[paths]: https://github.com/proofs-rs/lean-miri/blob/dfb4ee6dc73190eb2e9f228e69327d1da77af9bd/upstream/rustc-selected-files.txt

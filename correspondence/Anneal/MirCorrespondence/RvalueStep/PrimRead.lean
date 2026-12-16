@@ -506,16 +506,10 @@ theorem evalPrimitiveOperand_ref_eq (rp : RefProg) (c : Choice)
     (mem : Miri.Memory.MemoryState Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit)
     (ctrl : Miri.Interpreter.TerminatorMachine.Control Unit)
-    (cm : CallerMemory) (path : Miri.Interpreter.OperandPath)
+    (cm : CallerMemory)
     (rop : RefOperand) (op : Operand) (known : Option LocalLayout)
     (h_locs : decodeLocalTys rp.types rbody.locals = some bodyLocals)
     (h_c_len : cache.length = bodyLocals.length)
-    (h_path : ∀ (mc : Miri.MIR.ConstOperand)
-      (known' : Option Miri.Interpreter.LocalLayout)
-      (st' : Miri.Interpreter.MachineHooks.State Unit RefUser),
-      (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constantAt
-        c (path.push (.field "constant")) mc known' st' =
-        refEvalConstOperand rp.types mc st')
     (h_inv : SlotsMatchTys bodyLocals slots)
     (h_op : decodeOperand rp.types rop = some op)
     (h_known : operandKnownOk rp.types bodyLocals cache op known)
@@ -525,9 +519,9 @@ theorem evalPrimitiveOperand_ref_eq (rp : RefProg) (c : Choice)
     let st := mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots cache
       mem ctrl cm
     let res := EStateM.bind
-      (Miri.Interpreter.OperandMachine.evalOperandAt
+      (Miri.Interpreter.OperandMachine.evalOperand
         (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp))
-        c path (toMiriOperand rp.types rop) known)
+        c (toMiriOperand rp.types rop) known)
       (Miri.Interpreter.PlaceMachine.readImmediate refAccessConfig) st
     match evalPrimitiveOperand bodyLocals slots amem op with
     | .error k =>
@@ -542,9 +536,9 @@ theorem evalPrimitiveOperand_ref_eq (rp : RefProg) (c : Choice)
           (mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots'
             (operandCacheTouch cache op) mem ctrl cm) := by
   intro st res
-  have h_ev := operandMachine_evalOperandAt_eq rp c ctx rbody blockIdx stmtIdx
-    bodyLocals slots cache amem mem ctrl cm path rop op
-    isPrimitiveReadableTy known h_locs h_c_len h_path h_inv h_op h_known
+  have h_ev := operandMachine_evalOperand_eq rp c ctx rbody blockIdx stmtIdx
+    bodyLocals slots cache amem mem ctrl cm rop op
+    isPrimitiveReadableTy known h_locs h_c_len h_inv h_op h_known
   dsimp only [evalPrimitiveOperand]
   cases h_es : evalOperandToSlot bodyLocals slots amem isPrimitiveReadableTy
       op with

@@ -58,7 +58,7 @@ def terminateActiveThread [PointerProvenance P] (queries : ThreadExitQueries P E
     manager := { beforeCleanup.manager with threadLocalAllocs := retained },
     pointers := oldPointers.filter (·.thread != gone) } }
   for entry in entries do
-    let some pointer := oldPointers.find? (fun p => p.runtimeId.value.toNat == entry.pointerToken)
+    let some pointer := oldPointers.find? (fun p => p.runtimeId.value == entry.pointerToken)
       | throw (.tls (.missingPointerToken entry.pointerToken))
     unless pointer.definition == entry.definitionToken && pointer.thread == gone do throw .pointerIdentityMismatch
     let state ← EStateM.get

@@ -6,7 +6,7 @@
 # This file may not be copied, modified, or distributed except according to
 # those terms.
 
-5fc3018eff86c0575102e1a93071b56f4cd1dfa613807b22d95ea04eb3cfb13e  trusted/toolchain-epoch-lock.json
+89f4f4471b864678c0463792ff317084069fd79ddd8bcd8b044bc23fdb89f9d1  trusted/toolchain-epoch-lock.json
 69efc06c141cc56c44f6e5068b463745c28779afa3b42b5ff0473aa691f2ee45  trusted/locks/allowed-features.json
 800ab8965e515751ad5789021e2e083e33fb16891d8c5861f12d3f326fb7e31e  trusted/locks/rustc-opsem-manifest.json
 231f888340e7b12f9acbf18e8238de2b4a0ad1c7a1884a3871f9aef8fe1d1f34  trusted/locks/lean-foundations.lock.json

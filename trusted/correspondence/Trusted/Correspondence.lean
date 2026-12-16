@@ -67,7 +67,7 @@ This module defines five components:
    statement and terminator directly through
    `Miri.Interpreter.ExecutionMachine.step (refExecutionConfig rp) refLimits c
    rs.miri` (`vendor/lean-miri`, pinned at `proofs-rs/lean-miri` commit
-   `c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a`, `miri` commit
+   `dfb4ee6dc73190eb2e9f228e69327d1da77af9bd`, `miri` commit
    `7fa591d7d4dd9af8154becbc8332f8096f8323b1`, `rustc` commit
    `8144389c895da997dbdecaa635e41d6a50be6ffd`) with opt-in runtime move
    deinitialization (`deinitMovedPlace := true`) and shallow validation
@@ -166,13 +166,8 @@ def MiriMoveDeinitWiringClaim : Prop :=
       (c : C)
       (state : Miri.Interpreter.MachineHooks.State K U),
     Miri.Interpreter.ExecutionMachine.step cfg limits c state =
-      let (state', out) := Miri.Interpreter.Step.step
-        (Miri.Interpreter.ExecutionMachine.stepHooks cfg limits) c
-        { state with
-          machine := { state.machine with pendingMoveDeinit := false } }
-      ( { state' with
-          machine := { state'.machine with pendingMoveDeinit := false } },
-        out )) ∧
+      Miri.Interpreter.Step.step
+        (Miri.Interpreter.ExecutionMachine.stepHooks cfg limits) c state) ∧
   (∀ {K U C O X Host : Type} [DecidableEq K]
       (cfg : Miri.Interpreter.ExecutionMachine.Config K U C O X Host)
       (limits : Miri.Interpreter.ExecutionMachine.Limits),

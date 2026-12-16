@@ -1,3 +1,4 @@
+import Miri.Input.EvalSourceOtherDestruction
 import Miri.Input.CompilerProviders
 import Miri.Input.CompilerFrameMetadata
 import Miri.Input.EvalCoreMachine
@@ -149,13 +150,13 @@ def filesFromSource
 
 /-- The descriptor registry is the one in EvalWorld runtime state. This helper
 keeps table, Rc ownership, and destructor callbacks on the FileMachine path. -/
-def fileRegistry
-    (hostUsizeBits referenceBudget : Nat)
+def sourceRegistry
+    (hostUsizeBits referenceBudget watcherReferenceBudget : Nat)
     (effects : FileResourceEffects
       (MachineHooks.State MiriMemoryKind
         (User Os R P H D Aff B Poll Instant System Native Profiler Raw Listener TcpStream Error))
-      H D (Other Raw Listener TcpStream Error)) :=
-  EvalSocketStorage.files (Os := Os) (R := R) (P := P) (H := H) (D := D)
+      H D (Other Raw Listener TcpStream Error)) := Id.run do
+  let files := EvalSocketStorage.files (Os := Os) (R := R) (P := P) (H := H) (D := D)
     (Aff := Aff) (B := B) (Poll := Poll) (Instant := Instant) (System := System)
     (Native := Native) (Profiler := Profiler) (Raw := Raw) (Listener := Listener)
     (TcpStream := TcpStream) (Error := Error) hostUsizeBits referenceBudget fun description =>
@@ -164,6 +165,23 @@ def fileRegistry
       | .file handle _ _ => effects.dropFile handle
       | .directory handle => effects.dropDirectory handle
       | .other payload => effects.dropOther payload
+  let machine := EvalSocketStorage.readiness files watcherReferenceBudget
+    (FileMachine.destroyReference files)
+  return EvalSourceOtherDestruction.bind {
+    machine
+    sockets := EvalSocketStorage.sockets
+    events := EvalOwnedIoMachine.eventStore SourceOther.eventTag SourceOther.eventProject
+    resources := ⟨effects.dropFile,effects.dropDirectory,effects.dropOther⟩ }
+
+/-- Compatibility file-only API. Canonical source factories pass the selected
+watcher budget explicitly through `sourceRegistry` instead. -/
+def fileRegistry
+    (hostUsizeBits referenceBudget : Nat)
+    (effects : FileResourceEffects
+      (MachineHooks.State MiriMemoryKind
+        (User Os R P H D Aff B Poll Instant System Native Profiler Raw Listener TcpStream Error))
+      H D (Other Raw Listener TcpStream Error)) :=
+  (sourceRegistry hostUsizeBits referenceBudget referenceBudget effects).files
 
 def fileOperationsFromSource
     (p : CompilerProviders.Prepared)
@@ -312,8 +330,9 @@ def controlFromSource
     throw (.invalidProgram "Unix fcntl isolation mode disagrees with Miri configuration")
   let i32Layout ← p.primitiveLayout "i32"
     |>.mapError fun error => .unsupported error
-  let i32PointerType ← CompilerPrimitiveFacts.namedLayout p.runtime "i32_pointer"
-    |>.mapError fun error => .unsupported error
+  let i32PointerType := fun state =>
+    let layout := CompilerPrimitiveFacts.namedLayout p.runtime "i32_pointer"
+    lift (layout.map TyAndLayout.ty |>.mapError StepError.unsupported) state
   let libc := fun name => do
     match CompilerNamedConstants.scalar p.namedConstants name with
     | .ok scalar => pure scalar
@@ -354,12 +373,12 @@ def controlFromSource
     control
     signatures
     signature := CompilerNamedShimAbi.query p.namedAbi
-    i32Type := pure i32PointerType.ty
+    i32Type := i32PointerType
     typeBudget
     writeScalar := fun scalar dest =>
       writePlaceImmediate place choice (.scalar scalar) ⟨.memory dest.mplace,dest.layout⟩ }
   pure (UnixFdControlMachine.bind access descriptor virtual tcp file
-    (pure i32Layout) (pure i32PointerType.ty) place choice base)
+    (pure i32Layout) i32PointerType place choice base)
 
 /-- Full source vectored field construction. The temporary iovec buffer uses
 the compiler's exact element layout, EvalWorld allocation lifecycle, actual
@@ -419,7 +438,7 @@ def vectoredFromFieldsWithLifecycle
     startArray := fun _ => unresolved "startArray"
     index := fun _ _ => unresolved "index"
     field := fun _ _ => unresolved "field"
-    readFieldSigned := fun _ => unresolved "readFieldSigned"
+    readFieldUnsigned := fun _ => unresolved "readFieldUnsigned"
     readFieldPointer := fun _ => unresolved "readFieldPointer"
     allocateStack := fun _ => unresolved "allocateStack"
     deallocateStack := fun _ => unresolved "deallocateStack"

@@ -3090,8 +3090,7 @@ private theorem callFrameSimInv_left_inj {rp : RefProg} {p : Program}
   have h_fn : fnTag₁ = fnTag₂ := by
     have h_fi := congrArg Miri.Interpreter.Frame.functionInstance h_rf_eq
     dsimp only [mkRefMiriCallFrame] at h_fi
-    injection h_fi with h_kind
-    injection h_kind
+    exact h_fi
   have h_rp := congrArg Miri.Interpreter.Frame.returnPlace h_rf_eq
   dsimp only [mkRefMiriCallFrame] at h_rp
   injection h_rp with _ h_d_eq

@@ -987,7 +987,7 @@ noncomputable def toMiriSpannedOperand (types : List MirTy)
 `Trusted.MirAst.AssertKind`. -/
 noncomputable def refAssertDummyOperand (types : List MirTy) :
     Miri.MIR.Operand :=
-  .Constant ⟨⟨0⟩, none, .Val (.Scalar (.Int 0 8)) (tyIdFor types (.int .isize false))⟩
+  .Constant ⟨⟨2⟩, none, .Val (.Scalar (.Int 0 8)) (tyIdFor types (.int .isize false))⟩
 
 /-- Map `Trusted.MirAst.AssertKind` to `Miri.MIR.AssertKind`. `.unsupported`
 maps to `.NullReferenceConstructed`, which `refPurePanicHooks` rejects
@@ -1033,14 +1033,14 @@ noncomputable def toMiriTerminator (types : List MirTy) :
           otherwise := targets.otherwise } }
   | .call callee args dst target unwind =>
     let funcOp : Miri.MIR.Operand :=
-      .Constant ⟨⟨0⟩, none,
+      .Constant ⟨⟨1⟩, none,
         .Val .ZeroSized (fnTyBase types + fnTagForCrate callee)⟩
     { sourceInfo := ⟨⟨0⟩, 0⟩
       kind := .Call funcOp (Array.mk (args.map (toMiriSpannedOperand types)))
         (toMiriPlace dst) target (toMiriUnwindAction unwind) .Normal ⟨0⟩ }
   | .sysrootCall op args dst target unwind =>
     let funcOp : Miri.MIR.Operand :=
-      .Constant ⟨⟨0⟩, none,
+      .Constant ⟨⟨1⟩, none,
         .Val .ZeroSized (fnTyBase types + fnTagForSysroot op)⟩
     { sourceInfo := ⟨⟨0⟩, 0⟩
       kind := .Call funcOp (Array.mk (args.map (toMiriSpannedOperand types)))
@@ -1285,7 +1285,7 @@ noncomputable def refInitMemoryAndRetPlace (types : List MirTy)
       let tree := Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one sz
       let alloc := rawAlloc.withExtra tree
       let mem2 := { mem1 with
-        live := mem1.live.push (allocId, ⟨.stack, alloc⟩) }
+        live := mem1.live.insert allocId ⟨.stack, alloc⟩ }
       let ptr : Miri.Memory.Pointer (Option Miri.Memory.Provenance) :=
         ⟨Miri.ABI.Size.ZERO, some (.concrete allocId Miri.Memory.BorTag.one)⟩
       let mplace : Miri.Interpreter.MPlaceTy Miri.Memory.Provenance :=
@@ -1308,9 +1308,9 @@ noncomputable def refReadReturnVal
   | .int w s =>
     match retPlace.mplace.ptr.provenance with
     | some (.concrete allocId _) =>
-      match memory.live.find? (fun entry => entry.1 == allocId) with
+      match memory.live[allocId]? with
       | none => .error .unsupported
-      | some (_, localAlloc) =>
+      | some localAlloc =>
         let range := Miri.Memory.allocRange Miri.ABI.Size.ZERO (toMiriSize w)
         match localAlloc.allocation.readScalar
             Miri.ABI.RuntimeTargetDataLayout.default.base range false with
@@ -1324,9 +1324,9 @@ noncomputable def refReadReturnVal
   | .bool =>
     match retPlace.mplace.ptr.provenance with
     | some (.concrete allocId _) =>
-      match memory.live.find? (fun entry => entry.1 == allocId) with
+      match memory.live[allocId]? with
       | none => .error .unsupported
-      | some (_, localAlloc) =>
+      | some localAlloc =>
         let range := Miri.Memory.allocRange Miri.ABI.Size.ZERO
           (Miri.ABI.Size.ofBytes 1)
         match localAlloc.allocation.readScalar
@@ -1345,9 +1345,9 @@ noncomputable def refReadReturnVal
   | .char =>
     match retPlace.mplace.ptr.provenance with
     | some (.concrete allocId _) =>
-      match memory.live.find? (fun entry => entry.1 == allocId) with
+      match memory.live[allocId]? with
       | none => .error .unsupported
-      | some (_, localAlloc) =>
+      | some localAlloc =>
         let range := Miri.Memory.allocRange Miri.ABI.Size.ZERO
           (Miri.ABI.Size.ofBytes 4)
         match localAlloc.allocation.readScalar
@@ -1366,9 +1366,9 @@ noncomputable def refReadReturnVal
   | .tuple [.int w s, .bool] =>
     match retPlace.mplace.ptr.provenance with
     | some (.concrete allocId _) =>
-      match memory.live.find? (fun entry => entry.1 == allocId) with
+      match memory.live[allocId]? with
       | none => .error .unsupported
-      | some (_, localAlloc) =>
+      | some localAlloc =>
         let intRange := Miri.Memory.allocRange Miri.ABI.Size.ZERO (toMiriSize w)
         let boolRange := Miri.Memory.allocRange (toMiriSize w)
           (Miri.ABI.Size.ofBytes 1)
@@ -1411,9 +1411,9 @@ noncomputable def refReadReturnVal
         else
           match retPlace.mplace.ptr.provenance with
           | some (.concrete allocId _) =>
-            match memory.live.find? (fun entry => entry.1 == allocId) with
+            match memory.live[allocId]? with
             | none => .error .unsupported
-            | some (_, localAlloc) =>
+            | some localAlloc =>
               let range := Miri.Memory.allocRange Miri.ABI.Size.ZERO
                 (toMiriSize tagW)
               match localAlloc.allocation.readScalar
@@ -1485,7 +1485,7 @@ noncomputable def mkRefMiriFrame (types : List MirTy) (defId : DefId)
       Miri.Interpreter.LocalLayout Miri.Interpreter.MachineHooks.FrameExtra := {
   body := toMiriBody types rbody
   bodyIdentity := Miri.Interpreter.BodyIdentity.ofCanonicalIndex defId
-  functionInstance := { kind := .Item defId, args := Array.empty }
+  functionInstance := defId
   extra := {
     borrowTracker := none
     catchUnwind := none
@@ -1514,7 +1514,7 @@ noncomputable def mkRefMiriCallFrame (types : List MirTy) (fnTag : DefId)
       Miri.Interpreter.LocalLayout Miri.Interpreter.MachineHooks.FrameExtra := {
   body := toMiriBody types rbody
   bodyIdentity := Miri.Interpreter.BodyIdentity.ofCanonicalIndex fnTag
-  functionInstance := { kind := .Item fnTag, args := Array.empty }
+  functionInstance := fnTag
   extra := {
     borrowTracker := none
     catchUnwind := none
@@ -1559,7 +1559,7 @@ noncomputable def mkRefMiriStackState
           else
             thread
       }
-      raceAllocations := Array.empty
+      raceAllocations := Std.ExtTreeMap.empty
       allocationSpans := Array.empty
       user := { control := ctrl, callerMem := callerMem }
       pendingMoveDeinit := false

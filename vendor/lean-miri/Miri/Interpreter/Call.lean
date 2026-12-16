@@ -1,5 +1,4 @@
 import Miri.ABI.FnAbi
-import Miri.Interpreter.OperandPath
 import Miri.Interpreter.ControlFlow
 import Miri.Interpreter.Rvalue
 import Miri.Interpreter.LocalAccess
@@ -69,8 +68,8 @@ structure CallHooks (P S C E Other Extern FnABI ArgABI : Type) where
   getFrame : CallM S (Frame P LocalLayout E)
   setFrame : Frame P LocalLayout E → CallM S Unit
   frameIndex : CallM S Nat
+  stackIsEmpty : CallM S Bool
   evalOperand : C → MIR.Operand → CallM S (OpTy P)
-  evalOperandAt : C → OperandPath → MIR.Operand → CallM S (OpTy P) := fun c _ => evalOperand c
   evalPlace : C → MIR.Place → Bool → CallM S (RuntimeStackPlace P)
   placeToOp : C → RuntimeStackPlace P → CallM S (OpTy P)
   forceAllocation : C → RuntimeStackPlace P → CallM S (MPlaceTy P)
@@ -81,6 +80,9 @@ structure CallHooks (P S C E Other Extern FnABI ArgABI : Type) where
   resolve : C → DefId → Array GenericArg → CallM S CallInstance
   fnAbiOfFnPtr : C → LocalLayout → Array TyId → CallM S FnABI
   fnAbiOfInstance : C → CallInstance → Array TyId → CallM S FnABI
+  instanceKind : CallInstance → CallM S CallInstanceKind
+  instanceArgs : CallInstance → CallM S (Array GenericArg)
+  itemInstance : DefId → Array GenericArg → CallM S CallInstance
   requiresCallerLocation : CallInstance → CallM S Bool
   callerLocation : CallM S SpanRef
   abiCanUnwind : FnABI → Bool
@@ -151,21 +153,37 @@ local notation "M" => CallM S
 private def require (condition : Bool) (message : String) : M Unit :=
   unless condition do throw (.invalidProgram message)
 
-private def at? (values : Array A) (index : Nat) (message : String) : CallM S A :=
+theorem require_eq (condition : Bool) (message : String) :
+    (require (S := S) condition message) = if condition then pure () else throw (.invalidProgram message) := by
+  cases condition <;> rfl
+
+/-- Read a required ABI or operand record from a call table. -/
+def at? (values : Array A) (index : Nat) (message : String) : CallM S A :=
   match values[index]? with
   | none => throw (.invalidProgram message)
   | some value => pure value
 
-private def setSpan (h : Hooks) (span : SpanRef) : M Unit := do
+/-- Change the frame location used for diagnostics during call initialization. -/
+def setSpan (h : Hooks) (span : SpanRef) : M Unit := do
   let frame ← h.getFrame
   h.setFrame { frame with location := .unwinding span }
 
-def deallocateTempArgs (h : Hooks) (choice : C)
-    (tempAllocs : Array (Pointer (Option P))) : M Unit := do
-  for ptr in tempAllocs do
-    h.deallocateStack choice ptr
+def deallocateTempArgsList (h : Hooks) (choice : C) :
+    List (Pointer (Option P)) → Option StepError → S → EStateM.Result StepError S Unit
+  | [], none, s => .ok () s
+  | [], some err, s => .error err s
+  | ptr :: rest, firstErr, s =>
+    match h.deallocateStack choice ptr s with
+    | .ok () s' => deallocateTempArgsList h choice rest firstErr s'
+    | .error err s' =>
+      deallocateTempArgsList h choice rest
+        (match firstErr with | some prev => some prev | none => some err) s'
 
-private def cleanupTempArgsOnError (h : Hooks) (choice : C)
+def deallocateTempArgs (h : Hooks) (choice : C)
+    (tempAllocs : Array (Pointer (Option P))) : M Unit :=
+  deallocateTempArgsList h choice tempAllocs.toList none
+
+def cleanupTempArgsOnError (h : Hooks) (choice : C)
     (tempAllocs : Array (Pointer (Option P))) (action : M A) : M A := fun s =>
   match action s with
   | .ok val s' => .ok val s'
@@ -173,6 +191,26 @@ private def cleanupTempArgsOnError (h : Hooks) (choice : C)
     match deallocateTempArgs h choice tempAllocs s' with
     | .ok () s'' => .error err s''
     | .error _ s'' => .error err s''
+
+theorem deallocateTempArgs_empty (h : Hooks) (choice : C)
+    (temps : Array (Pointer (Option P))) (hEmpty : temps.isEmpty = true) :
+    deallocateTempArgs h choice temps = pure () := by
+  cases temps with
+  | mk xs =>
+    cases xs with
+    | nil => rfl
+    | cons _ _ => simp at hEmpty
+
+theorem cleanupTempArgsOnError_empty (h : Hooks) (choice : C)
+    (temps : Array (Pointer (Option P))) (hEmpty : temps.isEmpty = true)
+    (action : M A) :
+    cleanupTempArgsOnError h choice temps action = action := by
+  have hDealloc := deallocateTempArgs_empty h choice temps hEmpty
+  funext s
+  simp only [cleanupTempArgsOnError]
+  cases action s with
+  | ok => rfl
+  | error => simp [hDealloc, pure, Pure.pure, EStateM.pure]
 
 def deinitInPlaceArg (h : Hooks) (choice : C) (place : MPlaceTy P)
     (snap? : Option (OpTy P)) : M Unit := do
@@ -203,10 +241,10 @@ def moveDefinitelyDisjoint (args : Array SpannedOperand) (dest : Place) : Bool :
     seen := seen.push place.localId
   return true
 
-def evalFnCallArgumentAt (h : Hooks) (choice : C) (operand : MIR.Operand)
-    (disjoint : Bool) (path : OperandPath) : M (FnArg P) := do
+def evalFnCallArgument (h : Hooks) (choice : C) (operand : MIR.Operand)
+    (disjoint : Bool) : M (FnArg P) := do
   match operand with
-  | .Copy _ | .Constant _ | .RuntimeChecks _ => return .Copy (← h.evalOperandAt choice path operand)
+  | .Copy _ | .Constant _ | .RuntimeChecks _ => return .Copy (← h.evalOperand choice operand)
   | .Move place =>
     let rplace ← h.evalPlace choice place true
     if disjoint then
@@ -230,58 +268,9 @@ def evalFnCallArgumentAt (h : Hooks) (choice : C) (operand : MIR.Operand)
       let inPlace ← h.forceAllocation choice rplace
       return (← snapshotInPlaceArg h choice inPlace)
 
-def evalFnCallArgument (h : Hooks) (choice : C) (operand : MIR.Operand)
-    (disjoint : Bool) : M (FnArg P) :=
-  evalFnCallArgumentAt h choice operand disjoint #[]
-
-def evalCalleeAndArgs (h : Hooks) (choice : C) (func : MIR.Operand)
-    (args : Array SpannedOperand) (dest : Place) : M (EvaluatedCall P Other Extern FnABI) := do
-  let isMoveFunc := match func with | .Move _ => h.deinitMovedPlace | _ => false
-  let hasMove := h.deinitMovedPlace &&
-    (isMoveFunc || args.any (fun a => a.operand matches .Move _))
-  let mut tempAllocs : Array (Pointer (Option P)) := #[]
-  let mut func ← h.evalOperandAt choice (OperandPath.instruction "function") func
-  if hasMove then
-    if let .indirect mplace := func.op then
-      if !func.layout.layout.isSized then
-        throw (.unsupported "unsized indirect callee deinitialization unsupported")
-      let tmpFunc ← h.allocateStack choice func.layout
-      tempAllocs := tempAllocs.push tmpFunc.mplace.ptr
-      cleanupTempArgsOnError h choice tempAllocs do
-        h.copyToMemory choice func tmpFunc
-        if isMoveFunc then
-          h.deinitInPlaceArgument choice ⟨mplace, func.layout⟩
-      func := ⟨.indirect tmpFunc.mplace, tmpFunc.layout⟩
-  let disjoint := moveDefinitelyDisjoint args dest
-  let mut evaluated := #[]
-  for index in [:args.size] do
-    let some arg := args[index]? |
-      cleanupTempArgsOnError h choice tempAllocs
-        (throw (.invalidProgram "missing source call argument"))
-    let fnArg ← cleanupTempArgsOnError h choice tempAllocs
-      (evalFnCallArgumentAt h choice arg.operand disjoint (OperandPath.argument index))
-    match fnArg with
-    | .InPlace _ (some ⟨.indirect tmpMplace, _⟩) =>
-      tempAllocs := tempAllocs.push tmpMplace.ptr
-      evaluated := evaluated.push fnArg
-    | .InPlace _ _ =>
-      evaluated := evaluated.push fnArg
-    | .Copy op =>
-      if hasMove then
-        match op.op with
-        | .immediate _ => evaluated := evaluated.push fnArg
-        | .indirect _ =>
-          if !op.layout.layout.isSized then
-            cleanupTempArgsOnError h choice tempAllocs
-              (throw (.unsupported "unsized indirect copy argument materialization unsupported"))
-          let tmpCopy ← cleanupTempArgsOnError h choice tempAllocs
-            (h.allocateStack choice op.layout)
-          tempAllocs := tempAllocs.push tmpCopy.mplace.ptr
-          cleanupTempArgsOnError h choice tempAllocs
-            (h.copyToMemory choice op tmpCopy)
-          evaluated := evaluated.push (.Copy ⟨.indirect tmpCopy.mplace, tmpCopy.layout⟩)
-      else
-        evaluated := evaluated.push fnArg
+def finishEvalCallee (h : Hooks) (choice : C) (func : OpTy P)
+    (evaluated : Array (FnArg P)) (tempAllocs : Array (Pointer (Option P))) :
+    M (EvaluatedCall P Other Extern FnABI) :=
   cleanupTempArgsOnError h choice tempAllocs do
     let (inputCount, externAbi) ← h.functionSignature choice func.layout
     require (inputCount ≤ evaluated.size) "call has fewer args than normalized signature"
@@ -294,14 +283,68 @@ def evalCalleeAndArgs (h : Hooks) (choice : C) (func : MIR.Operand)
       return ⟨fnVal, evaluated, externAbi, some abi, false, tempAllocs⟩
     | .FnDef definition args =>
       let fnInstance ← h.resolve choice definition args
-      let abi ← match fnInstance.kind with
+      let abi ← match ← h.instanceKind fnInstance with
         | .LlvmIntrinsic _ => pure none
         | .Intrinsic definition =>
-          pure (some (← h.fnAbiOfInstance choice ⟨.Item definition, fnInstance.args⟩ extra))
+          pure (some (← h.fnAbiOfInstance choice (← h.itemInstance definition (← h.instanceArgs fnInstance)) extra))
         | _ => pure (some (← h.fnAbiOfInstance choice fnInstance extra))
       return ⟨.Instance fnInstance, evaluated, externAbi, abi,
         ← h.requiresCallerLocation fnInstance, tempAllocs⟩
     | .invalid => throw (.invalidProgram "invalid callee type")
+
+def evalCalleeAndArgs (h : Hooks) (choice : C) (func : MIR.Operand)
+    (args : Array SpannedOperand) (dest : Place) : M (EvaluatedCall P Other Extern FnABI) := do
+  if !h.deinitMovedPlace then
+    let func ← h.evalOperand choice func
+    let disjoint := moveDefinitelyDisjoint args dest
+    let evaluated ← forIn [:args.size] #[] fun index evaluated => do
+      let some arg := args[index]? | throw (.invalidProgram "missing source call argument")
+      return .yield (evaluated.push (← evalFnCallArgument h choice arg.operand disjoint))
+    finishEvalCallee h choice func evaluated #[]
+  else
+    let isMoveFunc := match func with | .Move _ => true | _ => false
+    let hasMove := isMoveFunc || args.any (fun a => a.operand matches .Move _)
+    let mut tempAllocs : Array (Pointer (Option P)) := #[]
+    let mut func ← h.evalOperand choice func
+    if hasMove then
+      if let .indirect mplace := func.op then
+        if !func.layout.layout.isSized then
+          throw (.unsupported "unsized indirect callee deinitialization unsupported")
+        let tmpFunc ← h.allocateStack choice func.layout
+        tempAllocs := tempAllocs.push tmpFunc.mplace.ptr
+        cleanupTempArgsOnError h choice tempAllocs do
+          h.copyToMemory choice func tmpFunc
+          if isMoveFunc then
+            h.deinitInPlaceArgument choice ⟨mplace, func.layout⟩
+        func := ⟨.indirect tmpFunc.mplace, tmpFunc.layout⟩
+    let disjoint := moveDefinitelyDisjoint args dest
+    let mut evaluated := #[]
+    for arg in args do
+      let fnArg ← cleanupTempArgsOnError h choice tempAllocs
+        (evalFnCallArgument h choice arg.operand disjoint)
+      match fnArg with
+      | .InPlace _ (some ⟨.indirect tmpMplace, _⟩) =>
+        tempAllocs := tempAllocs.push tmpMplace.ptr
+        evaluated := evaluated.push fnArg
+      | .InPlace _ _ =>
+        evaluated := evaluated.push fnArg
+      | .Copy op =>
+        if hasMove then
+          match op.op with
+          | .immediate _ => evaluated := evaluated.push fnArg
+          | .indirect _ =>
+            if !op.layout.layout.isSized then
+              cleanupTempArgsOnError h choice tempAllocs
+                (throw (.unsupported "unsized indirect copy argument materialization unsupported"))
+            let tmpCopy ← cleanupTempArgsOnError h choice tempAllocs
+              (h.allocateStack choice op.layout)
+            tempAllocs := tempAllocs.push tmpCopy.mplace.ptr
+            cleanupTempArgsOnError h choice tempAllocs
+              (h.copyToMemory choice op tmpCopy)
+            evaluated := evaluated.push (.Copy ⟨.indirect tmpCopy.mplace, tmpCopy.layout⟩)
+        else
+          evaluated := evaluated.push fnArg
+    finishEvalCallee h choice func evaluated tempAllocs
 
 /-- Argument copy precedes protection; StorageLive precedes evaluating callee place. -/
 def passArgument (h : Hooks) (choice : C) (caller : FnArg P) (callerAbi calleeAbi : ArgABI)
@@ -326,132 +369,116 @@ def passArgument (h : Hooks) (choice : C) (caller : FnArg P) (callerAbi calleeAb
       h.deinitInPlaceArgument choice place
     h.protectArgument choice place
 
-/-- Source stack.rs `allocate_varargs`: static callee ABI checks precede
-allocation and copy; no in-place protection is performed for varargs. -/
-def allocateVarargs (h : Hooks) (choice : C) (args : Array (FnArg P × ArgABI))
-    (calleeAbis : Array ArgABI) : M (Array (MPlaceTy P)) := do
-  let mut varargs := #[]
-  for idx in [:args.size] do
-    let (arg, callerAbi) ← at? args idx "missing variadic caller argument"
-    let calleeAbi ← at? calleeAbis idx "missing variadic callee ABI"
-    require (← h.checkArgumentCompat choice callerAbi calleeAbi) "variadic ABI compatibility assertion"
+/-- Source stack.rs `allocate_varargs`: extra arguments have no static callee
+ABI and receive no protected argument retags. -/
+def allocateVarargs (h : Hooks) (choice : C) (args : Array (FnArg P × ArgABI)) :
+    M (Array (MPlaceTy P)) :=
+  forIn args #[] fun item varargs => do
+    let arg := item.1
     if let .InPlace srcPlace (some snap) := arg then
       h.restoreInPlaceMovedBytes choice snap srcPlace
-    let op : OpTy P := match arg with
-      | .Copy op => op
-      | .InPlace srcPlace _ => ⟨.indirect srcPlace.mplace, srcPlace.layout⟩
+    let op := arg.copyFnArg
     let place ← h.allocateStack choice op.layout
     h.copyToMemory choice op place
     if let .InPlace srcPlace _ := arg then
       if h.deinitMovedPlace then h.deinitInPlaceArgument choice srcPlace
-    varargs := varargs.push place
-  require (args.size == calleeAbis.size) "excess variadic callee ABI"
-  return varargs
+    pure (.yield (varargs.push place))
 
-/-- Source `init_stack_frame`, including all four argument initialization arms. -/
-def initStackFrame (h : Hooks) (choice : C) (fnInstance : CallInstance) (loadedBody : LoadedBody)
-    (callerFnAbi : FnABI) (args : Array (FnArg P)) (withCallerLocation : Bool)
-    (destination : RuntimeStackPlace P) (cont : ReturnContinuation) : M Unit := do
-  let body := loadedBody.body
-  let requiresLocation ← h.requiresCallerLocation fnInstance
-  if requiresLocation != withCallerLocation then
-    throw (.undefinedBehavior "caller/callee #[track_caller] mismatch")
-  let callerLocation ← if withCallerLocation then pure (some (← h.callerLocation)) else pure none
-  let extra ← if h.abiVariadic callerFnAbi then do
-    require (h.abiFixedCount callerFnAbi ≤ args.size) "variadic fixed count outside caller arguments"
-    pure ((args.extract (h.abiFixedCount callerFnAbi) args.size).map fun arg => arg.layout.ty)
-    else pure #[]
-  let calleeFnAbi ← h.fnAbiOfInstance choice fnInstance extra
-  unless h.sameConvention callerFnAbi calleeFnAbi do
-    throw (.undefinedBehavior "caller/callee calling convention mismatch")
-  unless h.abiVariadic callerFnAbi == h.abiVariadic calleeFnAbi do
-    throw (.undefinedBehavior "CVariadicMismatch")
-  if h.abiVariadic callerFnAbi && h.abiFixedCount callerFnAbi != h.abiFixedCount calleeFnAbi then
-    throw (.undefinedBehavior "CVariadicFixedCountMismatch")
-  h.checkTargetFeatures choice fnInstance
-  let cont := if h.abiCanUnwind calleeFnAbi then cont else
-    match cont with
-    | .stop _ => cont
-    | .goto ret _ => .goto ret .Unreachable
-  let destinationOp ← h.placeToOp choice destination
+/-- Select the caller operand and ABI records for one body argument. -/
+def initOrdinaryArgument (h : Hooks) (choice : C) (args : Array (FnArg P))
+    (callerAbis calleeAbis : Array ArgABI) (callerIndex calleeIndex : Nat)
+    (dest : Place) (ty : TyId) : M Unit := do
+  let calleeAbi ← at? calleeAbis calleeIndex "missing callee ABI"
+  let caller ← match args[callerIndex]? with
+    | none => throw (.undefinedBehavior "calling a function with fewer arguments than it requires")
+    | some arg => pure arg
+  let callerAbi ← at? callerAbis callerIndex "missing caller ABI"
+  passArgument h choice caller callerAbi calleeAbi calleeIndex dest ty false
+
+/-- Initialize a MIR argument local, advancing the ABI cursors according to its kind. -/
+def initFrameArgumentStep (h : Hooks) (choice : C) (body : Body) (nonCapturing : Bool)
+    (vaListArg : Option LocalId) (args : Array (FnArg P)) (callerAbis calleeAbis : Array ArgABI)
+    (zeroIndex : Nat) (indices : Nat × Nat) : M (ForInStep (Nat × Nat)) := do
+  let mut callerIndex := indices.1
+  let mut calleeIndex := indices.2
+  let localId := zeroIndex + 1
+  setSpan h (← h.localSpan body localId)
+  let dest : Place := ⟨localId, #[]⟩
+  let ty := (← h.localLayout choice localId).ty
+  if nonCapturing && localId == 1 then
+    require (vaListArg.isNone && body.spreadArgument != some localId) "special closure argument conflict"
+    let calleeAbi ← at? calleeAbis calleeIndex "missing closure ABI"
+    calleeIndex := calleeIndex + 1
+    require (h.isOneZst (h.argLayout calleeAbi) && h.argIsIgnore calleeAbi) "closure self ABI not ignorable 1-ZST"
+    h.storageLiveDyn choice localId .none
+    if callerAbis.size == calleeAbis.size then
+      let _ ← at? args callerIndex "missing closure caller argument"
+      let callerAbi ← at? callerAbis callerIndex "missing closure caller ABI"
+      callerIndex := callerIndex + 1
+      unless h.isOneZst (h.argLayout callerAbi) do
+        throw (.undefinedBehavior "AbiMismatchArgument closure self")
+      require (h.argIsIgnore callerAbi) "closure caller ABI not ignored"
+  else if vaListArg == some localId then
+    h.storageLiveDyn choice localId .none
+    let dest ← h.evalPlace choice dest false
+    let mplace ← h.forceAllocation choice dest
+    let mut remaining := #[]
+    for idx in [callerIndex:args.size] do
+      remaining := remaining.push ((← at? args idx "missing vararg"),
+        (← at? callerAbis idx "missing vararg ABI"))
+    require (calleeIndex == calleeAbis.size) "excess variadic callee ABI"
+    let varargs ← h.withRetagMode choice .None
+      (allocateVarargs h choice remaining)
+    callerIndex := args.size
+    let frame ← h.getFrame
+    h.setFrame { frame with vaList := varargs.map fun p => ⟨p.mplace, localMemoryLayout p.layout⟩ }
+    let key ← h.vaListPtr choice varargs
+    h.writeZeroBytes choice mplace.mplace.ptr mplace.layout.layout.size
+    let keyPlace ← h.vaListKeyField choice mplace
+    h.writePointerToMemory choice key keyPlace
+  else if body.spreadArgument == some localId then
+    h.storageLiveDyn choice localId .none
+    let fields ← h.tupleFields ty
+    for idx in [:fields.size] do
+      let fieldTy ← at? fields idx "missing spread field"
+      let dest := { dest with projection := #[.Field idx fieldTy] }
+      let calleeAbi ← at? calleeAbis calleeIndex "missing spread callee ABI"
+      let caller ← match args[callerIndex]? with
+        | none => throw (.undefinedBehavior "calling a function with fewer arguments than it requires")
+        | some arg => pure arg
+      let callerAbi ← at? callerAbis callerIndex "missing spread caller ABI"
+      passArgument h choice caller callerAbi calleeAbi calleeIndex dest fieldTy true
+      callerIndex := callerIndex + 1
+      calleeIndex := calleeIndex + 1
+  else
+    initOrdinaryArgument h choice args callerAbis calleeAbis callerIndex calleeIndex dest ty
+    callerIndex := callerIndex + 1
+    calleeIndex := calleeIndex + 1
+  pure (.yield (callerIndex, calleeIndex))
+
+/-- Traverse body arguments and report the caller and callee ABI cursor positions. -/
+def initFrameArgumentsBody (h : Hooks) (choice : C) (body : Body) (nonCapturing : Bool)
+    (vaListArg : Option LocalId) (args : Array (FnArg P))
+    (callerAbis calleeAbis : Array ArgABI) : M (Nat × Nat) := do
+  let indices ← forIn [:body.argumentCount] (0, 0)
+    (initFrameArgumentStep h choice body nonCapturing vaListArg args callerAbis calleeAbis)
+  pure (indices.1, indices.2)
+
+/-- Initialize the body arguments under the function-entry retag mode. -/
+def initFrameArguments (h : Hooks) (choice : C) (body : Body) (nonCapturing : Bool)
+    (vaListArg : Option LocalId) (args : Array (FnArg P))
+    (callerAbis calleeAbis : Array ArgABI) : M (Nat × Nat) :=
+  h.withRetagMode choice .FnEntry
+    (initFrameArgumentsBody h choice body nonCapturing vaListArg args callerAbis calleeAbis)
+
+/-- Check return ABI and protect an indirect destination before publishing the frame. -/
+def finishFrameInit (h : Hooks) (choice : C) (body : Body) (callerFnAbi calleeFnAbi : FnABI)
+    (args : Array (FnArg P)) (requiresLocation : Bool) (calleeAbis : Array ArgABI)
+    (destinationOp : OpTy P) (preambleSpan : SpanRef) (indices : Nat × Nat) : M Unit := do
+  let (callerIndex, calleeIndex) := indices
   let destinationMplace := match destinationOp.op with
     | .indirect place => some (MPlaceTy.mk place destinationOp.layout)
     | .immediate _ => none
-  h.pushRaw choice fnInstance loadedBody destination cont
-  let frame ← h.getFrame
-  let preambleSpan ← match frame.location with
-    | .unwinding span => pure span
-    | .mir _ => throw (.invalidProgram "raw frame does not have preamble location")
-  h.setFrame { frame with trackCallerArg := callerLocation }
-  let vaListArg := if h.abiVariadic calleeFnAbi then some body.argumentCount else none
-  let nonCapturing ← h.nonCapturingClosure choice fnInstance calleeFnAbi
-  let callerAbis := h.abiArgs callerFnAbi
-  let calleeAbis := h.abiArgs calleeFnAbi
-  require (args.size + (if withCallerLocation then 1 else 0) == callerAbis.size)
-    "mismatch between caller ABI and arguments"
-  let (callerIndex, calleeIndex) ← h.withRetagMode choice .FnEntry do
-    let mut callerIndex := 0
-    let mut calleeIndex := 0
-    for zeroIndex in [:body.argumentCount] do
-      let localId := zeroIndex + 1
-      setSpan h (← h.localSpan body localId)
-      let dest : Place := ⟨localId, #[]⟩
-      let ty := (← h.localLayout choice localId).ty
-      if nonCapturing && localId == 1 then
-        require (vaListArg.isNone && body.spreadArgument != some localId) "special closure argument conflict"
-        let calleeAbi ← at? calleeAbis calleeIndex "missing closure ABI"
-        calleeIndex := calleeIndex + 1
-        require (h.isOneZst (h.argLayout calleeAbi) && h.argIsIgnore calleeAbi) "closure self ABI not ignorable 1-ZST"
-        h.storageLiveDyn choice localId .none
-        if callerAbis.size == calleeAbis.size then
-          let _ ← at? args callerIndex "missing closure caller argument"
-          let callerAbi ← at? callerAbis callerIndex "missing closure caller ABI"
-          callerIndex := callerIndex + 1
-          unless h.isOneZst (h.argLayout callerAbi) do
-            throw (.undefinedBehavior "AbiMismatchArgument closure self")
-          require (h.argIsIgnore callerAbi) "closure caller ABI not ignored"
-      else if vaListArg == some localId then
-        h.storageLiveDyn choice localId .none
-        let dest ← h.evalPlace choice dest false
-        let mplace ← h.forceAllocation choice dest
-        let mut remaining := #[]
-        for idx in [callerIndex:args.size] do
-          remaining := remaining.push ((← at? args idx "missing vararg"),
-            (← at? callerAbis idx "missing vararg ABI"))
-        let varargs ← h.withRetagMode choice .None
-          (allocateVarargs h choice remaining (calleeAbis.extract calleeIndex calleeAbis.size))
-        callerIndex := args.size
-        calleeIndex := calleeAbis.size
-        let frame ← h.getFrame
-        h.setFrame { frame with vaList := varargs.map fun p => ⟨p.mplace, localMemoryLayout p.layout⟩ }
-        let key ← h.vaListPtr choice varargs
-        h.writeZeroBytes choice mplace.mplace.ptr mplace.layout.layout.size
-        let keyPlace ← h.vaListKeyField choice mplace
-        h.writePointerToMemory choice key keyPlace
-      else if body.spreadArgument == some localId then
-        h.storageLiveDyn choice localId .none
-        let fields ← h.tupleFields ty
-        for idx in [:fields.size] do
-          let fieldTy ← at? fields idx "missing spread field"
-          let dest := { dest with projection := #[.Field idx fieldTy] }
-          let calleeAbi ← at? calleeAbis calleeIndex "missing spread callee ABI"
-          let caller ← match args[callerIndex]? with
-            | none => throw (.undefinedBehavior "calling a function with fewer arguments than it requires")
-            | some arg => pure arg
-          let callerAbi ← at? callerAbis callerIndex "missing spread caller ABI"
-          passArgument h choice caller callerAbi calleeAbi calleeIndex dest fieldTy true
-          callerIndex := callerIndex + 1
-          calleeIndex := calleeIndex + 1
-      else
-        let calleeAbi ← at? calleeAbis calleeIndex "missing callee ABI"
-        let caller ← match args[callerIndex]? with
-          | none => throw (.undefinedBehavior "calling a function with fewer arguments than it requires")
-          | some arg => pure arg
-        let callerAbi ← at? callerAbis callerIndex "missing caller ABI"
-        passArgument h choice caller callerAbi calleeAbi calleeIndex dest ty false
-        callerIndex := callerIndex + 1
-        calleeIndex := calleeIndex + 1
-    pure (callerIndex, calleeIndex)
   setSpan h (← h.localSpan body 0)
   unless ← h.checkArgumentCompat choice (h.abiReturn callerFnAbi) (h.abiReturn calleeFnAbi) do
     throw (.undefinedBehavior "AbiMismatchReturn")
@@ -466,6 +493,45 @@ def initStackFrame (h : Hooks) (choice : C) (fnInstance : CallInstance) (loadedB
     throw (.undefinedBehavior "calling a function with more arguments than it expected")
   h.afterFrameInit choice
   h.pushDone choice
+
+/-- Source `init_stack_frame`, including all four argument initialization arms. -/
+def initStackFrame (h : Hooks) (choice : C) (fnInstance : CallInstance) (loadedBody : LoadedBody)
+    (callerFnAbi : FnABI) (args : Array (FnArg P)) (withCallerLocation : Bool)
+    (destination : RuntimeStackPlace P) (cont : ReturnContinuation) : M Unit := do
+  let body := loadedBody.body
+  let requiresLocation ← h.requiresCallerLocation fnInstance
+  if requiresLocation != withCallerLocation then
+    throw (.undefinedBehavior "caller/callee #[track_caller] mismatch")
+  let callerLocation ← if withCallerLocation then pure (some (← h.callerLocation)) else pure none
+  let calleeFnAbi ← h.fnAbiOfInstance choice fnInstance #[]
+  unless h.sameConvention callerFnAbi calleeFnAbi do
+    throw (.undefinedBehavior "caller/callee calling convention mismatch")
+  unless h.abiVariadic callerFnAbi == h.abiVariadic calleeFnAbi do
+    throw (.undefinedBehavior "CVariadicMismatch")
+  if h.abiVariadic callerFnAbi && h.abiFixedCount callerFnAbi != h.abiFixedCount calleeFnAbi then
+    throw (.undefinedBehavior "CVariadicFixedCountMismatch")
+  h.checkTargetFeatures choice fnInstance
+  let cont := if h.abiCanUnwind calleeFnAbi then cont else
+    match cont with
+    | .stop _ => cont
+    | .goto ret _ => .goto ret .Unreachable
+  let destinationOp ← h.placeToOp choice destination
+  h.pushRaw choice fnInstance loadedBody destination cont
+  let frame ← h.getFrame
+  let preambleSpan ← match frame.location with
+    | .unwinding span => pure span
+    | .mir _ => throw (.invalidProgram "raw frame does not have preamble location")
+  h.setFrame { frame with trackCallerArg := callerLocation }
+  let vaListArg := if h.abiVariadic calleeFnAbi then some body.argumentCount else none
+  let nonCapturing ← h.nonCapturingClosure choice fnInstance calleeFnAbi
+  let callerAbis := h.abiArgs callerFnAbi
+  let calleeAbis := h.abiArgs calleeFnAbi
+  require (args.size + (if withCallerLocation then 1 else 0) == callerAbis.size)
+    "mismatch between caller ABI and arguments"
+  let (callerIndex, calleeIndex) ←
+    initFrameArguments h choice body nonCapturing vaListArg args callerAbis calleeAbis
+  finishFrameInit h choice body callerFnAbi calleeFnAbi args requiresLocation calleeAbis
+    destinationOp preambleSpan (callerIndex, calleeIndex)
 
 /-- Copy any in-place moved arguments (and any indirect `.Copy` arguments when
 an `.InPlace` move is present) into fresh temporary stack allocations and
@@ -531,7 +597,7 @@ def initFnCallStep (h : Hooks) (choice : C) (request : CallRequest P Other Exter
     deallocateTempArgs h choice allTemps
     pure none
   | .Instance fnInstance =>
-    match fnInstance.kind with
+    match ← cleanupTempArgsOnError h choice request.tempAllocs (h.instanceKind fnInstance) with
     | .Intrinsic _ =>
       cleanupTempArgsOnError h choice request.tempAllocs
         (require (!request.withCallerLocation) "intrinsic received caller location")
@@ -547,7 +613,7 @@ def initFnCallStep (h : Hooks) (choice : C) (request : CallRequest P Other Exter
         pure none
       | some fallback =>
         cleanupTempArgsOnError h choice allTemps do
-          match fallback.kind with
+          match ← h.instanceKind fallback with
           | .Item _ => pure ()
           | _ => throw (.invalidProgram "intrinsic fallback must be Item")
           return some { request with
@@ -672,7 +738,7 @@ def evalCallTerminator (h : Hooks) (choice : C) (budget : Nat) (terminator : Ter
     initFnCall h choice budget ⟨evaluated.callee, evaluated.callerAbi, evaluated.fnAbi, evaluated.args,
       evaluated.withCallerLocation, destPlace, target,
       if evaluated.fnAbi.any h.abiCanUnwind then unwind else .Unreachable, evaluated.tempAllocs⟩
-    if target.isSome then
+    unless ← h.stackIsEmpty do
       if (← h.frameIndex) == oldIndex then
         if (← h.getFrame).location == oldLoc then
           throw (.invalidProgram "evaluating this call made no progress")
@@ -784,8 +850,9 @@ abbrev ZeroHooks (P S C E Other Extern : Type) := CallHooks P S C E Other Extern
     (count : body.body.argumentCount = 0) :
     initStackFrame h choice fnInstance body abi #[] false (.memory destination) cont =
       zeroCore h choice fnInstance body abi destination cont := by
-  simp [initStackFrame,zeroCore,requires,instanceAbi,features,memory,closure,variadic,
-    convention,arguments,ret,count,require,setSpan,bind_assoc]
+  simp [initStackFrame, initFrameArguments, initFrameArgumentsBody, finishFrameInit, zeroCore,
+    requires, instanceAbi, features, memory, closure, variadic, convention, arguments, ret, count,
+    require, setSpan, bind_assoc]
 
 /-- Source specialization for a zero-argument call whose actual preflight
 operand is immediate. The preflight equation is an internal composition edge. -/
@@ -823,9 +890,10 @@ def zeroImmediateCore (h : ZeroHooks P S C E Other Extern) (choice : C)
     (count : body.body.argumentCount = 0) :
     initStackFrame h choice fnInstance body abi #[] false destination cont before =
       zeroImmediateCore h choice fnInstance body abi destination cont cached := by
-  simp only [initStackFrame,zeroImmediateCore,requires,instanceAbi,features,closure,variadic,
-    convention,arguments,ret,count,require,setSpan,bind_assoc,pure_bind]
-  simp [bind,Bind.bind,EStateM.bind,pure,Pure.pure,EStateM.pure,immediate]
+  simp only [initStackFrame, initFrameArguments, initFrameArgumentsBody, finishFrameInit,
+    zeroImmediateCore, requires, instanceAbi, features, closure, variadic, convention, arguments, ret, count,
+    require, setSpan, bind_assoc, pure_bind]
+  simp [bind,Bind.bind,EStateM.bind,pure,Pure.pure,immediate]
   rfl
 
 
@@ -865,9 +933,10 @@ def zeroIndirectCore (h : ZeroHooks P S C E Other Extern) (choice : C) (fnInstan
     (count : body.body.argumentCount = 0) :
     initStackFrame h choice fnInstance body abi #[] false destination cont before =
       zeroIndirectCore h choice fnInstance body abi destination memory cont cached := by
-  simp only [initStackFrame,zeroIndirectCore,requires,instanceAbi,features,closure,variadic,
-    convention,arguments,ret,count,require,setSpan,bind_assoc,pure_bind]
-  simp [bind,Bind.bind,EStateM.bind,pure,Pure.pure,EStateM.pure,indirect]
+  simp only [initStackFrame, initFrameArguments, initFrameArgumentsBody, finishFrameInit,
+    zeroIndirectCore, requires, instanceAbi, features, closure, variadic, convention, arguments, ret, count,
+    require, setSpan, bind_assoc, pure_bind]
+  simp [bind,Bind.bind,EStateM.bind,pure,Pure.pure,indirect]
   rfl
 
 end Miri.Interpreter.Call

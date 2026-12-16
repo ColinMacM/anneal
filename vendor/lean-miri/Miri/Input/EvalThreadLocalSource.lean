@@ -30,7 +30,7 @@ private def cached (definition : MIR.DefId) : M Os R P H D O Aff B Host (Option 
   if entries.isEmpty then return none
   unless entries.length == 1 do throw (.invalidProgram "TLS allocation map has duplicate active-thread entries")
   let some entry := entries.head? | throw (.invalidProgram "TLS allocation map entry vanished")
-  let pointers := (data machine.user).statics.filter fun pointer => pointer.runtimeId.value.toNat == entry.pointerToken
+  let pointers := (data machine.user).statics.filter fun pointer => pointer.runtimeId.value == entry.pointerToken
   unless pointers.size == 1 do throw (.invalidProgram "TLS allocation token lacks unique typed pointer")
   let some pointer := pointers[0]? | throw (.invalidProgram "TLS typed pointer vanished")
   unless pointer.definition == definition && pointer.thread == machine.threads.activeThread do
@@ -90,7 +90,7 @@ private def publish (definition : MIR.DefId) (id : AllocId) (pointer : Pointer P
   if tls.statics.any (fun entry => entry.definition == definition && entry.thread == thread) then
     throw (.invalidProgram "TLS typed registry contains an unpublished duplicate")
   let threads := {machine.threads with threadLocalAllocs :=
-    machine.threads.threadLocalAllocs ++ [⟨definition,thread,id.value.toNat⟩]}
+    machine.threads.threadLocalAllocs ++ [⟨definition,thread,id.value⟩]}
   let tls := {tls with statics := tls.statics.push ⟨definition,thread,id,pointer⟩}
   set {machine with threads, user := putData machine.user tls}
 
@@ -117,7 +117,7 @@ def getOrCreate (p : CompilerProviders.Prepared) (maximum : Size)
     -- may-leak/no-allocation-span category; TrackingAlloc is display-only.
     let tree ← GlobalAllocationMachine.initExtra extras (fun _ _ _ => pure ()) id allocation.byteSize allocation.align
     modify fun machine => {machine with memory := {machine.memory with
-      live := machine.memory.live.push (id,⟨.machine .tls,allocation.withExtra tree⟩)}}
+      live := machine.memory.live.insert id ⟨.machine .tls,allocation.withExtra tree⟩}}
     let tag ← match (← get).borrowTracker with
       | none => pure BorTag.one
       | some tracker => match tracker.global.rootTag? id with
@@ -129,7 +129,7 @@ def getOrCreate (p : CompilerProviders.Prepared) (maximum : Size)
     pure pointer
   catch error =>
     if allocation.nativeBuffer.isSome then
-      let retained := (← get).memory.live.any fun (_,entry) => entry.allocation.nativeBuffer == allocation.nativeBuffer
+      let retained := (← get).memory.live.any fun _ entry => entry.allocation.nativeBuffer == allocation.nativeBuffer
       unless retained do
         let some host := leaves.nativeHost | throw (.unsupported "native TLS insertion cleanup requires actual backing")
         NativeAllocationLifecycle.releaseAllocation host.backing allocation

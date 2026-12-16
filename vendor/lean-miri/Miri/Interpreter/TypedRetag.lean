@@ -17,6 +17,7 @@ structure Hooks (K User : Type) where
   isUnsafeUnpin : TyId → M K User Bool
   typeIsFreeze : TyId → M K User Bool
   implicitWrites : M K User Bool
+  instanceDefinition : CallInstance → M K User DefId
   rustcNoWritable : DefId → M K User Bool
   preciseInteriorMut : M K User Bool
   immPtrToMPlace : RvalueImmTy Provenance → M K User (MPlaceTy Provenance)
@@ -32,7 +33,7 @@ structure Hooks (K User : Type) where
   reconstruct : RvalueImmTy Provenance → MPlaceTy Provenance → M K User (RvalueImmTy Provenance)
   writeUninit : MPlaceTy Provenance → M K User Unit
 
-private def checked (operation : String) (value : Except E A) [Repr E] : M K User A :=
+def checked (operation : String) (value : Except E A) [Repr E] : M K User A :=
   match value with
   | .ok value => pure value
   | .error error => throw (.invalidProgram s!"{operation}: {reprStr error}")
@@ -49,11 +50,11 @@ def newPermission (h : Hooks K User) (pointee : TyId) (kind : ReferenceKind)
   let mut noWritable := false
   if mode == .FnEntry then
     implicitWrites ← h.implicitWrites
-    let defId := (← currentFrame).functionInstance.defId
+    let defId ← h.instanceDefinition (← currentFrame).functionInstance
     if implicitWrites then noWritable ← h.rustcNoWritable defId
   return create ⟨unpin, unsafeUnpin, freeze⟩ kind mode ⟨implicitWrites, noWritable⟩
 
-private def insidePermissions (h : Hooks K User) (budget : Nat)
+def insidePermissions (h : Hooks K User) (budget : Nat)
     (place : MPlaceTy Provenance) (size : Size) (policy : NewPermission) :
     M K User (DedupRangeMap Tree.LocationState) := do
   if !(← h.preciseInteriorMut) then
@@ -70,30 +71,34 @@ private def insidePermissions (h : Hooks K User) (budget : Nat)
     | .ok () => pure ()
     | .error error => throw (.invalidProgram s!"freeze permission range: {reprStr error}")
 
-private def tracker : M K User MachineHooks.BorrowState := do
+def tracker : M K User MachineHooks.BorrowState := do
   match (← get).machine.borrowTracker with
   | some value => return value
   | none => throw (.invalidProgram "Tree Borrows called while disabled")
 
-private def updateTree [DecidableEq K] (allocId : AllocId) (tree : BorrowTree) : M K User Unit := do
+def updateTree [DecidableEq K] (allocId : AllocId) (tree : BorrowTree) : M K User Unit := do
   let state ← get
-  let some entry := state.machine.memory.live.find? (fun entry => entry.1 == allocId)
+  let some entry := state.machine.memory.live[allocId]?
     | throw (.invalidProgram "Tree Borrows allocation extra unavailable")
   let memory ← checked "update allocation tree"
-    (state.machine.memory.setLiveAllocation allocId (entry.2.allocation.setExtra tree))
+    (state.machine.memory.setLiveAllocation allocId (entry.allocation.setExtra tree))
   set { state with machine := { state.machine with memory } }
 
-private def getTree (allocId : AllocId) : M K User BorrowTree := do
-  let some entry := (← get).machine.memory.live.find? (fun entry => entry.1 == allocId)
+def getTree (allocId : AllocId) : M K User BorrowTree := do
+  let some entry := (← get).machine.memory.live[allocId]?
     | throw (.invalidProgram "Tree Borrows allocation extra unavailable")
-  return entry.2.allocation.extra
+  return entry.allocation.extra
 
-private def accessError (status : BorrowTree.BorrowTreeAccessStatus) : StepError :=
+/-- These failures arise only from the parent access in tb_reborrow.
+Pinned tree_borrows/mod.rs passes AccessCause::Reborrow(access), whose primary
+diagnostic is `reborrow` even when its associated access is a read or write.
+Other hook errors and the later uninitialization write retain their own cause. -/
+def reborrowAccessError (status : BorrowTree.BorrowTreeAccessStatus) : StepError :=
   match status with
   | .AccessFailure _ (.TransitionError ..)
   | .WildcardFailure _ (.TransitionError ..)
   | .WildcardFailure _ (.NoValidExposedReferences ..) =>
-    .undefinedBehavior s!"Tree Borrows: {reprStr status}"
+    .undefinedBehavior s!"Tree Borrows reborrow: {reprStr status}"
   | _ => .invalidProgram s!"Tree Borrows invariant: {reprStr status}"
 
 /-- Actual per-segment memory/TB/race transitions, including partially modified
@@ -130,9 +135,9 @@ def reborrow [DecidableEq K] (h : Hooks K User) (budget : Nat)
     for segment in inside.iterAll do
       if let some access := segment.data.permission.associatedAccess then
         if access == .Write then
-          let some entry := (← get).machine.memory.live.find? (fun entry => entry.1 == location.allocId)
+          let some entry := (← get).machine.memory.live[location.allocId]?
             | throw (.invalidProgram "missing live allocation mutability")
-          if entry.2.allocation.mutability == .Not then
+          if entry.allocation.mutability == .Not then
             throw .retagWriteToReadOnly
         let offset ← checked "reborrow offset"
           (Size.add location.baseOffset (Size.ofBytes segment.range.start))
@@ -141,7 +146,7 @@ def reborrow [DecidableEq K] (h : Hooks K User) (budget : Nat)
         let accessResult := tree.performBorrowAccessRange location.parentProvenance offset length access
           (← tracker).global.protectedTags .VisitChildrenOfAccessed
         updateTree location.allocId accessResult.tree
-        if accessResult.status != .Completed then throw (accessError accessResult.status)
+        if accessResult.status != .Completed then throw (reborrowAccessError accessResult.status)
         if length.bytes != 0 then
           match access with
           | .Read => MachineHooks.memoryRaceRead location.allocId (allocRange offset length) .Retag
@@ -235,35 +240,35 @@ theorem tracker_apply (state : State K User) : tracker state =
 
 /-- The tree query follows the current raw live lookup without effects. -/
 theorem getTree_apply (id : AllocId) (state : State K User) : getTree id state =
-    match state.machine.memory.live.find? (fun row => row.1 == id) with
-    | some entry => .ok entry.2.allocation.extra state
+    match state.machine.memory.live[id]? with
+    | some entry => .ok entry.allocation.extra state
     | none => .error (.invalidProgram "Tree Borrows allocation extra unavailable") state := by
   change ((show M K User BorrowTree from do
-    let some entry := state.machine.memory.live.find? (fun row => row.1 == id)
+    let some entry := state.machine.memory.live[id]?
       | throw (.invalidProgram "Tree Borrows allocation extra unavailable")
-    pure entry.2.allocation.extra) state) = _
-  cases state.machine.memory.live.find? (fun row => row.1 == id) <;> rfl
+    pure entry.allocation.extra) state) = _
+  cases state.machine.memory.live[id]? <;> rfl
 
 /-- The exact tree write-back equation retains both failure branches. -/
 theorem updateTree_apply [DecidableEq K] (id : AllocId) (tree : BorrowTree) (state : State K User) :
     updateTree id tree state =
-    match state.machine.memory.live.find? (fun row => row.1 == id) with
+    match state.machine.memory.live[id]? with
     | none => .error (.invalidProgram "Tree Borrows allocation extra unavailable") state
     | some entry =>
-      match state.machine.memory.setLiveAllocation id (entry.2.allocation.setExtra tree) with
+      match state.machine.memory.setLiveAllocation id (entry.allocation.setExtra tree) with
       | .error error => .error (.invalidProgram s!"update allocation tree: {reprStr error}") state
       | .ok memory => .ok () {state with machine := {state.machine with memory}} := by
   change ((show M K User Unit from do
-    let some entry := state.machine.memory.live.find? (fun row => row.1 == id)
+    let some entry := state.machine.memory.live[id]?
       | throw (.invalidProgram "Tree Borrows allocation extra unavailable")
     let memory ← checked "update allocation tree"
-      (state.machine.memory.setLiveAllocation id (entry.2.allocation.setExtra tree))
+      (state.machine.memory.setLiveAllocation id (entry.allocation.setExtra tree))
     set {state with machine := {state.machine with memory}}) state) = _
-  cases found : state.machine.memory.live.find? (fun row => row.1 == id) with
+  cases found : state.machine.memory.live[id]? with
   | none => rfl
   | some entry =>
     dsimp only
-    cases mutation : state.machine.memory.setLiveAllocation id (entry.2.allocation.setExtra tree) <;>
+    cases mutation : state.machine.memory.setLiveAllocation id (entry.allocation.setExtra tree) <;>
       simp [checked] <;> with_unfolding_all rfl
 
 /-- Checked pure compiler/memory results preserve the existing error mapping. -/

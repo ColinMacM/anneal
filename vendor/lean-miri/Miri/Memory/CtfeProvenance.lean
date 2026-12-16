@@ -48,7 +48,7 @@ def fromParts (parts : AllocId × Bool × Bool) : Except CtfeProvenanceError Ctf
 
 /-- The exact two high-bit masks from the source representation. -/
 def packed (prov : CtfeProvenance) : UInt64 :=
-  prov.allocId.value |||
+  UInt64.ofNat prov.allocId.value |||
     (if prov.immutable then 9223372036854775808 else 0) |||
     (if prov.sharedRef then 4611686018427387904 else 0)
 
@@ -65,34 +65,39 @@ private theorem nat_and_high_bit (value bit : Nat) (h : value < 2 ^ bit) :
 /-- Decoding the allocation bits recovers exactly the stored identity.
 This uses kernel-checked bitwise lemmas; no native-decide certificate axiom. -/
 theorem packed_allocation_bits (prov : CtfeProvenance) :
-    prov.packed &&& 4611686018427387903 = prov.allocId.value := by
+    (prov.packed &&& 4611686018427387903).toNat = prov.allocId.value := by
   rcases prov with ⟨⟨value, nonzero⟩, fits, immutable, shared, compatible⟩
-  have fitsNat : value.toNat < 4611686018427387904 := UInt64.lt_iff_toNat_lt.mp fits
-  have low : value.toNat &&& 4611686018427387903 = value.toNat :=
+  have fitsNat : value < 4611686018427387904 := fits
+  have ofNatEq : (UInt64.ofNat value).toNat = value := by
+    simp only [UInt64.toNat_ofNat']; omega
+  have low : value &&& 4611686018427387903 = value :=
     Nat.and_two_pow_sub_one_of_lt_two_pow (n := 62) fitsNat
   cases immutable <;> cases shared <;>
-    apply UInt64.toNat_inj.mp <;>
-    simp [packed, UInt64.toNat_and, UInt64.toNat_or, Nat.and_or_distrib_right, low]
+    simp [packed, UInt64.toNat_and, UInt64.toNat_or, Nat.and_or_distrib_right, ofNatEq, low]
 
 theorem packed_immutable_bit (prov : CtfeProvenance) :
     (prov.packed &&& 9223372036854775808 ≠ 0) ↔ prov.immutable = true := by
   rcases prov with ⟨⟨value, nonzero⟩, fits, immutable, shared, compatible⟩
-  have fitsNat : value.toNat < 4611686018427387904 := UInt64.lt_iff_toNat_lt.mp fits
-  have high : value.toNat &&& 9223372036854775808 = 0 :=
-    nat_and_high_bit value.toNat 63 (by change value.toNat < 9223372036854775808; omega)
+  have fitsNat : value < 4611686018427387904 := fits
+  have ofNatEq : (UInt64.ofNat value).toNat = value := by
+    simp only [UInt64.toNat_ofNat']; omega
+  have high : value &&& 9223372036854775808 = 0 :=
+    nat_and_high_bit value 63 (by change value < 9223372036854775808; omega)
   cases immutable <;> cases shared <;>
     simp only [ne_eq, ← UInt64.toNat_inj] <;>
-    simp [packed, UInt64.toNat_and, UInt64.toNat_or, Nat.and_or_distrib_right, high]
+    simp [packed, UInt64.toNat_and, UInt64.toNat_or, Nat.and_or_distrib_right, ofNatEq, high]
 
 theorem packed_shared_bit (prov : CtfeProvenance) :
     (prov.packed &&& 4611686018427387904 ≠ 0) ↔ prov.sharedRef = true := by
   rcases prov with ⟨⟨value, nonzero⟩, fits, immutable, shared, compatible⟩
-  have fitsNat : value.toNat < 4611686018427387904 := UInt64.lt_iff_toNat_lt.mp fits
-  have high : value.toNat &&& 4611686018427387904 = 0 :=
-    nat_and_high_bit value.toNat 62 fitsNat
+  have fitsNat : value < 4611686018427387904 := fits
+  have ofNatEq : (UInt64.ofNat value).toNat = value := by
+    simp only [UInt64.toNat_ofNat']; omega
+  have high : value &&& 4611686018427387904 = 0 :=
+    nat_and_high_bit value 62 fitsNat
   cases immutable <;> cases shared <;>
     simp only [ne_eq, ← UInt64.toNat_inj] <;>
-    simp [packed, UInt64.toNat_and, UInt64.toNat_or, Nat.and_or_distrib_right, high]
+    simp [packed, UInt64.toNat_and, UInt64.toNat_or, Nat.and_or_distrib_right, ofNatEq, high]
 
 theorem packed_nonzero (prov : CtfeProvenance) : prov.packed ≠ 0 := by
   intro h

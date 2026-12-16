@@ -69,7 +69,7 @@ five zones.
 | **Integration test suites** | [`tests/`](../tests) | Hosts shared test scaffolding (`tests/testkit/`), workspace integration test suites and fixtures for `anneal-audit`, `cargo-anneal`, `anneal-rustc-capture`, and `anneal-differential-tests` (`tests/audit/`, `tests/cargo-anneal/`, `tests/rustc-capture/`, `tests/differential/`, `tests/corpora/differential/`), and the multi-call observable-trace differential fuzzer (`tests/itree_diff/`). | **Outside the production TCB.** Enforced as `publish = false` crates under the monotonic lattice (`trusted/` = zone 0 < `tests/` = zone 1 < `tools/` = zone 2: `tests/` may depend on `trusted/` or shared `tests/` helpers such as `tests/testkit/`, while `trusted/` may never depend on `tests/` or `tools/`) with no `build.rs` or proc-macros. |
 | **Developer tools** | [`tools/`](../tools) | Hosts untrusted standalone developer tools such as [`tools/anneal-spec/`](../tools/anneal-spec) that lower Rust-syntax surface contracts into reviewable `Spec.lean` modules and [`tools/anneal-stage-elab/`](../tools/anneal-stage-elab) that stages canonical `captured.ndjson` into sharded Lean 4 modules. | **Outside the TCB.** Enforced as `publish = false`, `build.rs`-free crates in zone 2 (`proc-macro` targets allowed here only; neither `trusted/` nor `tests/` may depend on `tools/`). |
 | **Proof theory & correspondence** | `theory/`, `correspondence/` | Defines the normalized `StableAst`, proves lowering passes (`Abstracts`), provides WP calculi (`theory/Anneal/MirWp.lean`), separation logic, and proof tactics (`theory/`), and proves the MIR correspondence theorems and canaries (`correspondence/Anneal/MirCorrespondence*`, discharging locked `Trusted.Correspondence` claims alongside the `8` unlocked Profile v2 modules `correspondence/Anneal/MirCorrespondence/ProfileV2*.lean` + `MirCorrespondenceProof.lean`, and the `10` unlocked MiniRust witness modules `correspondence/Anneal/MiniRust/*` + `MiniRustProof.lean`). | **Outside the TCB.** Treated as potentially adversarial; audited mechanically in Anneal's CI and checked by the Lean 4 kernel (`correspondence/` is checked by the `anneal-audit` correspondence stage in CI only, hashed into correspondence provenance, and excluded from the user toolchain archive; unlocked MiniRust claim statements in `correspondence/` have theorem-name, hygiene, and `SpecAnchor` checks in `ci/check_minirust_pin.py`, and both unlocked MiniRust claims and unlocked Profile v2 claim definitions, domain predicates, reference machine, and theorem exports rely on `CODEOWNERS`-gated per-PR human review of statement bodies). |
-| **Vendored reference models** | `vendor/lean-miri/`, `vendor/minirust/` | `vendor/lean-miri/` is a pinned snapshot of `proofs-rs/lean-miri` with a human-audited 10-file opt-in `deinitMovedPlace` delta and 3-file theorem-only memory specification patch ([#26](https://github.com/google/anneal/issues/26); [`docs/trust/mir-correspondence-design.md`](trust/mir-correspondence-design.md)); `vendor/minirust/` pins `30` upstream files (`27` `spec/**/*.md` specification files, `LICENSE-APACHE`, `LICENSE-MIT`, and `README.md`) at `minirust/minirust@d821c6e3a3d3`, linked by `58` `SpecAnchor` records in `correspondence/Anneal/MiniRust/Anchors.lean` (`ci/check_minirust_pin.py`). Never shipped in the user toolchain archive. | **In the correspondence TCB (`vendor/lean-miri/`) / pinned spec anchor (`vendor/minirust/`).** `vendor/lean-miri/UPSTREAM_PIN.json` is locked by `LOCKED_UPSTREAM_PIN_SHA256` and `LOCKED_PATCHED_MIRI_FILES` in `trusted/audit/`; its 160-module `Miri.Interpreter.ExecutionMachine` slice is compiled inside `bwrap`, verified by `.olean` SHA-256, and replayed from scratch through the standalone Lean 4 kernel (`toKernelEnv.replay`) onto the authenticated sysroot base, followed by replaying `Trusted.Correspondence*`, `Anneal.MirCorrespondence*`, and `Anneal.MiniRust*` (`Anneal.MiniRustProof`; `anneal-audit` permits `Classical.choice`, while local/manual `ci/check_minirust_pin.py --check-axioms` verifies `{propext, Quot.sound}` purity). |
+| **Vendored reference models** | `vendor/lean-miri/`, `vendor/minirust/` | `vendor/lean-miri/` is a verbatim pinned snapshot of `proofs-rs/lean-miri` (`0` local consumer patches; all prior `deinitMovedPlace` and memory-specification deltas were upstreamed; [`docs/trust/mir-correspondence-design.md`](trust/mir-correspondence-design.md)); `vendor/minirust/` pins `30` upstream files (`27` `spec/**/*.md` specification files, `LICENSE-APACHE`, `LICENSE-MIT`, and `README.md`) at `minirust/minirust@d821c6e3a3d3`, linked by `58` `SpecAnchor` records in `correspondence/Anneal/MiniRust/Anchors.lean` (`ci/check_minirust_pin.py`). Never shipped in the user toolchain archive. | **In the correspondence TCB (`vendor/lean-miri/`) / pinned spec anchor (`vendor/minirust/`).** `vendor/lean-miri/UPSTREAM_PIN.json` is locked by `LOCKED_UPSTREAM_PIN_SHA256` and `LOCKED_PATCHED_MIRI_FILES` (`&[]`) in `trusted/audit/`; its 183-module `Miri.Interpreter.ExecutionMachine` slice is compiled inside `bwrap`, verified by `.olean` SHA-256, and replayed from scratch through the standalone Lean 4 kernel (`toKernelEnv.replay`) onto the authenticated sysroot base, followed by replaying `Trusted.Correspondence*`, `Anneal.MirCorrespondence*`, and `Anneal.MiniRust*` (`Anneal.MiniRustProof`; `anneal-audit` permits `Classical.choice`, while local/manual `ci/check_minirust_pin.py --check-axioms` verifies `{propext, Quot.sound}` purity). |
 
 ### How CI auditing and user-machine verification fit together
 
@@ -1381,14 +1381,14 @@ or `vendor/lean-miri/` are present), `anneal-audit` executes Pass 2
    `vendor/lean-miri/UPSTREAM_PIN.json` against `LOCKED_UPSTREAM_PIN_SHA256`,
    verifies its `commit` against `LOCKED_MIRI_COMMIT`, `build_lean_toolchain`
    against Anneal's locked `leanprover/lean4:v4.35.0`, and `patched_files`
-   against `LOCKED_PATCHED_MIRI_FILES`. It verifies all 616 vendored files
-   (608 `.lean` files in `vendor_tree`, including `Miri.Input.NativeMathHost`,
+   against `LOCKED_PATCHED_MIRI_FILES`. It verifies all 722 vendored files
+   (714 `.lean` files in `vendor_tree`, including `Miri.Input.NativeMathHost`,
    plus 8 auxiliary files in `vendor_aux_files`) and `UPSTREAM_PIN.json` itself
    against their SHA-256 digests (rejecting symlinks, missing or unlisted files,
    and pre-existing `.olean`/`.ir` artifacts); `Miri.Input.NativeMathHost` is
-   excluded only from the 160-module compiled `execution_machine_closure`.
+   excluded only from the 183-module compiled `execution_machine_closure`.
    It also validates `upstream/source-lock.json` against its closed schema and
-   `UPSTREAM_PIN.json` pin digests (admitting only the upstream `c92d1d97`
+   `UPSTREAM_PIN.json` pin digests (admitting only the upstream `dfb4ee6d`
    legacy `null` `"**HASH**"` key on `upstream/rustc-source/Cargo.lock`).
    Before any vendor module is compiled, `anneal-audit` also authenticates the
    pinned Lean toolchain's `Init`/`Std`/`Lean` `.olean` and `.ir`/`.ir.sig`
@@ -1399,7 +1399,7 @@ or `vendor/lean-miri/` are present), `anneal-audit` executes Pass 2
    validate reference-model behavior under that toolchain.
 2. **Digest-gated cache restore or OS-sandboxed cold compilation:** Every
    closure source file is staged and re-hashed against its pinned SHA-256
-   digest before use. For each of the 160 modules in
+   digest before use. For each of the 183 modules in
    `execution_machine_closure`, `anneal-audit` either restores `.olean`
    companions from `--miri-cache-dir` (or `ANNEAL_MIRI_CACHE_DIR`) after
    verifying their SHA-256 digests against `UPSTREAM_PIN.json` (and rejecting
@@ -1425,7 +1425,7 @@ or `vendor/lean-miri/` are present), `anneal-audit` executes Pass 2
    commit pre-built `.olean` files to satisfy cache hits. A digest-matching
    cache hit skips only re-elaborating the pinned `.lean` source; it does
    **not** skip kernel typechecking, because step 4 below unconditionally runs
-   full standalone kernel replay over all 160 vendored closure modules on every
+   full standalone kernel replay over all 183 vendored closure modules on every
    run (cold build and warm cache hit alike). In CI, `ci-core` runs
    `anneal-audit` with a `miri-v1` cache slot outside the checkout, keyed
    on the `anneal-audit-lite` image manifest digest, `flake.nix`, `flake.lock`,
@@ -1443,7 +1443,7 @@ or `vendor/lean-miri/` are present), `anneal-audit` executes Pass 2
    `trusted/correspondence/` only from `foundation-lock.json`, Pass 1
    `Trusted.*` modules, other `trusted/correspondence/` modules, and the pinned
    `Miri.*` closure, while rejecting imports of `theory/` and `correspondence/`
-   modules. Once the 160 `Miri.*` modules are staged, Pass 2 runs
+   modules. Once the 183 `Miri.*` modules are staged, Pass 2 runs
    `"correspondence-preflight"` inside the same isolated `bwrap --unshare-all`
    sandbox (read-only toolchain, staged sources, and compiled libraries, with
    writes restricted to an isolated per-request output directory) to re-parse
@@ -1488,12 +1488,12 @@ or `vendor/lean-miri/` are present), `anneal-audit` executes Pass 2
    external declarations in `Trusted` or `Anneal`, and any `axiom`, `unsafe`,
    `.quotInfo`, missing body, direct `sorryAx`, or compiler-reflection
    primitive `Lean.ofReduceBool`/`Lean.ofReduceNat`/`Lean.trustCompiler`/
-   `Lean.reduceBool`/`Lean.reduceNat` across all 160 `.vendorMiri` modules). It
+   `Lean.reduceBool`/`Lean.reduceNat` across all 183 `.vendorMiri` modules). It
    then resets the Lean search path strictly to the authenticated sysroot,
    builds a clean `baseEnv` containing only the authenticated `.foundation` and
    `.sysrootFoundation` modules, and replays **every** non-`isPartial`
-   `.vendorMiri` declaration (39,088 declarations across the 160 closure
-   modules, including all 27 `.opaqueInfo` declarations and omitting
+   `.vendorMiri` declaration across all 183 closure
+   modules (including `.opaqueInfo` declarations and omitting
    compiler-generated `isPartial` `*._unsafe_rec` helpers so any reference to
    them fails replay with `unknown constant`) from scratch through the
    standalone Lean 4 kernel (`baseEnv.toKernelEnv.replay`) on every run—cold
@@ -1574,7 +1574,7 @@ remains planned:
    decoy-resistant scoped-namespace rejection, and `LEAN_PATH` isolation are
    active in Pass 2 above.
 3. **Standalone vendor and correspondence kernel replay plus cone purity
-   (active):** Full standalone kernel replay over all 160 vendored closure
+   (active):** Full standalone kernel replay over all 183 vendored closure
    modules plus `trusted/lean/`, the Pass 1 `theory/` transitive import closure
    of `correspondence/`, and all Pass 2 correspondence modules, together with
    36-root cone purity checks, are active in Pass 2 above.
@@ -1591,10 +1591,10 @@ remains planned:
    digest-bound **correspondence provenance record**
    (`share/anneal/correspondence-provenance.json`, recording pinned toolchain
    metadata, `trusted/lean/` and `trusted/correspondence/` source digests,
-   `vendor/lean-miri/` upstream commit and `UPSTREAM_PIN.json` SHA-256, the
-   13-file `patched_files` digests, `vendor/minirust/UPSTREAM_PIN.json`
-   provenance and 30-file digests (`minirust_upstream`), and `correspondence/`
-   proof digests).
+   `vendor/lean-miri/` upstream commit and `UPSTREAM_PIN.json` SHA-256,
+   `patched_files` digests (currently empty),
+   `vendor/minirust/UPSTREAM_PIN.json` provenance and 30-file digests
+   (`minirust_upstream`), and `correspondence/` proof digests).
    - *Active:* `cargo-anneal` does not embed or watch the record, so Pass 2
      edits never rebuild it. The `anneal-audit` bundled-resources check
      renders the record from the canonical checkout and fails closed on any
@@ -1676,13 +1676,9 @@ To include these files in `trusted/`'s effective TCB without relocating them,
 - **[`UPSTREAM_PIN.json`](../vendor/lean-miri/UPSTREAM_PIN.json)**
   (`vendor/lean-miri/UPSTREAM_PIN.json`):
   Pins the upstream commit and SHA-256 digest of every file in
-  `vendor/lean-miri/`, the human-audited 13-file consumer patch records
-  (10-file `deinitMovedPlace` delta plus 3-file theorem-only memory
-  specifications tracked in
-  [#26](https://github.com/google/anneal/issues/26);
-  `upstream_sha256`/`patched_sha256` in `patched_files`, closed by
+  `vendor/lean-miri/`, `patched_files` records (currently empty, closed by
   `LOCKED_PATCHED_MIRI_FILES` in `trusted/audit/src/miri_pin.rs`), and the
-  160-module `Miri.Interpreter.ExecutionMachine` `.olean` digests, verified
+  183-module `Miri.Interpreter.ExecutionMachine` `.olean` digests, verified
   against `LOCKED_UPSTREAM_PIN_SHA256` inside `trusted/audit/src/miri_pin.rs`.
 
 Because CI and `anneal-audit` reject any mismatch against these files, changing

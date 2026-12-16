@@ -126,27 +126,38 @@ private theorem evalOperand_function_tag_ok (rp : RefProg) (c : Choice)
     let st := mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots cache mem ctrl cm
     let calls := Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits
     let funcOp : Miri.MIR.Operand :=
-      .Constant { span := { id := 0 }, userType := none, value := .Val .ZeroSized (fnTyBase rp.types + fnTag) }
-    calls.evalOperandAt c (.instruction "function") funcOp st =
+      .Constant { span := { id := 1 }, userType := none, value := .Val .ZeroSized (fnTyBase rp.types + fnTag) }
+    calls.evalOperand c funcOp st =
       .ok { op := .immediate .uninit, layout := { ty := fnTyBase rp.types + fnTag, layout := refUnitLayoutData } } st := by
   intro st calls funcOp
   have h_deinit : (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).deinitMovedPlace = true := rfl
-  have h_constAt :
-      (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constantAt =
-        (refOperandLeaves rp.types).constantAt := rfl
+  have h_const :
+      (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)).constant =
+        (refOperandLeaves rp.types).constant := rfl
+  have h_leaf : ∀ (s : Miri.Interpreter.MachineHooks.State Unit RefUser),
+      (refOperandLeaves rp.types).constant c
+          { span := { id := 1 }, userType := none, value := .Val .ZeroSized (fnTyBase rp.types + fnTag) }
+          none s =
+        .ok { op := .immediate .uninit, layout := { ty := fnTyBase rp.types + fnTag, layout := refUnitLayoutData } } s := by
+    intro s
+    dsimp only [refOperandLeaves]
+    change (if Nat.ble (fnTyBase rp.types) (fnTyBase rp.types + fnTag) = true then
+        (EStateM.Result.ok
+          ({ op := .immediate .uninit, layout := { ty := fnTyBase rp.types + fnTag, layout := refUnitLayoutData } } :
+            Miri.Interpreter.OpTy Miri.Memory.Provenance) s :
+          EStateM.Result Miri.Interpreter.StepError (Miri.Interpreter.MachineHooks.State Unit RefUser)
+            (Miri.Interpreter.OpTy Miri.Memory.Provenance))
+      else EStateM.Result.error (Miri.Interpreter.StepError.unsupported "invalid function TyId") s) = _
+    rw [Nat.ble_eq.mpr (Nat.le_add_right _ _)]
+    rfl
   dsimp only [calls, Miri.Interpreter.ExecutionMachine.callHooks]
   rw [withValidation_refExecCfg_idem]
-  dsimp only [Miri.Interpreter.ExecutionCalls.make, Miri.Interpreter.OperandMachine.evalOperandAt, funcOp,
+  dsimp only [Miri.Interpreter.ExecutionCalls.make, Miri.Interpreter.OperandMachine.evalOperand, funcOp,
     bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure,
     modify, modifyGet, MonadStateOf.modifyGet, EStateM.modifyGet]
-  rw [h_constAt, h_deinit]
-  dsimp only [refOperandLeaves, ite_true_eq]
-  rw [show (Array.push (Miri.Interpreter.OperandPath.instruction "function")
-      (Miri.Interpreter.OperandPathElement.field "constant") ==
-      Array.push (Miri.Interpreter.OperandPath.instruction "function")
-      (Miri.Interpreter.OperandPathElement.field "constant")) = true from by decide]
-  dsimp only [ite_true_eq]
-  rw [Nat.ble_eq.mpr (Nat.le_add_right _ _)]
+  rw [h_const, h_deinit, ite_true_eq]
+  dsimp only [EStateM.bind, EStateM.modifyGet, EStateM.pure, ite_true_eq]
+  rw [h_leaf]
   rfl
 
 namespace StmtTermStepInternal
@@ -820,19 +831,19 @@ theorem movePlaceList_decode_eq (types : List MirTy) :
               exact ⟨rp', List.mem_cons_of_mem _ h_m', h_id⟩
 end StmtTermStepInternal
 
-private theorem callHooks_evalOperandAt_eq (rp : RefProg) (c : Choice) (path : Miri.Interpreter.OperandPath)
+private theorem callHooks_evalOperand_eq (rp : RefProg) (c : Choice)
     (op : Miri.MIR.Operand) (st : Miri.Interpreter.MachineHooks.State Unit RefUser) :
-    (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).evalOperandAt c path op st =
-      match Miri.Interpreter.OperandMachine.evalOperandAt
-          (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)) c path op none st with
+    (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).evalOperand c op st =
+      match Miri.Interpreter.OperandMachine.evalOperand
+          (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)) c op none st with
       | .error e s' => .error e s'
       | .ok v s' => .ok v { s' with machine := { s'.machine with pendingMoveDeinit := false } } := by
   dsimp only [Miri.Interpreter.ExecutionMachine.callHooks]
   rw [withValidation_refExecCfg_idem]
   dsimp only [Miri.Interpreter.ExecutionCalls.make, bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure,
     modify, modifyGet, MonadStateOf.modifyGet, EStateM.modifyGet]
-  cases Miri.Interpreter.OperandMachine.evalOperandAt
-      (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)) c path op none st with
+  cases Miri.Interpreter.OperandMachine.evalOperand
+      (Miri.Interpreter.ExecutionMachine.operandHooks (refExecCfg rp)) c op none st with
   | error _ _ => rfl
   | ok _ s' =>
     cases s' with
@@ -912,12 +923,21 @@ private theorem callHooks_resolve_eq (rp : RefProg) (c : Choice)
     (defId : Miri.MIR.DefId) (gargs : Array Miri.MIR.GenericArg)
     (st : Miri.Interpreter.MachineHooks.State Unit RefUser) :
     (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).resolve c defId gargs st =
-      .ok { kind := .Item defId, args := Array.empty } st := by
+      .ok defId st := by
   dsimp only [Miri.Interpreter.ExecutionMachine.callHooks]
   rw [withValidation_refExecCfg_idem]
   rfl
 
 namespace StmtTermStepInternal
+theorem callHooks_instanceKind_eq (rp : RefProg)
+    (fnInst : Miri.Interpreter.CallInstance)
+    (st : Miri.Interpreter.MachineHooks.State Unit RefUser) :
+    (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).instanceKind fnInst st =
+      .ok (.Item fnInst) st := by
+  dsimp only [Miri.Interpreter.ExecutionMachine.callHooks]
+  rw [withValidation_refExecCfg_idem]
+  rfl
+
 theorem callHooks_fnAbiOfInstance_eq (rp : RefProg) (c : Choice)
     (fnInst : Miri.Interpreter.CallInstance) (extra : Array Miri.MIR.TyId)
     (st : Miri.Interpreter.MachineHooks.State Unit RefUser) :
@@ -925,15 +945,12 @@ theorem callHooks_fnAbiOfInstance_eq (rp : RefProg) (c : Choice)
       if (!extra.isEmpty) = true then
         .error (.unsupported "variadic calls unsupported") st
       else
-        match fnInst.kind with
-        | .Item fnTag =>
-          match refResolveCalleeBody rp fnTag with
-          | none => .error (.unsupported "missing callee ABI") st
-          | some (rbody, localTys) =>
-            match refFnAbiOfBody rp.types rbody localTys with
-            | .ok abi => .ok abi st
-            | .error e => .error e st
-        | _ => .error (.unsupported "non-Item call unsupported") st := by
+        match refResolveCalleeBody rp fnInst with
+        | none => .error (.unsupported "missing callee ABI") st
+        | some (rbody, localTys) =>
+          match refFnAbiOfBody rp.types rbody localTys with
+          | .ok abi => .ok abi st
+          | .error e => .error e st := by
   dsimp only [Miri.Interpreter.ExecutionMachine.callHooks]
   rw [withValidation_refExecCfg_idem]
   rfl
@@ -950,13 +967,13 @@ theorem callHooks_requiresCallerLocation_eq (rp : RefProg)
   rfl
 end StmtTermStepInternal
 
-private theorem evalFnCallArgumentAt_ref_eq (rp : RefProg) (c : Choice)
+private theorem evalFnCallArgument_ref_eq (rp : RefProg) (c : Choice)
     (ctx : SimFrameCtx) (rbody : RefBody) (blockIdx : BasicBlockId) (stmtIdx : Nat)
     (bodyLocals : List MirTy) (slots : List LocalSlot) (cache : List Bool)
     (mem : Miri.Memory.MemoryState Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit)
     (ctrl : Miri.Interpreter.TerminatorMachine.Control Unit) (cm : CallerMemory)
-    (rop : RefOperand) (op : Operand) (paramTy : MirTy) (argIdx : Nat)
+    (rop : RefOperand) (op : Operand) (paramTy : MirTy)
     (h_locs : decodeLocalTys rp.types rbody.locals = some bodyLocals)
     (h_c_len : cache.length = bodyLocals.length)
     (h_inv : SlotsMatchTys bodyLocals slots)
@@ -968,12 +985,10 @@ private theorem evalFnCallArgumentAt_ref_eq (rp : RefProg) (c : Choice)
     | .error k =>
       k = .undefined ∧
       ∃ err st',
-        Miri.Interpreter.Call.evalFnCallArgumentAt calls c (toMiriOperand rp.types rop) true
-          (.argument argIdx) st = .error err st' ∧
+        Miri.Interpreter.Call.evalFnCallArgument calls c (toMiriOperand rp.types rop) true st = .error err st' ∧
         stepErrorFaultKind err = some .undefined
     | .ok (optVal, slots') =>
-      Miri.Interpreter.Call.evalFnCallArgumentAt calls c (toMiriOperand rp.types rop) true
-        (.argument argIdx) st =
+      Miri.Interpreter.Call.evalFnCallArgument calls c (toMiriOperand rp.types rop) true st =
         .ok (.Copy ⟨.immediate (optValToMiriImm paramTy optVal), refLocalLayoutForTy rp.types paramTy⟩)
           (mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots'
             (operandCacheTouch cache op) mem ctrl cm) := by
@@ -990,11 +1005,9 @@ private theorem evalFnCallArgumentAt_ref_eq (rp : RefProg) (c : Choice)
       let ⟨h_pe, argTy, h_ty, h_beq⟩ := h_match
       have h_eq_ty : argTy = paramTy := MirTy.eq_of_beq h_beq
       cases h_eq_ty
-      have h_ev := operandMachine_evalOperandAt_eq rp c ctx rbody blockIdx stmtIdx bodyLocals slots cache
-        entryMemory mem ctrl cm (.argument argIdx) (.copy rplace) (.copy place) (fun _ => true) none
-        h_locs h_c_len (refConstantAt_eq_of_ne_fn rp c _
-          (by simp [Miri.Interpreter.OperandPath.argument, Miri.Interpreter.OperandPath.instruction])
-          (fun _ _ _ => rfl))
+      have h_ev := operandMachine_evalOperand_eq rp c ctx rbody blockIdx stmtIdx bodyLocals slots cache
+        entryMemory mem ctrl cm (.copy rplace) (.copy place) (fun _ => true) none
+        h_locs h_c_len
         h_inv (by dsimp only [decodeOperand, optMap]; rw [h_pdec]) (fun _ _ => True.intro)
       dsimp only [evalOperandToSlot] at h_ev
       rw [h_ty] at h_ev
@@ -1018,30 +1031,30 @@ private theorem evalFnCallArgumentAt_ref_eq (rp : RefProg) (c : Choice)
           rw [h_sl] at h_ev
           let ⟨err, st', h_err, h_fk⟩ := h_ev
           refine ⟨rfl, err, st', ?_, h_fk⟩
-          dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgumentAt, toMiriOperand,
+          dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgument, toMiriOperand,
             bind, Bind.bind, pure, Pure.pure]
           rw [h_miri_pl]
           have h_err' :
-              (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).evalOperandAt c
-                (.argument argIdx) (Miri.MIR.Operand.Copy { localId := place.localId, projection := Array.empty }) st =
+              (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).evalOperand c
+                (Miri.MIR.Operand.Copy { localId := place.localId, projection := Array.empty }) st =
                 .error err st' := by
-            rw [callHooks_evalOperandAt_eq]; dsimp only [toMiriOperand] at h_err; rw [h_miri_pl] at h_err; rw [h_err]
+            rw [callHooks_evalOperand_eq]; dsimp only [toMiriOperand] at h_err; rw [h_miri_pl] at h_err; rw [h_err]
           rw [eStateM_bind_err h_err']
         | immediate optVal =>
           rw [h_sl, h_pe] at h_ev
           dsimp only at h_ev
           dsimp only
           rw [Bool.not_true, ite_false_eq, h_beq, Bool.not_true, ite_false_eq]
-          dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgumentAt, toMiriOperand,
+          dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgument, toMiriOperand,
             bind, Bind.bind, pure, Pure.pure]
           rw [h_miri_pl]
           have h_ev' :
-              (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).evalOperandAt c
-                (.argument argIdx) (Miri.MIR.Operand.Copy { localId := place.localId, projection := Array.empty }) st =
+              (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).evalOperand c
+                (Miri.MIR.Operand.Copy { localId := place.localId, projection := Array.empty }) st =
                 .ok ⟨.immediate (optValToMiriImm paramTy optVal), refLocalLayoutForTy rp.types paramTy⟩
                   (mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots
                     (cacheTouch cache place.localId) mem ctrl cm) := by
-            rw [callHooks_evalOperandAt_eq]; dsimp only [toMiriOperand] at h_ev; rw [h_miri_pl] at h_ev; rw [h_ev]; rfl
+            rw [callHooks_evalOperand_eq]; dsimp only [toMiriOperand] at h_ev; rw [h_miri_pl] at h_ev; rw [h_ev]; rfl
           rw [eStateM_bind_ok h_ev']
           rfl
   | constant rc =>
@@ -1054,24 +1067,22 @@ private theorem evalFnCallArgumentAt_ref_eq (rp : RefProg) (c : Choice)
       let ⟨h_beq, v, h_lit⟩ := h_match
       have h_eq_ty : cTy = paramTy := MirTy.eq_of_beq h_beq
       cases h_eq_ty
-      have h_ev := operandMachine_evalOperandAt_eq rp c ctx rbody blockIdx stmtIdx bodyLocals slots cache
-        entryMemory mem ctrl cm (.argument argIdx) (.constant rc) (.constant { ty := paramTy, lit := rc.lit })
+      have h_ev := operandMachine_evalOperand_eq rp c ctx rbody blockIdx stmtIdx bodyLocals slots cache
+        entryMemory mem ctrl cm (.constant rc) (.constant { ty := paramTy, lit := rc.lit })
         (fun _ => true) none h_locs h_c_len
-        (refConstantAt_eq_of_ne_fn rp c _
-          (by simp [Miri.Interpreter.OperandPath.argument, Miri.Interpreter.OperandPath.instruction])
-          (fun _ _ _ => rfl)) h_inv
+        h_inv
         (by dsimp only [decodeOperand, optMap]; rw [h_t]) True.intro
       dsimp only [evalOperandToSlot] at h_ev
       rw [h_lit] at h_ev
       dsimp only [evalCallArgOpt]
       rw [h_beq, Bool.not_true, ite_false_eq, h_lit]
-      dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgumentAt, toMiriOperand,
+      dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgument, toMiriOperand,
         bind, Bind.bind, pure, Pure.pure]
       have h_ev' :
-          (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).evalOperandAt c
-            (.argument argIdx) (toMiriOperand rp.types (.constant rc)) st =
+          (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits).evalOperand c
+            (toMiriOperand rp.types (.constant rc)) st =
             .ok ⟨.immediate (optValToMiriImm paramTy v), refLocalLayoutForTy rp.types paramTy⟩ st := by
-        rw [callHooks_evalOperandAt_eq]; rw [h_ev]; rfl
+        rw [callHooks_evalOperand_eq]; rw [h_ev]; rfl
       dsimp only [toMiriOperand] at h_ev'
       rw [eStateM_bind_ok h_ev']
       rfl
@@ -1111,7 +1122,7 @@ private theorem evalFnCallArgumentAt_ref_eq (rp : RefProg) (c : Choice)
             bodyLocals slots (cacheTouch cache place.localId) mem ctrl cm place.localId paramTy
             h_locs h_c1 h_ty h_sl
           refine ⟨rfl, .stack (.localExpectedLive place.localId), st', ?_, rfl⟩
-          dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgumentAt, toMiriOperand,
+          dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgument, toMiriOperand,
             bind, Bind.bind, pure, Pure.pure]
           rw [h_miri_pl]
           rw [eStateM_bind_ok h_ep_call]
@@ -1149,7 +1160,7 @@ private theorem evalFnCallArgumentAt_ref_eq (rp : RefProg) (c : Choice)
                   else Miri.Interpreter.Operand.immediate .uninit) =
                   Miri.Interpreter.Operand.immediate .uninit :=
               refLayoutDataForTy_isZst_move_deinit paramTy optVal h_sm
-            dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgumentAt, toMiriOperand,
+            dsimp only [calls, Miri.Interpreter.Call.evalFnCallArgument, toMiriOperand,
               bind, Bind.bind, pure, Pure.pure]
             rw [h_miri_pl]
             rw [eStateM_bind_ok h_ep_call]
@@ -1176,10 +1187,7 @@ namespace StmtTermStepInternal
 theorem deallocateTempArgs_empty
     {P S C E Other Extern FnABI ArgABI : Type}
     (calls : Miri.Interpreter.CallHooks P S C E Other Extern FnABI ArgABI) (c : C) (s : S) :
-    Miri.Interpreter.Call.deallocateTempArgs calls c (List.toArray []) s = .ok () s := by
-  dsimp only [Miri.Interpreter.Call.deallocateTempArgs]
-  rw [← Array.forIn_toList]
-  rfl
+    Miri.Interpreter.Call.deallocateTempArgs calls c (List.toArray []) s = .ok () s := rfl
 end StmtTermStepInternal
 
 namespace StmtTermStepInternal
@@ -1226,100 +1234,51 @@ private noncomputable def evalCalleeAndArgsLoop
       (Miri.Interpreter.MachineHooks.State Unit RefUser) Choice
       Miri.Interpreter.MachineHooks.FrameExtra Unit Unit
       (Miri.ABI.FnAbi Miri.MIR.TyId) (Miri.ABI.ArgAbi Miri.MIR.TyId))
-    (c : Choice) (argsArr : Array Miri.MIR.SpannedOperand)
-    (disjoint hasMove : Bool)
-    (range : List Nat)
+    (c : Choice) (disjoint hasMove : Bool)
+    (args : List Miri.MIR.SpannedOperand)
     (acc : Array (Miri.Interpreter.FnArg Miri.Memory.Provenance)) :
     Miri.Interpreter.CallM (Miri.Interpreter.MachineHooks.State Unit RefUser)
       (Array (Miri.Memory.Pointer (Option Miri.Memory.Provenance)) ×
         Array (Miri.Interpreter.FnArg Miri.Memory.Provenance)) :=
-  forIn range ((List.toArray [] : Array (Miri.Memory.Pointer (Option Miri.Memory.Provenance))), acc)
-    (fun index __s =>
-      match argsArr[index]? with
-      | some arg =>
-        EStateM.bind
-          (miriCleanupMirror calls c __s.fst
-            (Miri.Interpreter.Call.evalFnCallArgumentAt calls c arg.operand disjoint
-              (Miri.Interpreter.OperandPath.argument index)))
-          fun fnArg =>
-          match fnArg with
-          | .InPlace _ (some { op := .indirect tmpMplace, layout := _ }) =>
-            pure (ForInStep.yield (__s.fst.push tmpMplace.ptr, __s.snd.push fnArg))
-          | .InPlace _ _ =>
-            pure (ForInStep.yield (__s.fst, __s.snd.push fnArg))
-          | .Copy op =>
-            if hasMove = true then
-              match op.op with
-              | .immediate _ =>
-                pure (ForInStep.yield (__s.fst, __s.snd.push fnArg))
-              | .indirect _ =>
-                if (!op.layout.layout.isSized) = true then
-                  EStateM.bind
-                    (miriCleanupMirror calls c __s.fst
-                      (throw (Miri.Interpreter.StepError.unsupported
-                        "unsized indirect copy argument materialization unsupported") :
-                        Miri.Interpreter.CallM (Miri.Interpreter.MachineHooks.State Unit RefUser) Unit))
-                    fun _ =>
-                  EStateM.bind (miriCleanupMirror calls c __s.fst (calls.allocateStack c op.layout)) fun tmpCopy =>
-                  EStateM.bind
-                    (miriCleanupMirror calls c (__s.fst.push tmpCopy.mplace.ptr) (calls.copyToMemory c op tmpCopy))
-                    fun _ =>
-                  pure (ForInStep.yield (__s.fst.push tmpCopy.mplace.ptr,
-                    __s.snd.push (.Copy ⟨.indirect tmpCopy.mplace, tmpCopy.layout⟩)))
-                else
-                  EStateM.bind (miriCleanupMirror calls c __s.fst (calls.allocateStack c op.layout)) fun tmpCopy =>
-                  EStateM.bind
-                    (miriCleanupMirror calls c (__s.fst.push tmpCopy.mplace.ptr) (calls.copyToMemory c op tmpCopy))
-                    fun _ =>
-                  pure (ForInStep.yield (__s.fst.push tmpCopy.mplace.ptr,
-                    __s.snd.push (.Copy ⟨.indirect tmpCopy.mplace, tmpCopy.layout⟩)))
-            else
+  forIn args ((List.toArray [] : Array (Miri.Memory.Pointer (Option Miri.Memory.Provenance))), acc)
+    (fun arg __s =>
+      EStateM.bind
+        (miriCleanupMirror calls c __s.fst
+          (Miri.Interpreter.Call.evalFnCallArgument calls c arg.operand disjoint))
+        fun fnArg =>
+        match fnArg with
+        | .InPlace _ (some { op := .indirect tmpMplace, layout := _ }) =>
+          pure (ForInStep.yield (__s.fst.push tmpMplace.ptr, __s.snd.push fnArg))
+        | .InPlace _ _ =>
+          pure (ForInStep.yield (__s.fst, __s.snd.push fnArg))
+        | .Copy op =>
+          if hasMove = true then
+            match op.op with
+            | .immediate _ =>
               pure (ForInStep.yield (__s.fst, __s.snd.push fnArg))
-      | none =>
-        EStateM.bind
-          (miriCleanupMirror calls c __s.fst
-            (throw (Miri.Interpreter.StepError.invalidProgram "missing source call argument") :
-              Miri.Interpreter.CallM (Miri.Interpreter.MachineHooks.State Unit RefUser) Unit))
-          fun _ =>
-        pure (ForInStep.yield (__s.fst, __s.snd)))
-
-private noncomputable def evalCalleePostMirror
-    {P S C E Other Extern FnABI ArgABI : Type}
-    (calls : Miri.Interpreter.CallHooks P S C E Other Extern FnABI ArgABI) (c : C)
-    (func : Miri.Interpreter.OpTy P)
-    (tempAllocs : Array (Miri.Memory.Pointer (Option P)))
-    (evaluated : Array (Miri.Interpreter.FnArg P)) :
-    Miri.Interpreter.CallM S (Miri.Interpreter.EvaluatedCall P Other Extern FnABI) :=
-  miriCleanupMirror calls c tempAllocs
-    (EStateM.bind (calls.functionSignature c func.layout) fun __x =>
-      match __x with
-      | (inputCount, externAbi) =>
-        EStateM.bind (miriRequireMirror (decide (inputCount ≤ evaluated.size))
-            "call has fewer args than normalized signature") fun _ =>
-          have extra : Array Miri.MIR.TyId := Array.map (fun arg => arg.layout.ty) (evaluated.extract inputCount)
-          EStateM.bind (calls.functionKind func.layout.ty) fun fk =>
-            match fk with
-            | .FnPtr =>
-              EStateM.bind (calls.readPointer c func) fun fnPtr =>
-                EStateM.bind (calls.getPtrFn c fnPtr) fun fnVal =>
-                  EStateM.bind (calls.fnAbiOfFnPtr c func.layout extra) fun abi =>
-                    EStateM.pure ⟨fnVal, evaluated, externAbi, some abi, false, tempAllocs⟩
-            | .FnDef definition args =>
-              EStateM.bind (calls.resolve c definition args) fun fnInstance =>
-                have __do_jp : Option FnABI → Miri.Interpreter.CallM S (Miri.Interpreter.EvaluatedCall P Other Extern FnABI) :=
-                  fun abi =>
-                    EStateM.bind (calls.requiresCallerLocation fnInstance) fun __do_lift =>
-                      EStateM.pure ⟨.Instance fnInstance, evaluated, externAbi, abi, __do_lift, tempAllocs⟩
-                match fnInstance.kind with
-                | .LlvmIntrinsic _ =>
-                  EStateM.bind (EStateM.pure none) __do_jp
-                | .Intrinsic definition =>
-                  EStateM.bind (calls.fnAbiOfInstance c ⟨.Item definition, fnInstance.args⟩ extra) fun __do_lift =>
-                    EStateM.bind (EStateM.pure (some __do_lift)) __do_jp
-                | _ =>
-                  EStateM.bind (calls.fnAbiOfInstance c fnInstance extra) fun __do_lift =>
-                    EStateM.bind (EStateM.pure (some __do_lift)) __do_jp
-            | .invalid => throw (.invalidProgram "invalid callee type"))
+            | .indirect _ =>
+              if (!op.layout.layout.isSized) = true then
+                EStateM.bind
+                  (miriCleanupMirror calls c __s.fst
+                    (throw (Miri.Interpreter.StepError.unsupported
+                      "unsized indirect copy argument materialization unsupported") :
+                      Miri.Interpreter.CallM (Miri.Interpreter.MachineHooks.State Unit RefUser) Unit))
+                  fun _ =>
+                EStateM.bind (miriCleanupMirror calls c __s.fst (calls.allocateStack c op.layout)) fun tmpCopy =>
+                EStateM.bind
+                  (miriCleanupMirror calls c (__s.fst.push tmpCopy.mplace.ptr) (calls.copyToMemory c op tmpCopy))
+                  fun _ =>
+                pure (ForInStep.yield (__s.fst.push tmpCopy.mplace.ptr,
+                  __s.snd.push (.Copy ⟨.indirect tmpCopy.mplace, tmpCopy.layout⟩)))
+              else
+                EStateM.bind (miriCleanupMirror calls c __s.fst (calls.allocateStack c op.layout)) fun tmpCopy =>
+                EStateM.bind
+                  (miriCleanupMirror calls c (__s.fst.push tmpCopy.mplace.ptr) (calls.copyToMemory c op tmpCopy))
+                  fun _ =>
+                pure (ForInStep.yield (__s.fst.push tmpCopy.mplace.ptr,
+                  __s.snd.push (.Copy ⟨.indirect tmpCopy.mplace, tmpCopy.layout⟩)))
+          else
+            pure (ForInStep.yield (__s.fst, __s.snd.push fnArg)))
 
 namespace StmtTermStepInternal
 theorem list_drop_eq_getElem?_cons {α : Type} {xs : List α} {i : Nat} {x : α}
@@ -1341,21 +1300,18 @@ private theorem evalCalleeAndArgs_loop_ref_eq (rp : RefProg) (c : Choice)
     (mem : Miri.Memory.MemoryState Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit)
     (ctrl : Miri.Interpreter.TerminatorMachine.Control Unit) (cm : CallerMemory)
-    (allRargs : List RefOperand) (hasMove : Bool)
+    (hasMove : Bool)
     (h_locs : decodeLocalTys rp.types rbody.locals = some bodyLocals) :
-    ∀ (count idx : Nat) (rargs : List RefOperand) (opnds : List Operand)
+    ∀ (rargs : List RefOperand) (opnds : List Operand)
       (paramTys : List MirTy) (slots : List LocalSlot) (cache : List Bool)
       (acc : Array (Miri.Interpreter.FnArg Miri.Memory.Provenance)),
-      idx + count = allRargs.length →
-      allRargs.drop idx = rargs →
       mapOption (decodeOperand rp.types) rargs = some opnds →
       callArgsMatchBody bodyLocals opnds paramTys = true →
       SlotsMatchTys bodyLocals slots →
       cache.length = bodyLocals.length →
       let st := mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots cache mem ctrl cm
       let calls := Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits
-      let argsArr : Array Miri.MIR.SpannedOperand := ⟨allRargs.map (toMiriSpannedOperand rp.types)⟩
-      let loop := evalCalleeAndArgsLoop calls c argsArr true hasMove (List.range' idx count 1) acc st
+      let loop := evalCalleeAndArgsLoop calls c true hasMove (rargs.map (toMiriSpannedOperand rp.types)) acc st
       match evalCallArgsOpt bodyLocals slots opnds paramTys with
       | .error k =>
         k = .undefined ∧ ∃ err st', loop = .error err st' ∧ stepErrorFaultKind err = some .undefined
@@ -1369,36 +1325,21 @@ private theorem evalCalleeAndArgs_loop_ref_eq (rp : RefProg) (c : Choice)
             .ok (List.toArray [], ⟨acc.toList ++ pairs.map (fun (ty, ov) =>
                 Miri.Interpreter.FnArg.Copy ⟨.immediate (optValToMiriImm ty ov), refLocalLayoutForTy rp.types ty⟩)⟩)
               (mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots' cache' mem ctrl cm)
-  | 0, idx, rargs, opnds, paramTys, slots, cache, acc, h_sum, h_drop, h_dec, h_match, h_inv, h_c_len => by
-    rw [Nat.add_zero] at h_sum
-    have h_ge : allRargs.length ≤ idx := Nat.le_of_eq h_sum.symm
-    have h_nil : rargs = [] := by rw [← h_drop]; exact List.drop_of_length_le h_ge
-    cases h_nil
+  | [], opnds, paramTys, slots, cache, acc, h_dec, h_match, h_inv, h_c_len => by
     cases h_dec
     cases paramTys with
     | cons _ _ => cases h_match
     | nil =>
       refine ⟨cache, rfl, h_c_len, fun _ h => h, h_inv, ?_⟩
-      dsimp only [evalCalleeAndArgsLoop, List.range', evalCallArgsOpt]
+      dsimp only [evalCalleeAndArgsLoop, List.map, evalCallArgsOpt]
       rw [List.forIn_nil (m := Miri.Interpreter.CallM (Miri.Interpreter.MachineHooks.State Unit RefUser))]
       simp [pure, Pure.pure, EStateM.pure]
-  | count + 1, idx, rargs, opnds, paramTys, slots, cache, acc, h_sum, h_drop, h_dec, h_match, h_inv, h_c_len => by
-    have h_lt : idx < allRargs.length := by
-      rw [← h_sum, ← Nat.add_assoc]
-      exact Nat.lt_add_of_pos_right (Nat.succ_pos count)
-    let ⟨ro, h_get_ro⟩ : ∃ ro, allRargs[idx]? = some ro := by
-      cases h : allRargs[idx]? with
-      | none => exact absurd (List.getElem?_eq_none_iff.mp h) (Nat.not_le.mpr h_lt)
-      | some ro => exact ⟨ro, rfl⟩
-    have h_drop_cons : allRargs.drop idx = ro :: allRargs.drop (idx + 1) :=
-      list_drop_eq_getElem?_cons h_get_ro
-    have h_rargs : rargs = ro :: allRargs.drop (idx + 1) := h_drop.symm.trans h_drop_cons
-    cases h_rargs
+  | ro :: restRargs, opnds, paramTys, slots, cache, acc, h_dec, h_match, h_inv, h_c_len => by
     dsimp only [mapOption, optMap2] at h_dec
     cases h_d1 : decodeOperand rp.types ro with
     | none => rw [h_d1] at h_dec; cases h_dec
     | some op =>
-      cases h_d2 : mapOption (decodeOperand rp.types) (allRargs.drop (idx + 1)) with
+      cases h_d2 : mapOption (decodeOperand rp.types) restRargs with
       | none => rw [h_d1, h_d2] at h_dec; cases h_dec
       | some restOpnds =>
         rw [h_d1, h_d2] at h_dec
@@ -1428,17 +1369,11 @@ private theorem evalCalleeAndArgs_loop_ref_eq (rp : RefProg) (c : Choice)
               cases h_lit : evalConstLit c.ty c.lit with
               | error _ => rw [h_lit] at h_c1; cases h_c1.2
               | ok v => exact ⟨h_c1.1, v, rfl⟩
-          have h_arg := evalFnCallArgumentAt_ref_eq rp c ctx rbody blockIdx stmtIdx
-            bodyLocals slots cache mem ctrl cm ro op paramTy idx h_locs h_c_len h_inv h_d1 h_m1
-          have h_arr_get :
-              (⟨allRargs.map (toMiriSpannedOperand rp.types)⟩ : Array Miri.MIR.SpannedOperand)[idx]? =
-                some (toMiriSpannedOperand rp.types ro) := by
-            simp [List.getElem?_map, h_get_ro]
-          dsimp only [evalCalleeAndArgsLoop, List.range']
+          have h_arg := evalFnCallArgument_ref_eq rp c ctx rbody blockIdx stmtIdx
+            bodyLocals slots cache mem ctrl cm ro op paramTy h_locs h_c_len h_inv h_d1 h_m1
+          dsimp only [evalCalleeAndArgsLoop, List.map]
           rw [List.forIn_cons]
-          dsimp only [evalCallArgsOpt, bind, Bind.bind]
-          rw [h_arr_get]
-          dsimp only [toMiriSpannedOperand]
+          dsimp only [evalCallArgsOpt, bind, Bind.bind, toMiriSpannedOperand]
           rw [miriCleanupMirror_empty_fn, eStateM_bind_assoc]
           cases h_opt1 : evalCallArgOpt bodyLocals slots op paramTy with
           | error k =>
@@ -1474,11 +1409,11 @@ private theorem evalCalleeAndArgs_loop_ref_eq (rp : RefProg) (c : Choice)
               have h_c1 : (operandCacheTouch cache op).length = bodyLocals.length := by
                 rw [operandCacheTouch_length, h_c_len]
               have h_ih := evalCalleeAndArgs_loop_ref_eq rp c ctx rbody blockIdx stmtIdx bodyLocals mem ctrl cm
-                allRargs hasMove h_locs count (idx + 1) (allRargs.drop (idx + 1)) restOpnds restParams
+                hasMove h_locs restRargs restOpnds restParams
                 slots₁ (operandCacheTouch cache op)
                 (acc.push (Miri.Interpreter.FnArg.Copy
                   ⟨.immediate (optValToMiriImm paramTy optVal), refLocalLayoutForTy rp.types paramTy⟩))
-                (by rw [Nat.add_assoc, Nat.add_comm 1 count, ← Nat.add_assoc]; exact h_sum) rfl h_d2 h_match.2 h_inv₁ h_c1
+                h_d2 h_match.2 h_inv₁ h_c1
               cases h_opt2 : evalCallArgsOpt bodyLocals slots₁ restOpnds restParams with
               | error k =>
                 rw [h_opt2] at h_ih
@@ -1492,8 +1427,7 @@ private theorem evalCalleeAndArgs_loop_ref_eq (rp : RefProg) (c : Choice)
                   · intro k hk
                     exact h_c'_pres k (operandCacheTouch_preserves_true op hk)
                   · change evalCalleeAndArgsLoop (Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits) c
-                        (⟨allRargs.map (toMiriSpannedOperand rp.types)⟩ : Array Miri.MIR.SpannedOperand)
-                        true hasMove (List.range' (idx + 1) count 1)
+                        true hasMove (restRargs.map (toMiriSpannedOperand rp.types))
                         (acc.push (Miri.Interpreter.FnArg.Copy
                           ⟨.immediate (optValToMiriImm paramTy optVal), refLocalLayoutForTy rp.types paramTy⟩))
                         (mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots₁
@@ -1536,7 +1470,7 @@ theorem evalCalleeAndArgs_ref_eq (rp : RefProg) (c : Choice)
     let st := mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots cache mem ctrl cm
     let calls := Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits
     let funcOp : Miri.MIR.Operand :=
-      .Constant { span := { id := 0 }, userType := none, value := .Val .ZeroSized (fnTyBase rp.types + calleeFnTag) }
+      .Constant { span := { id := 1 }, userType := none, value := .Val .ZeroSized (fnTyBase rp.types + calleeFnTag) }
     let miriArgs : Array Miri.MIR.SpannedOperand := ⟨rargs.map (toMiriSpannedOperand rp.types)⟩
     let paramTys := List.take calleeRbody.argumentCount (List.drop 1 calleeLocalTys)
     match evalCallArgsOpt bodyLocals slots opnds paramTys with
@@ -1554,7 +1488,7 @@ theorem evalCalleeAndArgs_ref_eq (rp : RefProg) (c : Choice)
         SlotsMatchTys bodyLocals slots' ∧
         Miri.Interpreter.Call.evalCalleeAndArgs calls c funcOp miriArgs (toMiriPlace rdst) st =
           .ok {
-            callee := .Instance { kind := .Item calleeFnTag, args := List.toArray [] }
+            callee := .Instance calleeFnTag
             args := ⟨pairs.map (fun (ty, ov) =>
               Miri.Interpreter.FnArg.Copy ⟨.immediate (optValToMiriImm ty ov), refLocalLayoutForTy rp.types ty⟩)⟩
             callerAbi := ()
@@ -1585,103 +1519,75 @@ theorem evalCalleeAndArgs_ref_eq (rp : RefProg) (c : Choice)
   have h_rargs_len : rargs.length = calleeRbody.argumentCount := by
     have h1 : rargs.length = opnds.length := mapOption_length h_dec_args
     exact h1.trans h_argc
-  let hasMove := calls.deinitMovedPlace &&
-    ((match funcOp with | .Move _ => calls.deinitMovedPlace | _ => false) ||
-      miriArgs.any fun a => match a.operand with | .Move _ => true | _ => false)
+  let hasMove := false || miriArgs.any fun a => match a.operand with | .Move _ => true | _ => false
   have h_ite_false :
       ∀ {α : Type} {b : Bool} (_hb : b = false) (t e : α),
         (if b = true then t else e) = e := fun hb _t e => by rw [hb]; rfl
   have h_ite_true :
       ∀ {α : Type} {b : Bool} (_hb : b = true) (t e : α),
         (if b = true then t else e) = t := fun hb t _e => by rw [hb]; rfl
+  have h_ite_cases :
+      ∀ {α β : Type} {b : Bool} {t e : β → α} {s : β} {r : α},
+        (b = true → t s = r) → (b = false → e s = r) →
+          (if b = true then t else e) s = r := by
+    intro α β b t e s r ht he
+    cases b with
+    | true => exact ht rfl
+    | false => exact he rfl
+  have h_deinit_true : calls.deinitMovedPlace = true := rfl
   have h_eval_steps :
       Miri.Interpreter.Call.evalCalleeAndArgs calls c funcOp miriArgs (toMiriPlace rdst) st =
         EStateM.bind
-          (evalCalleeAndArgsLoop calls c miriArgs true hasMove (List.range' 0 rargs.length 1) (List.toArray []))
-          (fun p => evalCalleePostMirror calls c
+          (evalCalleeAndArgsLoop calls c true hasMove (rargs.map (toMiriSpannedOperand rp.types)) (List.toArray []))
+          (fun p => Miri.Interpreter.Call.finishEvalCallee calls c
             { op := .immediate .uninit, layout := { ty := fnTyBase rp.types + calleeFnTag, layout := refUnitLayoutData } }
-            p.fst p.snd) st := by
-    have h_gen : ∀ (mv : Bool), hasMove = mv →
-        Miri.Interpreter.Call.evalCalleeAndArgs calls c funcOp miriArgs (toMiriPlace rdst) st =
-          EStateM.bind
-            (evalCalleeAndArgsLoop calls c miriArgs true mv (List.range' 0 rargs.length 1) (List.toArray []))
-            (fun p => evalCalleePostMirror calls c
-              { op := .immediate .uninit, layout := { ty := fnTyBase rp.types + calleeFnTag, layout := refUnitLayoutData } }
-              p.fst p.snd) st := by
-      intro mv h_mv_eq
-      dsimp only [hasMove] at h_mv_eq
-      dsimp only [Miri.Interpreter.Call.evalCalleeAndArgs, bind, Bind.bind]
-      change EStateM.bind (calls.evalOperandAt c (.instruction "function") funcOp) _ st = _
-      rw [eStateM_bind_ok h_fn_op]
-      dsimp only
-      cases mv with
-      | false =>
-        change (EStateM.bind (EStateM.pure ()) (fun _ =>
-          if (calls.deinitMovedPlace &&
-            ((match funcOp with | .Move _ => calls.deinitMovedPlace | _ => false) ||
-              miriArgs.any fun a => match a.operand with | .Move _ => true | _ => false)) = true
-          then _ else _) st) = _
-        rw [h_mv_eq]
-        rw [ite_false_eq]
-        rw [h_md]
-        rw [eStateM_bind_pure]
-        rw [Std.Legacy.Range.forIn_eq_forIn_range']
-        dsimp only [Std.Legacy.Range.start, Std.Legacy.Range.size, Std.Legacy.Range.step]
-        have h_sz : miriArgs.size = rargs.length := by simp [miriArgs]
-        rw [h_sz, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one]
-        apply congrFun (congr (congrArg EStateM.bind _) (by rfl))
-        dsimp only [evalCalleeAndArgsLoop]
-        apply forIn_congr_body
-        intro index __s
-        cases miriArgs[index]? with
-        | none => rfl
-        | some arg =>
-          exact congr (congrArg EStateM.bind rfl) (funext fun fnArg => by
-            cases fnArg with
-            | InPlace _ snap =>
-              cases snap with
-              | none => rfl
-              | some op => cases op with | mk o l => cases o <;> rfl
-            | Copy op =>
-              dsimp only
-              exact (h_ite_false (by rw [← h_sz]; exact h_mv_eq) _ _).trans rfl)
-      | true =>
-        change (EStateM.bind (EStateM.pure ()) (fun _ =>
-          if (calls.deinitMovedPlace &&
-            ((match funcOp with | .Move _ => calls.deinitMovedPlace | _ => false) ||
-              miriArgs.any fun a => match a.operand with | .Move _ => true | _ => false)) = true
-          then _ else _) st) = _
-        rw [h_mv_eq]
-        rw [ite_true_eq]
-        rw [h_md]
-        rw [eStateM_bind_pure]
-        rw [Std.Legacy.Range.forIn_eq_forIn_range']
-        dsimp only [Std.Legacy.Range.start, Std.Legacy.Range.size, Std.Legacy.Range.step]
-        have h_sz : miriArgs.size = rargs.length := by simp [miriArgs]
-        rw [h_sz, Nat.sub_zero, Nat.add_sub_cancel, Nat.div_one]
-        apply congrFun (congr (congrArg EStateM.bind _) (by rfl))
-        dsimp only [evalCalleeAndArgsLoop]
-        apply forIn_congr_body
-        intro index __s
-        cases miriArgs[index]? with
-        | none => rfl
-        | some arg =>
-          exact congr (congrArg EStateM.bind rfl) (funext fun fnArg => by
-            cases fnArg with
-            | InPlace _ snap =>
-              cases snap with
-              | none => rfl
-              | some op => cases op with | mk o l => cases o <;> rfl
-            | Copy op =>
-              dsimp only
-              apply (h_ite_true (by rw [← h_sz]; exact h_mv_eq) _ _).trans
-              cases op.op
-              · rfl
-              · cases (!op.layout.layout.isSized) <;> rfl)
-    exact h_gen hasMove rfl
+            p.snd p.fst) st := by
+    dsimp only [Miri.Interpreter.Call.evalCalleeAndArgs, bind, Bind.bind]
+    rw [h_deinit_true, show ((!true) = false) from rfl, ite_false_eq]
+    change EStateM.bind (calls.evalOperand c funcOp) _ st = _
+    rw [eStateM_bind_ok h_fn_op]
+    dsimp only [funcOp]
+    refine h_ite_cases (fun h_c => ?_) (fun h_cf => ?_)
+    · have h_hm : hasMove = true :=
+        (congrArg (Bool.or false) (congrArg (Array.any miriArgs)
+          (funext fun a => by cases a.operand <;> rfl))).trans h_c
+      rw [h_c, h_hm, h_md, ← Array.forIn_toList]
+      apply congrFun (congr (congrArg EStateM.bind _) (by rfl))
+      dsimp only [evalCalleeAndArgsLoop]
+      apply forIn_congr_body
+      intro arg __s
+      exact congr (congrArg EStateM.bind rfl) (funext fun fnArg => by
+        cases fnArg with
+        | InPlace _ snap =>
+          cases snap with
+          | none => rfl
+          | some op => cases op with | mk o l => cases o <;> rfl
+        | Copy op =>
+          dsimp only
+          rw [ite_true_eq]
+          cases op.op
+          · rfl
+          · cases (!op.layout.layout.isSized) <;> rfl)
+    · have h_hm : hasMove = false :=
+        (congrArg (Bool.or false) (congrArg (Array.any miriArgs)
+          (funext fun a => by cases a.operand <;> rfl))).trans h_cf
+      rw [h_cf, h_hm, h_md, ← Array.forIn_toList]
+      apply congrFun (congr (congrArg EStateM.bind _) (by rfl))
+      dsimp only [evalCalleeAndArgsLoop]
+      apply forIn_congr_body
+      intro arg __s
+      exact congr (congrArg EStateM.bind rfl) (funext fun fnArg => by
+        cases fnArg with
+        | InPlace _ snap =>
+          cases snap with
+          | none => rfl
+          | some op => cases op with | mk o l => cases o <;> rfl
+        | Copy op =>
+          dsimp only
+          rw [ite_false_eq, ite_false_eq])
   have h_loop := evalCalleeAndArgs_loop_ref_eq rp c ctx rbody blockIdx stmtIdx bodyLocals mem ctrl cm
-    rargs hasMove h_locs rargs.length 0 rargs opnds paramTys slots cache (List.toArray [])
-    (Nat.zero_add _) rfl h_dec_args h_match h_inv h_c_len
+    hasMove h_locs rargs opnds paramTys slots cache (List.toArray [])
+    h_dec_args h_match h_inv h_c_len
   cases h_eval : evalCallArgsOpt bodyLocals slots opnds paramTys with
   | error k =>
     rw [h_eval] at h_loop
@@ -1697,13 +1603,13 @@ theorem evalCalleeAndArgs_ref_eq (rp : RefProg) (c : Choice)
       dsimp only
       refine ⟨cache', calleeAbi, h_abi_ok, h_c'_eq, h_c'_len, h_c'_pres, h_inv', ?_⟩
       let st' := mkGenSimState rp ctx rbody blockIdx stmtIdx bodyLocals slots' cache' mem ctrl cm
-      change evalCalleePostMirror calls c _ (List.toArray [])
+      change Miri.Interpreter.Call.finishEvalCallee calls c _
         ⟨pairs.map (fun (ty, ov) =>
           Miri.Interpreter.FnArg.Copy ⟨.immediate (optValToMiriImm ty ov), refLocalLayoutForTy rp.types ty⟩)⟩
-        st' = _
-      dsimp only [evalCalleePostMirror]
-      rw [miriCleanupMirror_empty]
-      dsimp only [bind, Bind.bind, pure, Pure.pure, miriRequireMirror]
+        (List.toArray []) st' = _
+      dsimp only [Miri.Interpreter.Call.finishEvalCallee]
+      rw [Miri.Interpreter.Call.cleanupTempArgsOnError_empty calls c (List.toArray []) rfl]
+      dsimp only [bind, Bind.bind, pure, Pure.pure]
       have h_blt_fn : Nat.blt (fnTyBase rp.types + calleeFnTag) (fnTyBase rp.types) = false := by
         cases h_b : Nat.blt (fnTyBase rp.types + calleeFnTag) (fnTyBase rp.types) with
         | false => rfl
@@ -1726,7 +1632,7 @@ theorem evalCalleeAndArgs_ref_eq (rp : RefProg) (c : Choice)
               Miri.Interpreter.FnArg.Copy ⟨.immediate (optValToMiriImm ty ov), refLocalLayoutForTy rp.types ty⟩)⟩ :
               Array (Miri.Interpreter.FnArg Miri.Memory.Provenance)).size) = true := by
         rw [h_ev_sz]; exact decide_eq_true (Nat.le_refl _)
-      rw [h_req, ite_true_eq]
+      rw [Miri.Interpreter.Call.require_eq, h_req, ite_true_eq]
       dsimp only [pure, Pure.pure]
       rw [eStateM_bind_pure]
       have h_fk : calls.functionKind (fnTyBase rp.types + calleeFnTag) st' = .ok (.FnDef calleeFnTag (List.toArray [])) st' := by
@@ -1736,34 +1642,39 @@ theorem evalCalleeAndArgs_ref_eq (rp : RefProg) (c : Choice)
         rfl
       rw [eStateM_bind_ok h_fk]
       dsimp only
-      have h_res : calls.resolve c calleeFnTag (List.toArray []) st' = .ok { kind := .Item calleeFnTag, args := List.toArray [] } st' := by
+      have h_res : calls.resolve c calleeFnTag (List.toArray []) st' = .ok calleeFnTag st' := by
         rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
-        rw [callHooks_resolve_eq rp c calleeFnTag (List.toArray []) st']
-        rfl
+        exact callHooks_resolve_eq rp c calleeFnTag (List.toArray []) st'
       rw [eStateM_bind_ok h_res]
+      have h_ik : calls.instanceKind calleeFnTag st' = .ok (.Item calleeFnTag) st' := by
+        rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
+        exact callHooks_instanceKind_eq rp calleeFnTag st'
+      rw [eStateM_bind_ok h_ik]
       dsimp only
       have h_ext_empty :
           Array.map (fun (arg : Miri.Interpreter.FnArg Miri.Memory.Provenance) => arg.layout.ty)
             ((⟨pairs.map (fun (ty, ov) =>
                 Miri.Interpreter.FnArg.Copy ⟨.immediate (optValToMiriImm ty ov), refLocalLayoutForTy rp.types ty⟩)⟩ :
-                Array (Miri.Interpreter.FnArg Miri.Memory.Provenance)).extract calleeRbody.argumentCount) = List.toArray [] := by
+                Array (Miri.Interpreter.FnArg Miri.Memory.Provenance)).extract calleeRbody.argumentCount
+              (⟨pairs.map (fun (ty, ov) =>
+                Miri.Interpreter.FnArg.Copy ⟨.immediate (optValToMiriImm ty ov), refLocalLayoutForTy rp.types ty⟩)⟩ :
+                Array (Miri.Interpreter.FnArg Miri.Memory.Provenance)).size) = List.toArray [] := by
         apply Array.ext_getElem?
         simp [h_ev_sz]
       rw [h_ext_empty]
       have h_fabi :
-          calls.fnAbiOfInstance c { kind := .Item calleeFnTag, args := List.toArray [] } (List.toArray []) st' = .ok calleeAbi st' := by
+          calls.fnAbiOfInstance c calleeFnTag (List.toArray []) st' = .ok calleeAbi st' := by
         rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
         rw [callHooks_fnAbiOfInstance_eq]
         rw [show ((!(List.toArray [] : Array Miri.MIR.TyId).isEmpty) = false) from rfl, ite_false_eq]
-        dsimp only
         rw [h_callee]
         dsimp only
         rw [h_abi_ok]
       rw [eStateM_bind_ok h_fabi]
       rw [eStateM_bind_pure]
-      have h_rcl : calls.requiresCallerLocation { kind := .Item calleeFnTag, args := List.toArray [] } st' = .ok false st' := by
+      have h_rcl : calls.requiresCallerLocation calleeFnTag st' = .ok false st' := by
         rw [show calls = Miri.Interpreter.ExecutionMachine.callHooks (refExecCfg rp) refLimits from rfl]
-        exact callHooks_requiresCallerLocation_eq rp { kind := .Item calleeFnTag, args := List.toArray [] } st'
+        exact callHooks_requiresCallerLocation_eq rp calleeFnTag st'
       rw [eStateM_bind_ok h_rcl]
       rfl
 end StmtTermStepInternal

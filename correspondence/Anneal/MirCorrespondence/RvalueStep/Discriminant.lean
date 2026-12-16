@@ -202,7 +202,8 @@ theorem discrHooks_readDiscriminant_scalar_ok (rp : RefProg)
     have h := discrHooks_variantForDiscriminant_enumLike rp c (BitVec.ofNat 128 disc) st h_el
     rw [refFindDiscrVariant?_eq, findDiscrVariant?_of_enumAdmitted h_adm h_get_d] at h
     exact h
-  dsimp only [Miri.Interpreter.Discriminant.readDiscriminant, bind, Bind.bind]
+  dsimp only [Miri.Interpreter.Discriminant.readDiscriminant,
+    Miri.Interpreter.Discriminant.readTag, bind, Bind.bind]
   change (EStateM.bind (dh.discriminantLayout c (tyIdFor rp.types ty)) _ st) = _
   rw [eStateM_bind_ok h_dl]
   rw [h_vars]
@@ -317,7 +318,8 @@ theorem discrHooks_readDiscriminant_scalar_uninit_ub (rp : RefProg)
     dsimp only [refEnumLayoutData]
     rw [h_tr]
   refine ⟨msg, ?_⟩
-  dsimp only [Miri.Interpreter.Discriminant.readDiscriminant, bind, Bind.bind]
+  dsimp only [Miri.Interpreter.Discriminant.readDiscriminant,
+    Miri.Interpreter.Discriminant.readTag, bind, Bind.bind]
   change (EStateM.bind (dh.discriminantLayout c (tyIdFor rp.types ty)) _ st) = _
   rw [eStateM_bind_ok h_dl]
   rw [h_vars]

@@ -59,8 +59,8 @@ def allocationForKind (h : Hooks U C Host Payload) (allocationKind : MiriMemoryK
     M U (ReallocationDriver.Hooks MiriMemoryKind U Payload) := do
   let context ← get
   let config := h.allocation.allocation
-  let tail := fun id size align => do
-    config.allocationTail id size align
+  let spanTail := fun id size align => do
+    config.allocationSpan id size align
     if allocationKind.shouldSaveAllocationSpan then
       let machine ← get
       let span ← match AllocationDriver.currentUserRelevantSpan h.allocation.driver.spans {context with machine} with
@@ -68,7 +68,7 @@ def allocationForKind (h : Hooks U C Host Payload) (allocationKind : MiriMemoryK
         | .error error state => set state.machine; throw error
       modify fun machine => {machine with allocationSpans :=
         (machine.allocationSpans.filter fun entry => entry.1 != id).push (id,span,none)}
-  return {h.allocation with allocation := {config with allocationTail := tail}, driver := driver h}
+  return {h.allocation with allocation := {config with allocationSpan := spanTail}, driver := driver h}
 
 def writeScalar (h : Hooks U C Host Payload) (choice : C) (value : Scalar Provenance)
     (dest : MPlaceTy Provenance) : M U Unit :=
@@ -134,7 +134,7 @@ def errnoRootPlaces (h : Hooks U C Host Payload) (state : State U) :
   let mut roots := #[]
   for thread in state.machine.threads.threads do
     if let some token := thread.lastErrorLocation then
-      let entries := (h.errnoPlaces state.machine.user.payload).filter (fun entry => entry.1.value.toNat == token)
+      let entries := (h.errnoPlaces state.machine.user.payload).filter (fun entry => entry.1.value == token)
       let some (_,place) := entries[0]? | throw (.invalidProgram "errno root token has no typed pointer")
       unless entries.size == 1 && place.layout == h.u32Layout do throw (.invalidProgram "errno root metadata mismatch")
       roots := roots.push place
@@ -148,7 +148,7 @@ def errorHooks (h : Hooks U C Host Payload) (choice : C) (choices : Choices) : I
       let state ← get
       let some thread := state.machine.threads.activeThread? | throw (.invalidProgram "errno active thread missing")
       let some token := thread.lastErrorLocation | return none
-      let entries := (h.errnoPlaces state.machine.user.payload).filter (fun entry => entry.1.value.toNat == token)
+      let entries := (h.errnoPlaces state.machine.user.payload).filter (fun entry => entry.1.value == token)
       let some (_,place) := entries[0]? | throw (.invalidProgram "errno token has no typed pointer")
       unless entries.size == 1 && place.layout == h.u32Layout do throw (.invalidProgram "errno pointer metadata mismatch")
       return some place
@@ -160,7 +160,7 @@ def errorHooks (h : Hooks U C Host Payload) (choice : C) (choices : Choices) : I
       let state ← get
       let manager := state.machine.threads
       let some thread := manager.activeThread? | throw (.invalidProgram "errno active thread missing")
-      let thread := {thread with lastErrorLocation := some id.value.toNat}
+      let thread := {thread with lastErrorLocation := some id.value}
       let payload := h.putErrnoPlaces state.machine.user.payload
         (((h.errnoPlaces state.machine.user.payload).filter fun entry => entry.1 != id).push (id,place))
       set {state with machine := {state.machine with

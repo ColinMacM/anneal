@@ -38,28 +38,41 @@ def retPtr : Miri.Memory.Pointer (Option Miri.Memory.Provenance) :=
 def retMemPlace : Miri.Interpreter.MemPlace Miri.Memory.Provenance :=
   ⟨retPtr, .none, none⟩
 
+abbrev singletonLive
+    (entry : Miri.Memory.LocalAllocation Miri.Memory.Provenance
+      Miri.TreeBorrows.BorrowTree Unit) :
+    Std.ExtTreeMap Miri.Memory.AllocId
+      (Miri.Memory.LocalAllocation Miri.Memory.Provenance
+        Miri.TreeBorrows.BorrowTree Unit) :=
+  (Std.ExtTreeMap.empty : Std.ExtTreeMap _ _ _).insert retAllocId entry
+
 theorem singleton_live_find
     (entry : Miri.Memory.LocalAllocation Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit) :
-    ((Array.mk [(retAllocId, entry)])).find? (fun row => row.1 == retAllocId) =
-      some (retAllocId, entry) := rfl
+    (singletonLive entry)[retAllocId]? = some entry := by
+  simp [singletonLive]
 
 theorem singleton_live_filter_push
     (entry1 entry2 : Miri.Memory.LocalAllocation Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit) :
-    (((Array.mk [(retAllocId, entry1)])).filter (fun row => row.1 != retAllocId)).push
-        (retAllocId, entry2) =
-      (Array.mk [(retAllocId, entry2)]) := rfl
+    (singletonLive entry1).insert retAllocId entry2 =
+      singletonLive entry2 := by
+  apply Std.ExtTreeMap.ext_getElem?
+  intro key
+  dsimp only [singletonLive]
+  rw [Std.ExtTreeMap.getElem?_insert, Std.ExtTreeMap.getElem?_insert,
+    Std.ExtTreeMap.getElem?_insert]
+  cases h_c : compare retAllocId key <;> simp
 
 theorem singleton_setLiveAllocation
     (mem1 : Miri.Memory.MemoryState Miri.Memory.Provenance
       Miri.TreeBorrows.BorrowTree Unit)
     (alloc1 alloc2 : Allocation Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree) :
-    ({ mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc1⟩)]) } :
+    ({ mem1 with live := singletonLive ⟨.stack, alloc1⟩ } :
         Miri.Memory.MemoryState Miri.Memory.Provenance
           Miri.TreeBorrows.BorrowTree Unit).setLiveAllocation
         retAllocId alloc2 =
-      .ok { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc2⟩)]) } := by
+      .ok { mem1 with live := singletonLive ⟨.stack, alloc2⟩ } := by
   rw [Miri.Memory.MemoryState.setLiveAllocation_of_find _ retAllocId
     ⟨.stack, alloc1⟩ alloc2 (singleton_live_find _)]
   rw [singleton_live_filter_push]
@@ -163,7 +176,7 @@ private theorem getPtrAllocMut_retPlace_nonGhost (w : IntWidth)
     (h_extra : alloc.extra =
       Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one (toMiriSize w))
     (h_dr : machine.dataRace = none) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
     Miri.Memory.AllocationAccess.getPtrAllocMut mem ⟨machine, none⟩
         ⟨Size.ofBytes 8⟩ retPtr (toMiriSize w) false none
         refAccessConfig.globalHooks
@@ -180,9 +193,9 @@ private theorem getPtrAllocMut_retPlace_nonGhost (w : IntWidth)
     exact Miri.Interpreter.PlaceMachine.resolvePointer_ok refAccessConfig mem
       machine retPtr (toMiriSize w).bytes.toNat
       (.ok ⟨retAllocId, Size.ZERO, .concrete Miri.Memory.BorTag.one⟩) rfl
-  have h_live : mem.live.find? (fun row => row.1 == retAllocId) =
-      some (retAllocId, (⟨.stack, alloc⟩ :
-        Miri.Memory.LocalAllocation Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit)) :=
+  have h_live : mem.live[retAllocId]? =
+      some (⟨.stack, alloc⟩ :
+        Miri.Memory.LocalAllocation Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit) :=
     singleton_live_find _
   have h_sync : refAccessConfig.globalHooks.synchronizeMemory mem ⟨machine, none⟩ =
       ⟨machine, none⟩ := rfl
@@ -200,11 +213,6 @@ private theorem getPtrAllocMut_retPlace_nonGhost (w : IntWidth)
     exact Miri.Interpreter.PlaceMachine.memoryAccess_fresh_write
       refAccessConfig machine retAllocId Miri.Memory.BorTag.one
       (toMiriSize w) h_dr rfl rfl rfl
-  have h_last : (mem.live.filter (fun row => row.1 != retAllocId)).push
-      (retAllocId, (⟨.stack, alloc⟩ :
-        Miri.Memory.LocalAllocation Miri.Memory.Provenance Miri.TreeBorrows.BorrowTree Unit)) =
-      mem.live :=
-    singleton_live_filter_push _ _
   have h_res := Miri.Memory.AllocationAccess.live_mut_of_edges mem ⟨machine, none⟩
     ⟨Size.ofBytes 8⟩ retPtr (toMiriSize w) none refAccessConfig.globalHooks
     (Miri.Interpreter.PlaceMachine.accessHooks refAccessConfig)
@@ -219,7 +227,6 @@ private theorem getPtrAllocMut_retPlace_nonGhost (w : IntWidth)
     h_bounds
     h_before
     h_write
-    h_last
   exact h_res
 
 private theorem getPtrAlloc_retPlace_ghost_gen (w : IntWidth) (signedSize : Int)
@@ -235,7 +242,7 @@ private theorem getPtrAlloc_retPlace_ghost_gen (w : IntWidth) (signedSize : Int)
     (h_nz : (signedSize != 0) = true)
     (h_bounds : Miri.Memory.checkedBounds ⟨Size.ofBytes 8⟩ retAllocId
       (toMiriSize w) Size.ZERO signedSize .memoryAccess = .ok ()) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
     Miri.Memory.AllocationAccess.getPtrAlloc mem ⟨machine, none⟩
         ⟨Size.ofBytes 8⟩ retPtr (toMiriSize w) true none
         cfg.globalHooks
@@ -258,18 +265,13 @@ private theorem getPtrAlloc_retPlace_ghost_gen (w : IntWidth) (signedSize : Int)
     dsimp only [Miri.Interpreter.PlaceMachine.accessHooks]
     rw [h_res]
     rfl
-  dsimp only [Miri.Memory.AllocationAccess.getPtrAlloc]
-  change (match Miri.Memory.sizeAsI64 (toMiriSize w) with
-    | Except.ok _ => _ | Except.error _ => _) = _
+  unfold Miri.Memory.AllocationAccess.getPtrAlloc
+    Miri.Memory.AllocationAccess.getPtrAllocation
+    Miri.Memory.AllocationAccess.preparePtrAllocation
   rw [h_sa]
-  change (if (signedSize != 0) = true then _ else _) = _
-  rw [h_nz, mem_ite_true_eq]
-  dsimp only [pure, Pure.pure, bind, Bind.bind]
-  rw [h_rp]
-  dsimp only [pure, Pure.pure, bind, Bind.bind]
-  rw [mem_ite_false_eq, h_raw]
-  dsimp only [pure, Pure.pure, bind, Bind.bind]
-  rw [h_sz, h_bounds]
+  dsimp only [Id.run, pure, Pure.pure, bind, Bind.bind]
+  rw [h_nz]
+  simp only [ite_true, h_rp, Bool.false_eq_true, ite_false, h_raw, h_sz, h_bounds]
   rfl
 
 private theorem getPtrAlloc_retPlace_ghost (w : IntWidth)
@@ -281,7 +283,7 @@ private theorem getPtrAlloc_retPlace_ghost (w : IntWidth)
     (h_res : cfg.resolvePointer = refResolvePointer)
     (h_gh : cfg.globalHooks = refGlobalAllocationHooks)
     (h_sz : alloc.byteSize = toMiriSize w) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
     Miri.Memory.AllocationAccess.getPtrAlloc mem ⟨machine, none⟩
         ⟨Size.ofBytes 8⟩ retPtr (toMiriSize w) true none
         cfg.globalHooks
@@ -304,7 +306,7 @@ private theorem getPtrAllocMut_retPlace_ghost_gen (w : IntWidth) (signedSize : I
     (h_nz : (signedSize != 0) = true)
     (h_bounds : Miri.Memory.checkedBounds ⟨Size.ofBytes 8⟩ retAllocId
       (toMiriSize w) Size.ZERO signedSize .memoryAccess = .ok ()) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
     Miri.Memory.AllocationAccess.getPtrAllocMut mem ⟨machine, none⟩
         ⟨Size.ofBytes 8⟩ retPtr (toMiriSize w) true none
         refAccessConfig.globalHooks
@@ -328,18 +330,13 @@ private theorem getPtrAllocMut_retPlace_ghost_gen (w : IntWidth) (signedSize : I
         .ok (.ok ⟨retAllocId, Size.ZERO, .concrete Miri.Memory.BorTag.one⟩)⟩ :=
     Miri.Interpreter.PlaceMachine.resolvePointer_ok refAccessConfig mem machine
       retPtr _ _ rfl
-  dsimp only [Miri.Memory.AllocationAccess.getPtrAllocMut]
-  change (match Miri.Memory.sizeAsI64 (toMiriSize w) with
-    | Except.ok _ => _ | Except.error _ => _) = _
+  unfold Miri.Memory.AllocationAccess.getPtrAllocMut
+    Miri.Memory.AllocationAccess.getPtrAllocation
+    Miri.Memory.AllocationAccess.preparePtrAllocation
   rw [h_sa]
-  change (if (signedSize != 0) = true then _ else _) = _
-  rw [h_nz, mem_ite_true_eq]
-  dsimp only [pure, Pure.pure, bind, Bind.bind]
-  rw [h_rp]
-  dsimp only [pure, Pure.pure, bind, Bind.bind]
-  rw [mem_ite_true_eq, h_raw]
-  dsimp only [pure, Pure.pure, bind, Bind.bind]
-  rw [h_sz, h_bounds]
+  dsimp only [Id.run, pure, Pure.pure, bind, Bind.bind]
+  rw [h_nz]
+  simp only [ite_true, h_rp, h_raw, h_sz, h_bounds]
   rfl
 
 private theorem getPtrAllocMut_retPlace_ghost (w : IntWidth)
@@ -349,7 +346,7 @@ private theorem getPtrAllocMut_retPlace_ghost (w : IntWidth)
     (machine : Miri.Interpreter.MachineHooks.MachineState Unit RefUser)
     (h_sz : alloc.byteSize = toMiriSize w)
     (h_mut : alloc.mutability = .Mut) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
     Miri.Memory.AllocationAccess.getPtrAllocMut mem ⟨machine, none⟩
         ⟨Size.ofBytes 8⟩ retPtr (toMiriSize w) true none
         refAccessConfig.globalHooks
@@ -525,7 +522,7 @@ private theorem getPlaceAlloc_retPlace_ghost (w : IntWidth)
     (h_uns : memLayout.backendRepr.isUnsized = false)
     (h_lsz : memLayout.size = toMiriSize w)
     (h_sz : alloc.byteSize = toMiriSize w) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
     Miri.Interpreter.getPlaceAlloc mem ⟨machine, none⟩
         ⟨retMemPlace, memLayout⟩ cfg.runtime true cfg.globalKind
         cfg.globalHooks (Miri.Interpreter.PlaceMachine.accessHooks cfg)
@@ -552,7 +549,7 @@ theorem getPlaceAllocMut_retPlace_ghost (w : IntWidth)
     (h_lsz : memLayout.size = toMiriSize w)
     (h_sz : alloc.byteSize = toMiriSize w)
     (h_mut : alloc.mutability = .Mut) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
     Miri.Interpreter.getPlaceAllocMut mem ⟨machine, none⟩
         ⟨retMemPlace, memLayout⟩ refAccessConfig.runtime true none
         refAccessConfig.globalHooks
@@ -585,11 +582,11 @@ theorem writeMemory_retPlace_scalar (w : IntWidth)
       (toMiriSize w) Align.ONE .Uninit
       (fun n _ => some (Array.replicate n.bytes.toNat 0)) = .ok rawAlloc)
     (h_mem : st.machine.memory =
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, rawAlloc.withExtra
-          (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one (toMiriSize w))⟩)]) })
+      { mem1 with live := singletonLive ⟨.stack, rawAlloc.withExtra
+          (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one (toMiriSize w))⟩ })
     (h_dr : st.machine.dataRace = none) :
     ∃ after,
-      let mem' := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      let mem' := { mem1 with live := singletonLive ⟨.stack, after⟩ }
       Miri.Interpreter.PlaceMachine.writeMemory refAccessConfig (fun _ => true)
           (.scalar (.fromScalarInt (miriScalar w bits)))
           ⟨retMemPlace, layout⟩ st =
@@ -622,13 +619,13 @@ theorem writeMemory_retPlace_scalar (w : IntWidth)
     h_rsz h_rmut rfl h_dr
   have h_place_acc :
       Miri.Interpreter.getPlaceAllocMut
-        { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+        { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
         ⟨st.machine, none⟩
         ⟨retMemPlace, localMemoryLayout layout⟩
         refAccessConfig.runtime false none refAccessConfig.globalHooks
         (Miri.Interpreter.PlaceMachine.accessHooks refAccessConfig)
         refAccessConfig.dynamicLayout =
-      ⟨{ mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) },
+      ⟨{ mem1 with live := singletonLive ⟨.stack, alloc⟩ },
         ⟨st.machine, none⟩,
         some ⟨retAllocId, allocRange Size.ZERO (localMemoryLayout layout).size, alloc⟩,
         .ok (some ⟨retAllocId, allocRange Size.ZERO (localMemoryLayout layout).size, alloc⟩)⟩ := by
@@ -645,14 +642,14 @@ theorem writeMemory_retPlace_scalar (w : IntWidth)
         refAccessConfig.globalKind refAccessConfig.globalHooks
         (Miri.Interpreter.PlaceMachine.accessHooks refAccessConfig)
         refAccessConfig.dynamicLayout (fun _ => true) =
-      ⟨{ mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) },
+      ⟨{ mem1 with live := singletonLive ⟨.stack, after⟩ },
         ⟨st.machine, none⟩,
         some ⟨retAllocId, allocRange Size.ZERO (localMemoryLayout layout).size, after⟩,
         .ok ()⟩ := by
     rw [h_mem]
     refine Miri.Interpreter.writeImmediate_scalar_of_access
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
+      { mem1 with live := singletonLive ⟨.stack, after⟩ }
       ⟨st.machine, none⟩
       ⟨retMemPlace, localMemoryLayout layout⟩
       refAccessConfig.runtime none refAccessConfig.globalHooks
@@ -670,7 +667,7 @@ theorem writeMemory_retPlace_scalar (w : IntWidth)
     Miri.Interpreter.PlaceMachine.writeMemory_of_result refAccessConfig
       (fun _ => true) (.scalar (.fromScalarInt (miriScalar w bits)))
       ⟨retMemPlace, layout⟩ st
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, after⟩ }
       _ rfl h_wm_op,
     h_rd, h_cp, h_asz, h_amut, h_aal⟩
 
@@ -706,7 +703,6 @@ theorem writeUninit_of_access_poly {P E K H X : Type}
   rw [sized]
   simp only [Bool.false_eq_true, ite_false]
   rw [actual]
-  dsimp only [Id.run, bind, Bind.bind, pure, Pure.pure]
   change (match (memory.setLiveAllocation ref.allocId
       (match Allocation.writeUninit ref.range runtime.pointerSize ref.allocation with
        | EStateM.Result.ok _ a => a
@@ -730,11 +726,11 @@ theorem writeMemory_retPlace_uninit (w : IntWidth)
       (toMiriSize w) Align.ONE .Uninit
       (fun n _ => some (Array.replicate n.bytes.toNat 0)) = .ok rawAlloc)
     (h_mem : st.machine.memory =
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, rawAlloc.withExtra
-          (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one (toMiriSize w))⟩)]) })
+      { mem1 with live := singletonLive ⟨.stack, rawAlloc.withExtra
+          (Miri.TreeBorrows.BorrowTree.new Miri.Memory.BorTag.one (toMiriSize w))⟩ })
     (h_dr : st.machine.dataRace = none) :
     ∃ after info,
-      let mem' := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      let mem' := { mem1 with live := singletonLive ⟨.stack, after⟩ }
       Miri.Interpreter.PlaceMachine.writeMemory refAccessConfig (fun _ => true)
           .uninit ⟨retMemPlace, layout⟩ st =
         .ok () { st with machine := { st.machine with memory := mem' } } ∧
@@ -759,18 +755,18 @@ theorem writeMemory_retPlace_uninit (w : IntWidth)
     h_rsz h_rmut rfl h_dr
   have h_place_acc :
       Miri.Interpreter.getPlaceAllocMut
-        { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+        { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
         ⟨st.machine, none⟩
         ⟨retMemPlace, localMemoryLayout layout⟩
         refAccessConfig.runtime false none refAccessConfig.globalHooks
         (Miri.Interpreter.PlaceMachine.accessHooks refAccessConfig)
         refAccessConfig.dynamicLayout =
-      ⟨{ mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) },
+      ⟨{ mem1 with live := singletonLive ⟨.stack, alloc⟩ },
         ⟨st.machine, none⟩,
         some ⟨retAllocId, allocRange Size.ZERO (toMiriSize w), alloc⟩,
         .ok (some ⟨retAllocId, allocRange Size.ZERO (toMiriSize w), alloc⟩)⟩ := by
     have h_p := Miri.Interpreter.getPlaceAllocMut_sized_of_access
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
       ⟨st.machine, none⟩
       ⟨retMemPlace, localMemoryLayout layout⟩
       refAccessConfig.runtime (Size.ofBytes 8) none refAccessConfig.globalHooks
@@ -787,14 +783,14 @@ theorem writeMemory_retPlace_uninit (w : IntWidth)
         refAccessConfig.globalKind refAccessConfig.globalHooks
         (Miri.Interpreter.PlaceMachine.accessHooks refAccessConfig)
         refAccessConfig.dynamicLayout (fun _ => true) =
-      ⟨{ mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) },
+      ⟨{ mem1 with live := singletonLive ⟨.stack, after⟩ },
         ⟨st.machine, none⟩,
         some ⟨retAllocId, allocRange Size.ZERO (toMiriSize w), after⟩,
         .ok ()⟩ := by
     rw [h_mem]
     exact writeUninit_of_access_poly
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, alloc⟩)]) }
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, alloc⟩ }
+      { mem1 with live := singletonLive ⟨.stack, after⟩ }
       ⟨st.machine, none⟩ ⟨retMemPlace, localMemoryLayout layout⟩
       refAccessConfig.runtime refAccessConfig.ghostMode
       refAccessConfig.globalKind refAccessConfig.globalHooks
@@ -805,7 +801,7 @@ theorem writeMemory_retPlace_uninit (w : IntWidth)
   exact ⟨after, info,
     Miri.Interpreter.PlaceMachine.writeMemory_of_result refAccessConfig
       (fun _ => true) .uninit ⟨retMemPlace, layout⟩ st
-      { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      { mem1 with live := singletonLive ⟨.stack, after⟩ }
       _ rfl h_wm_op,
     h_rd, h_asz, h_amut, h_aal⟩
 
@@ -818,7 +814,7 @@ theorem readImmediateFromMplaceRaw_retPlace_int_aux
     (machine : Miri.Interpreter.MachineHooks.MachineState Unit RefUser)
     (cfg : Miri.Interpreter.PlaceMachine.AccessConfig Unit RefUser)
     (h_acc :
-      let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+      let mem := { mem1 with live := singletonLive ⟨.stack, after⟩ }
       let layout : Miri.Interpreter.MemoryOperandLayout :=
         ⟨toMiriSize w, al,
           .Scalar (.Initialized (value := .Int (toMiriInteger w) s)
@@ -831,7 +827,7 @@ theorem readImmediateFromMplaceRaw_retPlace_int_aux
         ⟨mem, ⟨machine, none⟩,
           some ⟨retAllocId, allocRange Size.ZERO (toMiriSize w), after⟩,
           .ok (some ⟨retAllocId, allocRange Size.ZERO (toMiriSize w), after⟩)⟩) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, after⟩ }
     let layout : Miri.Interpreter.MemoryOperandLayout :=
       ⟨toMiriSize w, al,
         .Scalar (.Initialized (value := .Int (toMiriInteger w) s)
@@ -852,20 +848,21 @@ theorem readImmediateFromMplaceRaw_retPlace_int_aux
           some ⟨retAllocId, allocRange Size.ZERO (toMiriSize w), after⟩,
           .error (.allocation err)⟩ := by
   cases h_rd : after.readScalar RuntimeTargetDataLayout.default.base
-      (allocRange Size.ZERO (toMiriSize w)) false <;>
-    cases w <;> (
-      intro mem layout
-      dsimp only [Miri.Interpreter.readImmediateFromMplaceRaw, Id.run, pure,
-        Pure.pure, bind, Bind.bind, layout, Miri.ABI.BackendRepr.isUnsized]
-      rw [h_acc]
-      simp only [Bool.false_eq_true, ite_false]
-      change Miri.Interpreter.readImmediateFromMplaceRaw.match_3 _
-        (Except.mapError Miri.Interpreter.MemoryOperandError.allocation
-          (after.readScalar RuntimeTargetDataLayout.default.base
-            (allocRange Size.ZERO layout.size) false)) _ _ = _
-      dsimp only [layout]
-      rw [h_rd]
-      rfl)
+      (allocRange Size.ZERO (toMiriSize w)) false <;> (
+    intro mem layout
+    dsimp only [Miri.Interpreter.readImmediateFromMplaceRaw, Id.run, pure,
+      Pure.pure, bind, Bind.bind]
+    rw [h_acc]
+    have h_uns_l : layout.backendRepr.isUnsized = false := rfl
+    rw [h_uns_l]
+    simp only [Bool.false_eq_true, ite_false]
+    rw [Miri.Interpreter.readImmediateAfterAccess_scalar layout
+      RuntimeTargetDataLayout.default _ (.Int (toMiriInteger w) s) vr
+      rfl (by cases w <;> rfl)
+      ⟨retAllocId, allocRange Size.ZERO (toMiriSize w), after⟩
+      (allocRange Size.ZERO (toMiriSize w)) rfl (subrange_self_toMiriSize w)]
+    dsimp only [Except.mapError, Except.map]
+    rw [h_rd])
 
 theorem readImmediateFromMplaceRaw_retPlace_core (types : List MirTy)
     (w : IntWidth) (ty : MirTy)
@@ -881,7 +878,7 @@ theorem readImmediateFromMplaceRaw_retPlace_core (types : List MirTy)
     (h_ty : (ty = .bool ∧ w = .i8) ∨ (∃ s, ty = .int w s) ∨
       (ty = .char ∧ w = .i32))
     (h_sz : after.byteSize = toMiriSize w) :
-    let mem := { mem1 with live := (Array.mk [(retAllocId, ⟨.stack, after⟩)]) }
+    let mem := { mem1 with live := singletonLive ⟨.stack, after⟩ }
     Miri.Interpreter.readImmediateFromMplaceRaw mem ⟨machine, none⟩
         ⟨retMemPlace, localMemoryLayout (refLocalLayoutForTy types ty)⟩
         RuntimeTargetDataLayout.default true none
@@ -923,13 +920,15 @@ theorem readImmediateFromMplaceRaw_retPlace_core (types : List MirTy)
     dsimp only [Miri.Interpreter.readImmediateFromMplaceRaw, Id.run, pure,
       Pure.pure, bind, Bind.bind]
     rw [h_acc]
-    dsimp only [localMemoryLayout, refLocalLayoutForTy, refLayoutDataForTy,
-      refBoolLayoutData, refBaseLayoutData, Miri.ABI.BackendRepr.isUnsized]
+    have h_uns_b : (localMemoryLayout (refLocalLayoutForTy types .bool)).backendRepr.isUnsized = false := rfl
+    rw [h_uns_b]
     simp only [Bool.false_eq_true, ite_false]
-    change Miri.Interpreter.readImmediateFromMplaceRaw.match_3 _
-      (Except.mapError Miri.Interpreter.MemoryOperandError.allocation
-        (after.readScalar RuntimeTargetDataLayout.default.base
-          (allocRange Size.ZERO (toMiriSize .i8)) false)) _ _ = _
+    rw [Miri.Interpreter.readImmediateAfterAccess_scalar
+      (localMemoryLayout (refLocalLayoutForTy types .bool))
+      RuntimeTargetDataLayout.default _ (.Int .I8 false) ⟨0, 1⟩
+      rfl rfl ⟨retAllocId, allocRange Size.ZERO (toMiriSize .i8), after⟩
+      (allocRange Size.ZERO (toMiriSize .i8)) rfl rfl]
+    dsimp only [Except.mapError, Except.map]
     cases after.readScalar RuntimeTargetDataLayout.default.base
         (allocRange Size.ZERO (toMiriSize .i8)) false <;> rfl
   | inr h =>
@@ -967,11 +966,11 @@ theorem clearPlaceProvenance_mem_step {K P E H X S C Extra : Type}
         env.context.accessHooks env.context.dynamicLayout =
       ⟨mem', hooks', some ref, .ok (some ref)⟩)
     (h_st1 : env.putTouched (env.putMemoryHooks st mem' hooks') (some ref) = st1)
-    (entry : Miri.Memory.AllocId × Miri.Memory.LocalAllocation P E K)
-    (h_find : (env.memory st1).live.find? (fun e => e.1 == ref.allocId) = some entry)
+    (entry : Miri.Memory.LocalAllocation P E K)
+    (h_find : (env.memory st1).live[ref.allocId]? = some entry)
     (after : Allocation P E)
     (h_cp : Allocation.clearProvenance ref.range env.context.runtime.pointerSize
-        entry.2.allocation = .ok () after)
+        entry.allocation = .ok () after)
     (mem'' : Miri.Memory.MemoryState P E K)
     (h_set : (env.memory st1).setLiveAllocation ref.allocId after = .ok mem'') :
     Miri.Interpreter.ValidityMemory.clearPlaceProvenance env placeHooks choice
@@ -1005,10 +1004,7 @@ theorem clearPlaceProvenance_mem_step {K P E H X S C Extra : Type}
   rw [h_acc]
   dsimp only [bind, Bind.bind, EStateM.bind, pure, Pure.pure, EStateM.pure]
   rw [h_st1]
-  change ((match
-      (env.memory st1).live.find?
-        (fun (e : Miri.Memory.AllocId × Miri.Memory.LocalAllocation P E K) =>
-          e.1 == ref.allocId) with
+  change ((match (env.memory st1).live[ref.allocId]? with
     | some entry => (fun s => _ : S → EStateM.Result StepError S Unit)
     | _ => (fun s => _ : S → EStateM.Result StepError S Unit)) st1) = _
   rw [h_find]

@@ -229,7 +229,7 @@ end Spec
             "schema_version": 3,
             "claim_kind": "exact_refines",
             "upstream_repository": "https://github.com/proofs-rs/lean-miri.git",
-            "upstream_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a"
+            "upstream_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd"
         })
     } else {
         json!({
@@ -365,7 +365,7 @@ end Spec
             "correspondence_claim_kind": if opts.correspondence_applicable { json!("exact_refines") } else { Value::Null },
             "correspondence_provenance_sha256": corr_sha,
             "upstream_repository": if opts.correspondence_applicable { json!("https://github.com/proofs-rs/lean-miri.git") } else { Value::Null },
-            "upstream_commit": if opts.correspondence_applicable { json!("c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a") } else { Value::Null },
+            "upstream_commit": if opts.correspondence_applicable { json!("dfb4ee6dc73190eb2e9f228e69327d1da77af9bd") } else { Value::Null },
             "scope_kind": "selected_unit",
             "scope_roots": ["<&[u8] as byte_slice::SplitByteSlice>::split_at_unchecked"],
             "scope_instantiations": [],
@@ -2179,7 +2179,7 @@ fn surfaces_cross_checks_and_diffs_all_assurance_and_containment_fields() {
         "schema_version": 3,
         "claim_kind": "exact_refines",
         "upstream_repository": "https://github.com/proofs-rs/lean-miri.git",
-        "upstream_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+        "upstream_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
         "tcb_shims": [],
         "taint_reasons": []
     });
@@ -2282,7 +2282,7 @@ fn surfaces_cross_checks_and_diffs_all_assurance_and_containment_fields() {
             "correspondence_claim_kind": "exact_refines",
             "correspondence_provenance_sha256": base_corr_sha,
             "upstream_repository": "https://github.com/proofs-rs/lean-miri.git",
-            "upstream_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+            "upstream_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
             "scope_kind": "crate",
             "crate_name": "demo",
             "panic": "unwind",
@@ -2310,7 +2310,7 @@ fn surfaces_cross_checks_and_diffs_all_assurance_and_containment_fields() {
         "schema_version": 3,
         "claim_kind": "exact_refines",
         "upstream_repository": "https://github.com/proofs-rs/lean-miri.git",
-        "upstream_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+        "upstream_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
         "tcb_shims": [{
             "id": "corr_shim",
             "kind": "adapter",
@@ -2431,7 +2431,7 @@ fn surfaces_cross_checks_and_diffs_all_assurance_and_containment_fields() {
             "correspondence_claim_kind": "exact_refines",
             "correspondence_provenance_sha256": head_corr_sha,
             "upstream_repository": "https://github.com/proofs-rs/lean-miri.git",
-            "upstream_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+            "upstream_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
             "scope_kind": "crate",
             "crate_name": "demo",
             "panic": "unwind",
@@ -3222,7 +3222,7 @@ fn model_system_relation_ordering_and_trusted_base_config_regressions() {
         "schema_version": 3,
         "claim_kind": "exact_refines",
         "upstream_repository": "https://github.com/proofs-rs/lean-miri.git",
-        "upstream_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+        "upstream_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
         "permitted_axioms": ["Classical.choice"]
     });
     let corr_sha = canonical_obj_sha256(&corr_with_ax);
@@ -3243,7 +3243,7 @@ fn model_system_relation_ordering_and_trusted_base_config_regressions() {
     insp_v["receipt"]["correspondence_inapplicable_reason"] = Value::Null;
     insp_v["receipt"]["correspondence_claim_kind"] = json!("exact_refines");
     insp_v["receipt"]["upstream_repository"] = json!("https://github.com/proofs-rs/lean-miri.git");
-    insp_v["receipt"]["upstream_commit"] = json!("c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a");
+    insp_v["receipt"]["upstream_commit"] = json!("dfb4ee6dc73190eb2e9f228e69327d1da77af9bd");
     insp_v["receipt"]["correspondence_provenance_sha256"] = json!(corr_sha);
     insp_v["receipt"]["correspondence_permitted_axioms"] = json!(["Classical.choice"]);
     let insp2_path = td.path().join("inspect-regressed.json");
@@ -3402,7 +3402,7 @@ fn horizon_stage_qualifiers_overflow_partial_upgrade_and_sorry_scrutiny() {
         "schema_version": 3,
         "claim_kind": "exact_refines",
         "upstream_repository": "https://github.com/proofs-rs/lean-miri.git",
-        "upstream_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+        "upstream_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
         "qualifiers": {
             "choice_total": false,
             "assumed_seams": ["ffi_seam_a"],
@@ -3424,7 +3424,7 @@ fn horizon_stage_qualifiers_overflow_partial_upgrade_and_sorry_scrutiny() {
     insp_v["receipt"]["correspondence_inapplicable_reason"] = Value::Null;
     insp_v["receipt"]["correspondence_claim_kind"] = json!("exact_refines");
     insp_v["receipt"]["upstream_repository"] = json!("https://github.com/proofs-rs/lean-miri.git");
-    insp_v["receipt"]["upstream_commit"] = json!("c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a");
+    insp_v["receipt"]["upstream_commit"] = json!("dfb4ee6dc73190eb2e9f228e69327d1da77af9bd");
     insp_v["receipt"]["correspondence_provenance_sha256"] = json!(corr_sha);
     insp_v["receipt"]["correspondence_qualifiers"] = json!({
         "choice_total": false,
@@ -3861,7 +3861,7 @@ fn horizon_stage_qualifiers_overflow_partial_upgrade_and_sorry_scrutiny() {
         "schema_version": 3,
         "claim_kind": "exact_refines",
         "upstream_repository": "https://github.com/proofs-rs/lean-miri.git",
-        "upstream_commit": "c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a",
+        "upstream_commit": "dfb4ee6dc73190eb2e9f228e69327d1da77af9bd",
         "model_system_relation": strong_rel_json
     });
     let corr_rel_sha = canonical_obj_sha256(&corr_rel_obj);
@@ -3875,7 +3875,7 @@ fn horizon_stage_qualifiers_overflow_partial_upgrade_and_sorry_scrutiny() {
     insp_cr["receipt"]["correspondence_inapplicable_reason"] = Value::Null;
     insp_cr["receipt"]["correspondence_claim_kind"] = json!("exact_refines");
     insp_cr["receipt"]["upstream_repository"] = json!("https://github.com/proofs-rs/lean-miri.git");
-    insp_cr["receipt"]["upstream_commit"] = json!("c92d1d9754c9dd585b6b9d6949ae67e5e4665d6a");
+    insp_cr["receipt"]["upstream_commit"] = json!("dfb4ee6dc73190eb2e9f228e69327d1da77af9bd");
     insp_cr["receipt"]["correspondence_provenance_sha256"] = json!(corr_rel_sha);
     insp_cr["receipt"]["correspondence_model_system_relation"] = strong_rel_json;
     let insp_cr_path = td.path().join("inspect-corr-rel.json");

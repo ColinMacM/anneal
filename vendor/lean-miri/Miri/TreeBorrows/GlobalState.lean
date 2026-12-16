@@ -86,6 +86,7 @@ matches the source's map/set API.
 -/
 structure GlobalState where
   nextPointerTag : BorTag := BorTag.one
+  tagSupplyMode : IdSupplyMode := .u64
   rootPointerTags : Array (AllocId × BorTag) := #[]
   protectedTags : ProtectedTags := {}
   trackedPointerTags : Array BorTag := #[]
@@ -104,11 +105,11 @@ def rootTag? (state : GlobalState) (allocId : AllocId) : Option BorTag :=
   (state.rootPointerTags.find? fun entry => entry.1 == allocId).map Prod.snd
 
 /-- Source `GlobalStateInner::new_ptr`: return the current tag and advance the
-counter with checked `BorTag::succ`. Miri unwraps overflow; this port retains
-it as an explicit error.
+counter with checked `BorTag::succ` (or unbounded succession when `tagSupplyMode`
+is `.unbounded`). Miri unwraps overflow; this port retains it as an explicit error.
 -/
 def newPointerTag (state : GlobalState) : Except GlobalStateError (GlobalState × BorTag) :=
-  match BorTag.succ state.nextPointerTag with
+  match BorTag.next state.tagSupplyMode state.nextPointerTag with
   | none => .error (.pointerTagOverflow state.nextPointerTag)
   | some next => .ok ({ state with nextPointerTag := next }, state.nextPointerTag)
 

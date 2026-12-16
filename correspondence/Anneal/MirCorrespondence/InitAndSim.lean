@@ -2884,7 +2884,7 @@ private theorem evalNonRootReturn_callers_aux {rp : RefProg} {p : Program}
           exact h_c_act_rb0
         exact refResolveCalleeBody_crate rp caller.defId cRbody₀ callerBody.locals
           h_get_rb (decodeBody_inv h_c_bdec).2.1
-    have h_c_fi : rcaller.functionInstance.kind = .Item cFnTag := by
+    have h_c_fi : rcaller.functionInstance = cFnTag := by
       rw [h_c_rf]; rfl
     have h_dst_c : MirSemantics.getElem? cCache dst.localId = some true := by
       let ⟨ls, h_ls, h_is⟩ := h_rc_cached
@@ -2917,7 +2917,6 @@ private theorem evalNonRootReturn_callers_aux {rp : RefProg} {p : Program}
       h_popped_back, h_frdst]
     dsimp only
     rw [h_c_fi]
-    dsimp only
     rw [h_c_res]
     dsimp only
     rw [h_c_loc, h_upd, h_popped_pop, h_popped_sz]
@@ -2943,7 +2942,8 @@ private theorem evalNonRootReturn_callers_aux {rp : RefProg} {p : Program}
     have h_rev_new : newFrames.toList.reverse = rcaller' :: rgrand :: rgrest := by
       dsimp only [newFrames]
       simp [Array.push, List.concat_eq_append]
-    refine ⟨newFrames, some (grest.length + 2 - 1), rfl, newFrames, retTy,
+    refine ⟨newFrames, some (grest.length + 2 - 1),
+      by dsimp only [newFrames, rcaller']; rw [h_c_fi], newFrames, retTy,
       mem, nextRefControlForStep body f ctrl, some (grest.length + 2 - 1),
       h_dec, rfl, h_m_eq.trans h_smem, h_ert, h_rty, h_init,
       refControlValid_nextRefControlForStep h_ctrl,
