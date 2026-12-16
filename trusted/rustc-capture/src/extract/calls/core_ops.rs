@@ -13,6 +13,7 @@ use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::def_id::DefId;
 
 use crate::extract::Result;
+use crate::extract::atomic::raw_ptr_pointee_ty;
 use crate::extract::types::{current_aliasing_mode, ty, ty_in, ty_nested};
 use crate::ir::{self, IntTy, IntWidth};
 
@@ -1296,6 +1297,63 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::PtrSwap {
                 ty: verify_pointee_v2_layout(tcx, typing_env, pt, &path)?,
+            })
+        }
+        // `pub const unsafe fn write_bytes<T>(dst: *mut T, val: u8, count: usize)`
+        // (`library/core/src/ptr/mod.rs:701`) and
+        // `<*mut T>::write_bytes(self, val: u8, count: usize)`
+        // (`library/core/src/ptr/mut_ptr.rs:1432-1438`, which calls the free
+        // function).
+        "core::ptr::write_bytes" | "core::ptr::mut_ptr::<impl *mut T>::write_bytes" => {
+            let pt = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing pointee type in {path}"))?;
+            Ok(ir::CoreCallOp::PtrWriteBytes {
+                ty: verify_pointee_v2_layout(tcx, typing_env, pt, &path)?,
+            })
+        }
+        // `pub const fn cast_mut(self) -> *mut T { self as _ }`
+        // (`library/core/src/ptr/const_ptr.rs:145-147`) and
+        // `pub const fn cast_const(self) -> *const T { self as _ }`
+        // (`library/core/src/ptr/mut_ptr.rs:134-136`).
+        "core::ptr::const_ptr::<impl *const T>::cast_mut"
+        | "core::ptr::mut_ptr::<impl *mut T>::cast_const" => {
+            let pt = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing pointee type in {path}"))?;
+            let pointee = raw_ptr_pointee_ty(tcx, pt, &mut Vec::new())?;
+            if path.ends_with("cast_mut") {
+                Ok(ir::CoreCallOp::PtrCastMut { pointee })
+            } else {
+                Ok(ir::CoreCallOp::PtrCastConst { pointee })
+            }
+        }
+        // `NonNull::<T>::dangling()`
+        // (`library/core/src/ptr/non_null.rs:126-129`) on the `*mut T` model
+        // of `NonNull<T>`, and
+        // `pub const fn dangling_mut<T>() -> *mut T`
+        // (`library/core/src/ptr/mod.rs:963`): both return the
+        // provenance-free address `align_of::<T>()`.
+        "core::ptr::non_null::NonNull::<T>::dangling" | "core::ptr::dangling_mut" => {
+            let pt = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing pointee type in {path}"))?;
+            Ok(ir::CoreCallOp::NonNullDangling {
+                pointee: verify_pointee_v2_layout(tcx, typing_env, pt, &path)?,
+            })
+        }
+        // `pub fn eq<T: PointeeSized>(a: *const T, b: *const T) -> bool { a == b }`
+        // (`library/core/src/ptr/mod.rs:2465-2467`).
+        "core::ptr::eq" => {
+            let pt = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing pointee type in {path}"))?;
+            Ok(ir::CoreCallOp::RawPtrEq {
+                pointee: raw_ptr_pointee_ty(tcx, pt, &mut Vec::new())?,
             })
         }
         "core::cmp::PartialEq::eq" => {

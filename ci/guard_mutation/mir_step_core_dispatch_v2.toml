@@ -1091,3 +1091,65 @@ fixture_module = "StepCoreDispatchRefutations"
 theorem_name = "refute_step_v2_simd_core_call_guards"
 sanity_module = "StepCoreDispatchSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_ptr_eq_distinct_in_bounds"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "ptrAddrEqInMem decides distinct allocations unequal only for strictly in-bounds pointers"
+anchor = """
+          if aa.live && ab.live && Nat.blt p.offsetBytes.toNat aa.bytes.length &&
+              Nat.blt q.offsetBytes.toNat ab.bytes.length then"""
+replacement = """
+          if aa.live && ab.live &&
+              true then"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_ptr_eq_and_dangling_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_ptr_eq_free_nonnull"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "ptrAddrEqInMem fails closed on a provenance-free non-null address against an allocation"
+anchor = """
+    | none, some _ =>
+      if Nat.beq p.offsetBytes.toNat 0 then"""
+replacement = """
+    | none, some _ =>
+      if true then"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_ptr_eq_and_dangling_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_ptr_eq_slice_len"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "rawPtrEq treats slice pointers of different lengths as unequal"
+anchor = """
+        if !Nat.beq lp.toNat lq.toNat then
+          .ok (.bool false)"""
+replacement = """
+        if false then
+          .ok (.bool false)"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_ptr_eq_and_dangling_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_non_null_dangling_align"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "nonNullDangling returns the provenance-free address align_of::<T>()"
+anchor = """
+          .ok (.ptr ⟨none, UInt64.ofNat (Nat.pow 2 lay.alignLog2), .isize⟩)"""
+replacement = """
+          .ok (.ptr ⟨none, 1, .isize⟩)"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_ptr_eq_and_dangling_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false

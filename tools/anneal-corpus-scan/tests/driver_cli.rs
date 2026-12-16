@@ -1846,14 +1846,14 @@ pub fn ok_ptr_null_pair() -> *const PlainPair { core::ptr::null() }
 pub fn ok_ptr_slice_from_raw_u8(p: *const u8, n: usize) -> *const [u8] {
     core::ptr::slice_from_raw_parts(p, n)
 }
+pub unsafe fn ok_ptr_write_bytes_u8(p: *mut u8, n: usize) {
+    unsafe { core::ptr::write_bytes(p, 0, n) }
+}
 
 pub unsafe fn bad_ptr_missing_read_volatile(p: *const u8) -> u8 {
     unsafe { core::ptr::read_volatile(p) }
 }
 pub fn bad_ptr_missing_dangling() -> *const u8 { core::ptr::dangling() }
-pub unsafe fn bad_ptr_missing_write_bytes(p: *mut u8, n: usize) {
-    unsafe { core::ptr::write_bytes(p, 0, n) }
-}
 
 pub unsafe fn bad_ptr_read_box(p: *const Box<u8>) -> Box<u8> { unsafe { core::ptr::read(p) } }
 pub unsafe fn bad_ptr_read_ref<'a>(p: *const &'a u8) -> &'a u8 { unsafe { core::ptr::read(p) } }
@@ -1889,6 +1889,7 @@ pub fn bad_ptr_slice_from_raw_pair(p: *const PlainPair, n: usize) -> *const [Pla
         "ok_ptr_read_opt_pair",
         "ok_ptr_null_pair",
         "ok_ptr_slice_from_raw_u8",
+        "ok_ptr_write_bytes_u8",
     ] {
         let f = get(ok);
         assert!(f.direct_blockers.is_empty(), "{ok}: {:?}", f.direct_blockers);
@@ -1928,9 +1929,7 @@ pub fn bad_ptr_slice_from_raw_pair(p: *const PlainPair, n: usize) -> *const [Pla
         }
     }
 
-    for n in
-        ["bad_ptr_missing_read_volatile", "bad_ptr_missing_dangling", "bad_ptr_missing_write_bytes"]
-    {
+    for n in ["bad_ptr_missing_read_volatile", "bad_ptr_missing_dangling"] {
         let blks = &get(n).direct_blockers;
         assert!(has(blks, "core_ptr_ops_unmodeled"), "{n}: {blks:?}");
         assert!(!has(blks, "core_ptr_unsupported_pointee"), "{n}: {blks:?}");

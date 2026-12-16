@@ -237,6 +237,57 @@ noncomputable def nonNullPtrNullInMem (m : MemoryState) (p : PtrVal) :
         if Nat.ble p.offsetBytes.toNat a.bytes.length then .ok false
         else .error .unsupported
 
+/-- Whether the thin (or slice data) pointers `p` and `q` have equal
+addresses, for `core::ptr::eq` (`.rawPtrEq`). Addresses are decided only when
+the model fixes them relative to each other:
+
+- Two provenance-free pointers, or two pointers into the same allocation,
+  compare their offsets.
+- Pointers into two distinct live allocations, each strictly in bounds
+  (`offset < size`), are unequal: distinct live allocations occupy disjoint
+  address ranges, so no in-bounds byte address is shared.
+- A provenance-free null pointer differs from a pointer that
+  `nonNullPtrNullInMem` decides is non-null.
+
+Every other pair fails closed with `.unsupported`: a provenance-free non-null
+address (such as `NonNull::dangling`, whose documentation notes that "the
+address of the returned pointer may potentially be that of a valid pointer")
+may coincide with any allocation's address, and a one-past-the-end pointer may
+coincide with the start of another allocation. Provenance is otherwise
+ignored, as `a == b` on raw pointers compares addresses
+(`library/core/src/ptr/mod.rs:2465-2467`, `non_null.rs:110-113`,
+`rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`). -/
+noncomputable def ptrAddrEqInMem (m : MemoryState) (p q : PtrVal) :
+    Except FaultKind Bool :=
+  if !IntWidth.beq p.width .isize || !IntWidth.beq q.width .isize then
+    .error .unsupported
+  else
+    match p.allocId, q.allocId with
+    | none, none => .ok (Nat.beq p.offsetBytes.toNat q.offsetBytes.toNat)
+    | some a, some b =>
+      if Nat.beq a b then
+        .ok (Nat.beq p.offsetBytes.toNat q.offsetBytes.toNat)
+      else
+        match findAllocation a m.allocations, findAllocation b m.allocations with
+        | some aa, some ab =>
+          if aa.live && ab.live && Nat.blt p.offsetBytes.toNat aa.bytes.length &&
+              Nat.blt q.offsetBytes.toNat ab.bytes.length then
+            .ok false
+          else .error .unsupported
+        | _, _ => .error .unsupported
+    | none, some _ =>
+      if Nat.beq p.offsetBytes.toNat 0 then
+        match nonNullPtrNullInMem m q with
+        | .ok false => .ok false
+        | _ => .error .unsupported
+      else .error .unsupported
+    | some _, none =>
+      if Nat.beq q.offsetBytes.toNat 0 then
+        match nonNullPtrNullInMem m p with
+        | .ok false => .ok false
+        | _ => .error .unsupported
+      else .error .unsupported
+
 /-- Whether `.struct_ lay fs` is a single-field transparent wrapper around
 `inner` (`fieldOffsets = [0]`, `fs = [inner]`, and its size and alignment agree
 with `layoutOfTyV2 inner`), matching `core::mem::ManuallyDrop<T>`
@@ -574,6 +625,32 @@ signature, and any mismatch is `.unsupported`.
 
   A failed check either aborts (`panic_nounwind`, when UB checks are enabled)
   or produces an invalid `NonNull`; both fault here.
+- `.ptrCastMut` / `.ptrCastConst`: `<*const T>::cast_mut` and
+  `<*mut T>::cast_const` change only the pointer's mutability, returning the
+  argument (address, provenance, and slice/`str` metadata) unchanged
+  (`library/core/src/ptr/const_ptr.rs:145-147`, `mut_ptr.rs:134-136`, same
+  pin):
+
+  > "pub const fn cast_mut(self) -> *mut T {
+  >     self as _
+  > }"
+  > "pub const fn cast_const(self) -> *const T {
+  >     self as _
+  > }"
+- `.nonNullDangling`: `NonNull::<T>::dangling()` (on the `*mut T` model of
+  `NonNull<T>`) and `ptr::dangling_mut::<T>()` return the provenance-free
+  address `align_of::<T>()`, which is non-null
+  (`library/core/src/ptr/non_null.rs:126-129`, `mod.rs:963-965`, same pin):
+
+  > "let align = crate::mem::Alignment::of::<T>();
+  > NonNull::without_provenance(align.as_nonzero_usize())"
+- `.rawPtrEq`: `core::ptr::eq(a, b)` compares addresses as `a == b` does, and
+  for slice and `str` pointers also lengths, deciding addresses with
+  `ptrAddrEqInMem` (`library/core/src/ptr/mod.rs:2465-2467`, same pin):
+
+  > "pub fn eq<T: PointeeSized>(a: *const T, b: *const T) -> bool {
+  >     a == b
+  > }"
 A failed `core` precondition faults with `.undefined` instead of panicking,
 so no call unwinds (see `UnwindAction`). -/
 noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
@@ -1112,6 +1189,56 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
         | .error k => .error k
         | .ok true => .error .undefined
         | .ok false => .ok argV
+  | .ptrCastMut pointee, [(.rawPtr .shared argPt, argV)] =>
+    if !MirTy.beq pointee argPt || !MirTy.beq dstTy (.rawPtr .mut pointee) ||
+        !isSupportedV2LocalTy (.rawPtr .mut pointee) then
+      .error .unsupported
+    else
+      match isUnsizedTy pointee, pointee, argV with
+      | false, _, .ptr _ | true, .slice _, .slicePtr _ _ | true, .str, .slicePtr _ _ =>
+        .ok argV
+      | _, _, _ => .error .unsupported
+  | .ptrCastConst pointee, [(.rawPtr .mut argPt, argV)] =>
+    if !MirTy.beq pointee argPt || !MirTy.beq dstTy (.rawPtr .shared pointee) ||
+        !isSupportedV2LocalTy (.rawPtr .shared pointee) then
+      .error .unsupported
+    else
+      match isUnsizedTy pointee, pointee, argV with
+      | false, _, .ptr _ | true, .slice _, .slicePtr _ _ | true, .str, .slicePtr _ _ =>
+        .ok argV
+      | _, _, _ => .error .unsupported
+  | .nonNullDangling pointee, [] =>
+    if !MirTy.beq dstTy (.rawPtr .mut pointee) || isUnsizedTy pointee ||
+        !isSupportedV2PointeeTy pointee then
+      .error .unsupported
+    else
+      match layoutOfTyV2 pointee with
+      | none => .error .unsupported
+      | some lay =>
+        if !Nat.blt (Nat.pow 2 lay.alignLog2) isizeMaxBytes then
+          .error .unsupported
+        else
+          .ok (.ptr ⟨none, UInt64.ofNat (Nat.pow 2 lay.alignLog2), .isize⟩)
+  | .rawPtrEq pointee, [(.rawPtr .shared aPt, aV), (.rawPtr .shared bPt, bV)] =>
+    if !MirTy.beq pointee aPt || !MirTy.beq pointee bPt || !MirTy.beq dstTy .bool ||
+        !isSupportedV2LocalTy (.rawPtr .shared pointee) then
+      .error .unsupported
+    else
+      match isUnsizedTy pointee, pointee, aV, bV with
+      | false, _, .ptr p, .ptr q =>
+        match ptrAddrEqInMem m p q with
+        | .error k => .error k
+        | .ok b => .ok (.bool b)
+      | true, .slice _, .slicePtr p lp, .slicePtr q lq
+      | true, .str, .slicePtr p lp, .slicePtr q lq =>
+        -- Wide pointers are equal iff both addresses and lengths are.
+        if !Nat.beq lp.toNat lq.toNat then
+          .ok (.bool false)
+        else
+          match ptrAddrEqInMem m p q with
+          | .error k => .error k
+          | .ok b => .ok (.bool b)
+      | _, _, _, _ => .error .unsupported
   -- `core::mem::ManuallyDrop::<T>::new(value: T) -> ManuallyDrop<T>`
   -- (`library/core/src/mem/manually_drop.rs:182-184`, `rust-lang/rust`
   -- `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
@@ -1356,6 +1483,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .ptrNull _ _
   | .ptrSliceFromRawParts _ _
   | .ptrRead _ _
+  | .ptrCastMut _ | .ptrCastConst _ | .nonNullDangling _ | .rawPtrEq _
   | .manuallyDropNew _
   | .manuallyDropIntoInner _
   | .manuallyDropDeref _ _
@@ -1385,6 +1513,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .numOverflowingAdd _ _ | .numOverflowingSub _ _ | .numOverflowingMul _ _
   | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memReplace _ | .memSwap _
   | .ptrWriteUnaligned _
+  | .ptrWriteBytes _
   | .ptrCopyNonoverlapping _ _ | .ptrCopyFromNonoverlapping _ | .ptrWrite _
   | .ptrCopy _ _ | .ptrCopyFrom _ | .ptrSwap _ | .optionIsSome _
   | .optionIsNone _ | .optionTake _ | .optionUnwrap _ | .tryBranchResult _ _
@@ -1652,6 +1781,37 @@ noncomputable def execPtrCopyTb (st : StateTb) (op : CoreCallOp)
                 tbClearMemTagsRange dAid dstPtr.offsetBytes.toNat totalBytes st2.memTags
               | Option.none => st2.memTags
             (.ok resVal mem2, .none, { st2 with mem := mem2, memTags := tags2 })
+
+/-- Execute `CoreCallOp.ptrWriteBytes` under Tree Borrows: delegates memory
+validation, alignment, and the byte fill to `execCoreCallOpWithMemOutcome`,
+then for non-zero fills (`count * size > 0`) runs a Tree Borrows `.write` on
+`dst` and clears the overwritten `memTags`, mirroring `execPtrCopyTb`'s
+destination side. -/
+noncomputable def execPtrWriteBytesTb (st : StateTb) (op : CoreCallOp)
+    (ty : MirTy) (dstPtr : PtrVal) (tDst : TbTagVal) (count : Nat)
+    (args : List (MirTy × Val)) (dstTy : MirTy) :
+    CoreCallOutcome × TbTagVal × StateTb :=
+  match layoutOfTyV2 ty with
+  | Option.none => (.fault .unsupported, .none, st)
+  | Option.some lay =>
+    match execCoreCallOpWithMemOutcome st.mem op args dstTy with
+    | .fault k => (.fault k, .none, st)
+    | .panicked => (.panicked, .none, st)
+    | .ok resVal mem2 =>
+      let totalBytes := count * lay.size
+      if Nat.beq totalBytes 0 then
+        (.ok resVal mem2, .none, { st with mem := mem2 })
+      else
+        match tbAccessMem st dstPtr.allocId (tbExtractPtrTag? tDst)
+            dstPtr.offsetBytes.toNat totalBytes .write with
+        | .error k => (.fault k, .none, st)
+        | .ok st2 =>
+          let tags2 :=
+            match dstPtr.allocId with
+            | Option.some dAid =>
+              tbClearMemTagsRange dAid dstPtr.offsetBytes.toNat totalBytes st2.memTags
+            | Option.none => st2.memTags
+          (.ok resVal mem2, .none, { st2 with mem := mem2, memTags := tags2 })
 
 /-- Whether `wrapperTy` is a single-field `#[repr(transparent)]` struct
 wrapping `inner` at offset `0` with identical size and alignment (matching
@@ -2103,6 +2263,17 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
   | .ptrSliceFromRawParts _ _, _, t0 :: _
   | .ptrCast _, _, t0 :: _
   | .nonNullNewUnchecked _, _, t0 :: _ => execPure t0
+  -- `cast_mut` / `cast_const` keep the argument's tag, like `.ptrCast`; a
+  -- dangling pointer carries no tag; `ptr::eq` reads no memory.
+  | .ptrCastMut _, _, t0 :: _
+  | .ptrCastConst _, _, t0 :: _ => execPure t0
+  | .nonNullDangling _, _, _ => execPure (.ptrTag Option.none)
+  | .rawPtrEq _, _, _ => execPure .none
+  | .ptrWriteBytes ty,
+      [(.rawPtr .mut _, .ptr dstPtr), (.int .i8 false, .scalar _),
+       (.int .isize false, .scalar countSv)], tDst :: _ =>
+    execPtrWriteBytesTb st op ty dstPtr tDst
+      (truncateBits .isize countSv.bits).toNat args dstTy
   | .ptrNull _ _, _, _ => execPure (.ptrTag Option.none)
   | .ptrIsNull _ _, _, _
   | .ptrIsAligned _ _, _, _ => execPure .none

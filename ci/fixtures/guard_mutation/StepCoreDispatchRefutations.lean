@@ -701,4 +701,41 @@ theorem refute_step_v2_simd_core_call_guards :
     execCoreCallOp MemoryState.empty (.simdToArray simdTy)
       [(simdTy, v4)] (.array u32Ty 3) = .error .unsupported :=
   ⟨rfl, rfl, rfl⟩
+
+/-- Guards `step_v2_core_call_ptr_eq_distinct_in_bounds`,
+`step_v2_core_call_ptr_eq_free_nonnull`,
+`step_v2_core_call_ptr_eq_slice_len`, and
+`step_v2_core_call_non_null_dangling_align`:
+`rawPtrEq` decides pointers strictly inside two distinct live allocations as
+unequal but fails closed on a one-past-the-end pointer (which may share the
+next allocation's address), fails closed on a provenance-free non-null address
+such as `NonNull::dangling()` against an allocation, decides a null pointer as
+unequal to an in-bounds one, and treats slice pointers of different lengths as
+unequal. `nonNullDangling` returns the provenance-free address
+`align_of::<T>()`. -/
+theorem refute_step_v2_ptr_eq_and_dangling_guards :
+    let u8Ty : MirTy := .int .i8 false
+    let u32Ty : MirTy := .int .i32 false
+    let mem : MemoryState :=
+      { allocations :=
+          [ { allocId := 1, alignLog2 := 0, mutability := .mut,
+              bytes := [.init 1, .init 2], live := true },
+            { allocId := 2, alignLog2 := 0, mutability := .mut,
+              bytes := [.init 3, .init 4], live := true } ],
+        nextAllocId := 3 }
+    let eq (p q : PtrVal) : Except FaultKind Val :=
+      execCoreCallOp mem (.rawPtrEq u8Ty)
+        [(.rawPtr .shared u8Ty, .ptr p), (.rawPtr .shared u8Ty, .ptr q)] .bool
+    eq ⟨some 1, 1, .isize⟩ ⟨some 2, 0, .isize⟩ = .ok (.bool false) ∧
+    eq ⟨some 1, 2, .isize⟩ ⟨some 2, 0, .isize⟩ = .error .unsupported ∧
+    eq ⟨some 1, 1, .isize⟩ ⟨some 1, 1, .isize⟩ = .ok (.bool true) ∧
+    eq ⟨none, 1, .isize⟩ ⟨some 2, 0, .isize⟩ = .error .unsupported ∧
+    eq ⟨none, 0, .isize⟩ ⟨some 2, 0, .isize⟩ = .ok (.bool false) ∧
+    execCoreCallOp mem (.rawPtrEq (.slice u8Ty))
+      [(.rawPtr .shared (.slice u8Ty), .slicePtr ⟨some 1, 0, .isize⟩ 1),
+       (.rawPtr .shared (.slice u8Ty), .slicePtr ⟨some 1, 0, .isize⟩ 2)] .bool =
+      .ok (.bool false) ∧
+    execCoreCallOp mem (.nonNullDangling u32Ty) [] (.rawPtr .mut u32Ty) =
+      .ok (.ptr ⟨none, 4, .isize⟩) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 end GuardMutation

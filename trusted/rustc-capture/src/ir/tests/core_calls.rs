@@ -3291,3 +3291,188 @@ fn maybe_uninit_core_calls_validate_signatures_and_operands() {
     assert!(mu_i32.is_transmute_data_v2());
     assert!(!mu_cell.is_transmute_data_v2());
 }
+
+#[test]
+fn ptr_write_bytes_cast_mutability_dangling_and_eq_ir_validation() {
+    let u32_ty = Ty::Int(IntTy { width: IntWidth::I32, signed: false });
+    let u8_ty = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
+    let i8_ty = Ty::Int(IntTy { width: IntWidth::I8, signed: true });
+    let usize_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
+    let raw_const = |pointee: Ty| Ty::RawPtr { mutability: Mutability::Shared, pointee: Box::new(pointee) };
+    let raw_mut = |pointee: Ty| Ty::RawPtr { mutability: Mutability::Mut, pointee: Box::new(pointee) };
+    let u8_slice = Ty::Slice { elem: Box::new(u8_ty.clone()) };
+
+    let mk_body = |local_tys: Vec<Ty>, op: CoreCallOp, args: Vec<Operand>| {
+        Body::try_new(
+            local_tys.len() - 1,
+            false,
+            local_tys,
+            vec![
+                Block {
+                    statements: Vec::new(),
+                    terminator: Terminator::CoreCall {
+                        op,
+                        args,
+                        dst: Place { local: 0, projection: Vec::new() },
+                        target: Some(1),
+                        unwind: UnwindAction::Continue,
+                    },
+                    cleanup: false,
+                },
+                Block { statements: Vec::new(), terminator: Terminator::Ret, cleanup: false },
+            ],
+            "demo::ptr_write_bytes_cast_eq".into(),
+        )
+    };
+    let copies = |n: u32| (1..=n).map(|local| Operand::Copy { local }).collect::<Vec<_>>();
+
+    // `write_bytes(dst: *mut T, val: u8, count: usize)`.
+    let write_bytes = |tys: Vec<Ty>, ty: Ty| mk_body(tys, CoreCallOp::PtrWriteBytes { ty }, copies(3));
+    assert!(
+        write_bytes(
+            vec![Ty::Unit, raw_mut(u32_ty.clone()), u8_ty.clone(), usize_ty.clone()],
+            u32_ty.clone()
+        )
+        .is_ok()
+    );
+    for (label, tys, ty) in [
+        (
+            "write_bytes_const_dst",
+            vec![Ty::Unit, raw_const(u32_ty.clone()), u8_ty.clone(), usize_ty.clone()],
+            u32_ty.clone(),
+        ),
+        (
+            "write_bytes_pointee_mismatch",
+            vec![Ty::Unit, raw_mut(u8_ty.clone()), u8_ty.clone(), usize_ty.clone()],
+            u32_ty.clone(),
+        ),
+        (
+            "write_bytes_signed_val",
+            vec![Ty::Unit, raw_mut(u32_ty.clone()), i8_ty.clone(), usize_ty.clone()],
+            u32_ty.clone(),
+        ),
+        (
+            "write_bytes_u32_count",
+            vec![Ty::Unit, raw_mut(u32_ty.clone()), u8_ty.clone(), u32_ty.clone()],
+            u32_ty.clone(),
+        ),
+        (
+            "write_bytes_non_unit_dst",
+            vec![u8_ty.clone(), raw_mut(u32_ty.clone()), u8_ty.clone(), usize_ty.clone()],
+            u32_ty.clone(),
+        ),
+        (
+            "write_bytes_unsized_pointee",
+            vec![Ty::Unit, raw_mut(u8_slice.clone()), u8_ty.clone(), usize_ty.clone()],
+            u8_slice.clone(),
+        ),
+    ] {
+        assert!(write_bytes(tys, ty).is_err(), "{label} must be rejected");
+    }
+
+    // `cast_mut` / `cast_const` change only the mutability, for thin, slice,
+    // and `str` pointees.
+    for pointee in [u32_ty.clone(), u8_slice.clone(), Ty::Str] {
+        assert!(
+            mk_body(
+                vec![raw_mut(pointee.clone()), raw_const(pointee.clone())],
+                CoreCallOp::PtrCastMut { pointee: pointee.clone() },
+                copies(1),
+            )
+            .is_ok()
+        );
+        assert!(
+            mk_body(
+                vec![raw_const(pointee.clone()), raw_mut(pointee.clone())],
+                CoreCallOp::PtrCastConst { pointee: pointee.clone() },
+                copies(1),
+            )
+            .is_ok()
+        );
+    }
+    for (label, dst, arg, op) in [
+        (
+            "cast_mut_from_mut",
+            raw_mut(u32_ty.clone()),
+            raw_mut(u32_ty.clone()),
+            CoreCallOp::PtrCastMut { pointee: u32_ty.clone() },
+        ),
+        (
+            "cast_mut_to_const",
+            raw_const(u32_ty.clone()),
+            raw_const(u32_ty.clone()),
+            CoreCallOp::PtrCastMut { pointee: u32_ty.clone() },
+        ),
+        (
+            "cast_mut_changes_pointee",
+            raw_mut(u8_ty.clone()),
+            raw_const(u32_ty.clone()),
+            CoreCallOp::PtrCastMut { pointee: u32_ty.clone() },
+        ),
+        (
+            "cast_const_from_const",
+            raw_const(u32_ty.clone()),
+            raw_const(u32_ty.clone()),
+            CoreCallOp::PtrCastConst { pointee: u32_ty.clone() },
+        ),
+        (
+            "cast_const_changes_pointee",
+            raw_const(u8_ty.clone()),
+            raw_mut(u32_ty.clone()),
+            CoreCallOp::PtrCastConst { pointee: u32_ty.clone() },
+        ),
+    ] {
+        assert!(mk_body(vec![dst, arg], op, copies(1)).is_err(), "{label} must be rejected");
+    }
+
+    // `NonNull::dangling()` / `ptr::dangling_mut()` on the `*mut T` model.
+    assert!(
+        mk_body(
+            vec![raw_mut(u32_ty.clone())],
+            CoreCallOp::NonNullDangling { pointee: u32_ty.clone() },
+            Vec::new(),
+        )
+        .is_ok()
+    );
+    for (label, dst, pointee) in [
+        ("dangling_const_dst", raw_const(u32_ty.clone()), u32_ty.clone()),
+        ("dangling_pointee_mismatch", raw_mut(u8_ty.clone()), u32_ty.clone()),
+        ("dangling_unsized", raw_mut(u8_slice.clone()), u8_slice.clone()),
+    ] {
+        assert!(
+            mk_body(vec![dst], CoreCallOp::NonNullDangling { pointee }, Vec::new()).is_err(),
+            "{label} must be rejected"
+        );
+    }
+
+    // `ptr::eq(a: *const T, b: *const T) -> bool`.
+    for pointee in [u32_ty.clone(), u8_slice.clone(), Ty::Str] {
+        assert!(
+            mk_body(
+                vec![Ty::Bool, raw_const(pointee.clone()), raw_const(pointee.clone())],
+                CoreCallOp::RawPtrEq { pointee: pointee.clone() },
+                copies(2),
+            )
+            .is_ok()
+        );
+    }
+    for (label, tys) in [
+        ("eq_mut_arg", vec![Ty::Bool, raw_mut(u32_ty.clone()), raw_const(u32_ty.clone())]),
+        ("eq_pointee_mismatch", vec![Ty::Bool, raw_const(u32_ty.clone()), raw_const(u8_ty.clone())]),
+        ("eq_non_bool_dst", vec![u8_ty.clone(), raw_const(u32_ty.clone()), raw_const(u32_ty.clone())]),
+    ] {
+        assert!(
+            mk_body(tys, CoreCallOp::RawPtrEq { pointee: u32_ty.clone() }, copies(2)).is_err(),
+            "{label} must be rejected"
+        );
+    }
+
+    // Moved operands must be pairwise disjoint (`moveDefinitelyDisjoint`).
+    let err_dup = mk_body(
+        vec![Ty::Bool, raw_const(u32_ty.clone())],
+        CoreCallOp::RawPtrEq { pointee: u32_ty.clone() },
+        vec![Operand::Move { local: 1 }, Operand::Move { local: 1 }],
+    )
+    .unwrap_err();
+    assert!(err_dup.contains("duplicate Move operand"), "{err_dup}");
+}

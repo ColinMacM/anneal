@@ -310,6 +310,21 @@ Every other external `Call` remains `.unsupported`.
   `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T)` on the `*mut T` model
   of `NonNull<T>` (`library/core/src/ptr/non_null.rs:230-239`, same pin; see
   `execCoreCallOp`).
+- `.ptrWriteBytes ty` models `core::ptr::write_bytes::<T>(dst: *mut T, val:
+  u8, count: usize)` and `<*mut T>::write_bytes(self, val, count)`
+  (`library/core/src/ptr/mod.rs:701`, `mut_ptr.rs:1432`, same pin; see
+  `execPtrWriteBytes`).
+- `.ptrCastMut pointee` and `.ptrCastConst pointee` model
+  `<*const T>::cast_mut(self) -> *mut T` and `<*mut T>::cast_const(self) ->
+  *const T` (`library/core/src/ptr/const_ptr.rs:145`, `mut_ptr.rs:134`, same
+  pin; see `execCoreCallOp`).
+- `.nonNullDangling pointee` models `core::ptr::NonNull::<T>::dangling()` on
+  the `*mut T` model of `NonNull<T>` and `core::ptr::dangling_mut::<T>()`
+  (`library/core/src/ptr/non_null.rs:126`, `mod.rs:963`, same pin; see
+  `execCoreCallOp`).
+- `.rawPtrEq pointee` models
+  `core::ptr::eq::<T>(a: *const T, b: *const T) -> bool`
+  (`library/core/src/ptr/mod.rs:2465`, same pin; see `ptrAddrEqInMem`).
 - `.panicAbort` is a diverging call (`target = none`) to
   `core::panicking::{panic, panic_nounwind}` taking its evaluated shared
   `&'static str` operand (`args = [expr]`,
@@ -450,6 +465,11 @@ inductive CoreCallOp where
   | ptrCopyFrom (elem : MirTy)
   | ptrSwap (ty : MirTy)
   | nonNullNewUnchecked (pointee : MirTy)
+  | ptrWriteBytes (ty : MirTy)
+  | ptrCastMut (pointee : MirTy)
+  | ptrCastConst (pointee : MirTy)
+  | nonNullDangling (pointee : MirTy)
+  | rawPtrEq (pointee : MirTy)
   | usizeUncheckedSub
   | intToLeBytes (width : IntWidth) (signed : Bool)
   | intFromLeBytes (width : IntWidth) (signed : Bool)

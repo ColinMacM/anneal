@@ -450,9 +450,36 @@ fn core_call_supported<'tcx>(
         | "core::ptr::mut_ptr::<impl *mut T>::copy_to_nonoverlapping"
         | "core::ptr::mut_ptr::<impl *mut T>::copy_from_nonoverlapping"
         | "core::ptr::swap"
-        | "core::ptr::mut_ptr::<impl *mut T>::swap" => {
+        | "core::ptr::mut_ptr::<impl *mut T>::swap"
+        | "core::ptr::write_bytes"
+        | "core::ptr::mut_ptr::<impl *mut T>::write_bytes" => {
             let ok = !non_concrete && ta(0).is_some_and(|pt| core_ptr_pointee_ok(tcx, tenv, pt));
             return ptr_res(ok, SC, true);
+        }
+        // `cast_mut` / `cast_const` / `ptr::eq`: address-only operations over
+        // thin, slice, or `str` pointees (`CoreCallOp::{PtrCastMut,
+        // PtrCastConst, RawPtrEq}`).
+        "core::ptr::const_ptr::<impl *const T>::cast_mut"
+        | "core::ptr::mut_ptr::<impl *mut T>::cast_const"
+        | "core::ptr::eq" => {
+            let mutab = if path.contains("mut_ptr") { Mutability::Mut } else { Mutability::Not };
+            let ok = !non_concrete
+                && ta(0).is_some_and(|pt| {
+                    let pt_ok = matches!(*pt.kind(), ty::Slice(_) | ty::Str)
+                        || tcx.layout_of(tenv.as_query_input(pt)).is_ok_and(|l| !l.is_unsized());
+                    pt_ok && !classify::has_ty_blockers(tcx, Ty::new_ptr(tcx, pt, mutab))
+                });
+            return ptr_res(ok, SC, false);
+        }
+        // `NonNull::dangling` / `ptr::dangling_mut`
+        // (`CoreCallOp::NonNullDangling`).
+        "core::ptr::non_null::NonNull::<T>::dangling" | "core::ptr::dangling_mut" => {
+            let ok = !non_concrete
+                && ta(0).is_some_and(|pt| {
+                    core_ptr_pointee_ok(tcx, tenv, pt)
+                        && !classify::has_ty_blockers(tcx, Ty::new_ptr(tcx, pt, Mutability::Mut))
+                });
+            return ptr_res(ok, SC, false);
         }
         "core::ptr::const_ptr::<impl *const T>::is_null"
         | "core::ptr::mut_ptr::<impl *mut T>::is_null" => {

@@ -1258,6 +1258,47 @@ theorem refute_core_contract_ptr_write_copy_swap_guards :
     execPtrSwap memProv u8Ty p0 p1 = .error .unsupported :=
   ⟨rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Guards `core_contract_ptr_write_bytes_zero_count_align`,
+`core_contract_ptr_write_bytes_no_prov`, and
+`core_contract_ptr_write_bytes_size_cap`: `ptrWriteBytes` faults `.undefined`
+on a misaligned pointer even when `count = 0` (the documented `write_bytes`
+precondition), on a non-zero write through a provenance-free pointer, and on a
+byte count of `isize::MAX + 1` or more, and fills `count * size_of::<T>()`
+bytes otherwise. -/
+theorem refute_core_contract_ptr_write_bytes_guards :
+    let u8Ty : MirTy := .int .i8 false
+    let u32Ty : MirTy := .int .i32 false
+    let mem8 : MemoryState :=
+      { allocations :=
+          [ { allocId := 1, alignLog2 := 2, mutability := .mut,
+              bytes := [.init 1, .init 2, .init 3, .init 4,
+                        .init 5, .init 6, .init 7, .init 8], live := true } ],
+        nextAllocId := 2 }
+    let val : Val := .scalar ⟨.i8, false, BitVec.ofNat 128 0xab⟩
+    let count (n : Nat) : Val := .scalar ⟨.isize, false, BitVec.ofNat 128 n⟩
+    execCoreContractOpInfallible mem8 (.ptrWriteBytes u32Ty)
+      [(.rawPtr .mut u32Ty, .ptr ⟨none, 1, .isize⟩), (u8Ty, val),
+       (.int .isize false, count 0)] .unit =
+      .error .undefined ∧
+    execCoreContractOpInfallible mem8 (.ptrWriteBytes u8Ty)
+      [(.rawPtr .mut u8Ty, .ptr ⟨none, 4, .isize⟩), (u8Ty, val),
+       (.int .isize false, count 1)] .unit =
+      .error .undefined ∧
+    execCoreContractOpInfallible mem8 (.ptrWriteBytes u32Ty)
+      [(.rawPtr .mut u32Ty, .ptr ⟨some 1, 0, .isize⟩), (u8Ty, val),
+       (.int .isize false, count (Nat.pow 2 62))] .unit =
+      .error .undefined ∧
+    execCoreContractOpInfallible mem8 (.ptrWriteBytes u8Ty)
+        [(.rawPtr .mut u8Ty, .ptr ⟨some 1, 1, .isize⟩), (u8Ty, val),
+         (.int .isize false, count 2)] .unit =
+      .ok (.unit,
+        { allocations :=
+            [ { allocId := 1, alignLog2 := 2, mutability := .mut,
+                bytes := [.init 1, .init 0xab, .init 0xab, .init 4,
+                          .init 5, .init 6, .init 7, .init 8], live := true } ],
+          nextAllocId := 2 }) :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
 /-- `Result<(), core::fmt::Error>` payload enum type for `fmtWriteStr`
 refutations. -/
 noncomputable def fmtResTy : MirTy :=

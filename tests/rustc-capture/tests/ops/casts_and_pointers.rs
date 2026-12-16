@@ -1336,11 +1336,6 @@ fn refuses_nested_and_unmodeled_non_null() {
             "NonNull",
         ),
         (
-            "dangling",
-            "pub fn selected() -> core::ptr::NonNull<u8> { core::ptr::NonNull::dangling() }\n",
-            "dangling",
-        ),
-        (
             "dst-as-ptr",
             "pub struct Dst { pub head: u8, pub tail: [u8] }\n\
              pub fn selected(p: core::ptr::NonNull<Dst>) -> *mut Dst { p.as_ptr() }\n",
@@ -1773,4 +1768,150 @@ pub fn selected(x: u32) -> u32 {
     let fail = status(&out);
     assert_eq!(fail["status"], "unsupported", "{fail}");
     cap.assert_no_capture_artifacts();
+}
+
+/// `ptr::write_bytes` (free function and method), `cast_mut`/`cast_const`,
+/// `NonNull::dangling`/`ptr::dangling_mut`, and `ptr::eq` (thin and slice)
+/// capture as `CoreCallOp`s and compile against the trusted Lean sources.
+#[test]
+fn profile_v2_captures_write_bytes_cast_mutability_dangling_and_ptr_eq() {
+    let ok_src = br#"#![no_std]
+use core::ptr::NonNull;
+
+pub unsafe fn fill(dst: *mut u32, n: usize) {
+    unsafe { core::ptr::write_bytes(dst, 0xab, n) };
+    unsafe { dst.write_bytes(0, n) };
+}
+
+pub fn casts(p: *const u16, q: *mut [u8]) -> (*mut u16, *const [u8]) {
+    (p.cast_mut(), q.cast_const())
+}
+
+pub fn dangling_u64() -> *mut u64 {
+    NonNull::<u64>::dangling().as_ptr()
+}
+
+pub fn dangling_mut_u32() -> *mut u32 {
+    core::ptr::dangling_mut::<u32>()
+}
+
+pub fn same_thin(a: *const u32, b: *const u32) -> bool {
+    core::ptr::eq(a, b)
+}
+
+pub fn same_slice(a: *const [u8], b: *const [u8]) -> bool {
+    core::ptr::eq(a, b)
+}
+"#;
+    let fixture = Capture::new(ok_src);
+    let out = fixture.command().arg("--scope=crate").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let json = fixture.manifest();
+    assert_eq!(json["program"]["mir_profile_version"], 2);
+    let body_ops: Vec<String> = json["program"]["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|b| b["blocks"].as_array().unwrap().iter())
+        .filter_map(|bb| bb["terminator"]["op"]["kind"].as_str().map(str::to_owned))
+        .collect();
+    for expected in
+        ["ptr_write_bytes", "ptr_cast_mut", "ptr_cast_const", "non_null_dangling", "raw_ptr_eq"]
+    {
+        assert!(body_ops.iter().any(|k| k == expected), "missing {expected} in {body_ops:?}");
+    }
+    assert_eq!(
+        body_ops.iter().filter(|k| *k == "ptr_write_bytes").count(),
+        2,
+        "both write_bytes forms: {body_ops:?}"
+    );
+    let lean_src = fixture.lean_source();
+    for needle in [
+        "CoreCallOp.ptrWriteBytes",
+        "CoreCallOp.ptrCastMut",
+        "CoreCallOp.ptrCastConst",
+        "CoreCallOp.nonNullDangling",
+        "CoreCallOp.rawPtrEq",
+    ] {
+        assert!(lean_src.contains(needle), "missing {needle} in Captured.lean");
+    }
+    compile_captured_lean_if_trusted_sources_present(&fixture.output.join("Captured.lean"));
+
+    // Pointees outside the admitted set fail closed.
+    for (name, bad_src) in [
+        (
+            "write-bytes-ref-pointee",
+            "pub unsafe fn selected<'a>(p: *mut &'a u8, n: usize) { unsafe { core::ptr::write_bytes(p, 0, n) } }\n",
+        ),
+        (
+            "dangling-ref-pointee",
+            "pub fn selected<'a>() -> *mut &'a u8 { core::ptr::dangling_mut::<&'a u8>() }\n",
+        ),
+    ] {
+        let bad = Capture::new(bad_src.as_bytes());
+        let bad_out = bad.selected_command().arg("--panic=abort").output().unwrap();
+        assert_eq!(bad_out.status.code(), Some(1), "{name}: {bad_out:?}");
+        assert_eq!(status(&bad_out)["status"], "unsupported", "{name}");
+        bad.assert_no_capture_artifacts();
+    }
+}
+
+/// Under `--experimental-tree-borrows`, `write_bytes` through a pointer
+/// derived from a mutable reference captures (Profile v2 refuses bodies that
+/// mix references and raw pointers).
+#[test]
+fn tree_borrows_captures_write_bytes_through_reborrowed_pointer() {
+    let fixture = Capture::new(
+        b"pub fn selected(x: &mut [u32; 4]) -> u32 {\n\
+              let p: *mut u32 = x.as_mut_ptr();\n\
+              unsafe { p.write_bytes(0, 4) };\n\
+              x[0]\n\
+          }\n",
+    );
+    let out = fixture
+        .selected_command()
+        .arg("--experimental-tree-borrows")
+        .arg("--panic=abort")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "write_bytes should capture under Tree Borrows:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let lean = fixture.lean_source();
+    assert!(lean.contains("Trusted.MirAst.CoreCallOp.ptrWriteBytes"), "{lean}");
+    compile_captured_lean_if_trusted_sources_present(&fixture.output.join("Captured.lean"));
+
+    // The body of `zerocopy`'s provided `FromZeros::zero` (`src/lib.rs`),
+    // monomorphized by hand at `Self = [u32; 4]`.
+    let zero = Capture::new(
+        b"pub fn selected(this: &mut [u32; 4]) {\n\
+              let slf: *mut [u32; 4] = this;\n\
+              let len = core::mem::size_of_val(this);\n\
+              unsafe { core::ptr::write_bytes(slf.cast::<u8>(), 0, len) };\n\
+          }\n",
+    );
+    let out = zero
+        .selected_command()
+        .arg("--experimental-tree-borrows")
+        .arg("--panic=abort")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "FromZeros::zero body should capture under Tree Borrows:\n{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let lean = zero.lean_source();
+    for needle in [
+        "Trusted.MirAst.CoreCallOp.memSizeOfVal",
+        "Trusted.MirAst.CoreCallOp.ptrCast",
+        "Trusted.MirAst.CoreCallOp.ptrWriteBytes",
+    ] {
+        assert!(lean.contains(needle), "missing {needle:?} in:\n{lean}");
+    }
+    compile_captured_lean_if_trusted_sources_present(&zero.output.join("Captured.lean"));
 }

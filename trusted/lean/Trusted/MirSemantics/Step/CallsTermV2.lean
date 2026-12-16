@@ -79,7 +79,9 @@ the operands are evaluated:
   `.ptrSliceFromRawParts`, `.ptrIsAligned`, `.ptrReadUnaligned`,
   `.ptrWriteUnaligned`, `.ptrCopyNonoverlapping`,
   `.ptrCopyFromNonoverlapping`, `.ptrRead`, `.ptrWrite`, `.ptrCopy`,
-  `.ptrCopyFrom`, `.ptrSwap`, `.nonNullNewUnchecked`, `.ptrCast`), and the
+  `.ptrCopyFrom`, `.ptrSwap`, `.nonNullNewUnchecked`, `.ptrCast`,
+  `.ptrWriteBytes`, `.ptrCastMut`, `.ptrCastConst`, `.nonNullDangling`,
+  `.rawPtrEq`), and the
   reference-taking `MaybeUninit` calls (`.maybeUninitAsPtr`,
   `.maybeUninitAsMutPtr`, `.maybeUninitAssumeInitRead`,
   `.maybeUninitAssumeInitRef`, `.maybeUninitAssumeInitMut`), which are
@@ -128,6 +130,11 @@ noncomputable def coreCallOperandsAdmittedV2 (locals : List LocalSlot)
   | .ptrWrappingSub _ _ | .ptrByteOffset _ _ | .ptrByteAdd _ _
   | .ptrByteSub _ _ | .ptrWrappingByteOffset _ _ | .ptrWrappingByteAdd _ _
   | .ptrWrappingByteSub _ _ =>
+    moveDefinitelyDisjoint args dst &&
+      !callInPlaceArgsV2 locals args &&
+      !localIsIndirectV2 locals dst.localId
+  | .ptrWriteBytes _ | .ptrCastMut _ | .ptrCastConst _ | .nonNullDangling _
+  | .rawPtrEq _ =>
     moveDefinitelyDisjoint args dst &&
       !callInPlaceArgsV2 locals args &&
       !localIsIndirectV2 locals dst.localId

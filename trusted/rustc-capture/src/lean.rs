@@ -1155,6 +1155,22 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             "(Trusted.MirAst.CoreCallOp.nonNullNewUnchecked {})",
             ty_at(tys, pointee, indent)
         ),
+        CoreCallOp::PtrWriteBytes { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.ptrWriteBytes {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::PtrCastMut { pointee } => {
+            format!("(Trusted.MirAst.CoreCallOp.ptrCastMut {})", ty_at(tys, pointee, indent))
+        }
+        CoreCallOp::PtrCastConst { pointee } => {
+            format!("(Trusted.MirAst.CoreCallOp.ptrCastConst {})", ty_at(tys, pointee, indent))
+        }
+        CoreCallOp::NonNullDangling { pointee } => format!(
+            "(Trusted.MirAst.CoreCallOp.nonNullDangling {})",
+            ty_at(tys, pointee, indent)
+        ),
+        CoreCallOp::RawPtrEq { pointee } => {
+            format!("(Trusted.MirAst.CoreCallOp.rawPtrEq {})", ty_at(tys, pointee, indent))
+        }
         CoreCallOp::OptionIsSome { inner } => {
             format!("(Trusted.MirAst.CoreCallOp.optionIsSome {})", ty_at(tys, inner, indent))
         }

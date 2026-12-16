@@ -1529,6 +1529,102 @@ params = [
 ]
 
 [[intrinsics]]
+id = "ptr_write_bytes"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "ptrWriteBytes"
+rust_variant = "PtrWriteBytes"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = [
+  "core::ptr::write_bytes",
+  "core::ptr::mut_ptr::<impl *mut T>::write_bytes",
+]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Direct memset intrinsic writing untyped bytes through a raw pointer."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "ptr_cast_mut"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "ptrCastMut"
+rust_variant = "PtrCastMut"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::ptr::const_ptr::<impl *const T>::cast_mut"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Raw-pointer mutability cast preserving provenance and Tree Borrows tag."
+params = [
+  { name = "pointee", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "ptr_cast_const"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "ptrCastConst"
+rust_variant = "PtrCastConst"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::ptr::mut_ptr::<impl *mut T>::cast_const"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Raw-pointer mutability cast preserving provenance and Tree Borrows tag."
+params = [
+  { name = "pointee", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "non_null_dangling"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "nonNullDangling"
+rust_variant = "NonNullDangling"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = [
+  "core::ptr::non_null::NonNull::<T>::dangling",
+  "core::ptr::dangling_mut",
+]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Builds a provenance-free aligned address (without_provenance), outside the MIR model."
+params = [
+  { name = "pointee", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "ptr_eq"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "rawPtrEq"
+rust_variant = "RawPtrEq"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::ptr::eq"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Raw-pointer address comparison, which MIR BinOp::Eq on pointers does not model."
+params = [
+  { name = "pointee", kind = "ty" },
+]
+
+[[intrinsics]]
 id = "hint_unreachable_unchecked"
 tier = "tier2_intrinsic"
 status = "planned"

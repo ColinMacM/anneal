@@ -1851,6 +1851,8 @@ theorem termE {tg : LocalId → TagV2} {W : PtrVal → Prop}
     | ptrCopyFrom _
     | ptrSwap _
     | nonNullNewUnchecked _
+    | ptrWriteBytes _ | ptrCastMut _ | ptrCastConst _ | nonNullDangling _
+    | rawPtrEq _
     | ptrCast _
     | sliceAsPtr _
     | sliceAsMutPtr _

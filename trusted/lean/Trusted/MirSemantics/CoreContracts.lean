@@ -885,6 +885,55 @@ noncomputable def execPtrCopy (m : MemoryState) (elem : MirTy)
               | .ok m' => .ok (.unit, m')
         | _, _ => .error .undefined
 
+/-- Execute `core::ptr::write_bytes::<T>(dst, val, count)` and
+`<*mut T>::write_bytes(self, val, count)`, setting `count * size_of::<T>()`
+bytes at `dst` to the initialized, provenance-free byte `val`
+(`library/core/src/ptr/mod.rs:648-716`, `mut_ptr.rs:1432-1438`,
+`rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+
+> "`dst` must be [valid] for writes of `count * size_of::<T>()` bytes."
+> "`dst` must be properly aligned."
+> "Note that even if the effectively copied size (`count * size_of::<T>()`) is
+> `0`, the pointer must be properly aligned."
+
+The bytes are written untyped, so they need not be a valid `T`. A total byte
+count `>= isizeMaxBytes`, a provenance-free non-zero fill, and a misaligned,
+dead, out-of-bounds, or read-only span fault `.undefined`. A zero-byte fill
+checks alignment through `checkZeroByteCopyPtr`, which accepts an aligned
+provenance-free null pointer, as `write_bytes`'s precondition check
+`maybe_is_aligned_and_not_null(addr, align, zero_size)` does, and fails
+closed with `.unsupported` on unknown or out-of-bounds provenance pointers.
+
+Alignment is required at every count. This follows the documented
+precondition and is stricter than Miri, which reports no undefined behavior
+for a misaligned `write_bytes::<u32>` of `0` or `1` element, so the extra
+fault is conservative rather than a semantic difference. -/
+noncomputable def execPtrWriteBytes (m : MemoryState) (ty : MirTy)
+    (dstPtr : PtrVal) (val : UInt8) (count : Nat) :
+    Except FaultKind (Val × MemoryState) :=
+  if isUnsizedTy ty || !isSupportedV2PointeeTy ty ||
+      !IntWidth.beq dstPtr.width .isize then
+    .error .unsupported
+  else
+    match layoutOfTyV2 ty with
+    | none => .error .unsupported
+    | some lay =>
+      let totalBytes := count * lay.size
+      if !Nat.blt totalBytes isizeMaxBytes then
+        .error .undefined
+      else if Nat.beq totalBytes 0 then
+        match checkZeroByteCopyPtr m true lay.alignLog2 dstPtr with
+        | .error k => .error k
+        | .ok () => .ok (.unit, m)
+      else
+        match dstPtr.allocId with
+        | none => .error .undefined
+        | some dAid =>
+          match writeBytes m ⟨dAid, dstPtr.offsetBytes.toNat⟩ lay.alignLog2
+              (List.replicate totalBytes (AllocByte.init val none)) with
+          | .error k => .error k
+          | .ok m' => .ok (.unit, m')
+
 /-- Execute untyped byte-preserving `core::ptr::swap` and `<*mut T>::swap`
 (`library/core/src/ptr/mod.rs:1245-1331`, `mut_ptr.rs:1508-1514`,
 `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
@@ -1619,6 +1668,17 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
       .error .unsupported
     else
       execPtrCopy m elem srcPtr dstPtr
+        (truncateBits .isize countSv.bits).toNat
+  | .ptrWriteBytes ty,
+      [(.rawPtr dMut dPt, .ptr dstPtr), (.int .i8 false, .scalar valSv),
+       (.int .isize false, .scalar countSv)] =>
+    if !Mutability.beq dMut .mut || !MirTy.beq ty dPt ||
+        !MirTy.beq dstTy .unit || valSv.signed || !valSv.wf ||
+        !IntWidth.beq valSv.width .i8 || countSv.signed || !countSv.wf ||
+        !IntWidth.beq countSv.width .isize then
+      .error .unsupported
+    else
+      execPtrWriteBytes m ty dstPtr (UInt8.ofNat valSv.bits.toNat)
         (truncateBits .isize countSv.bits).toNat
   | .ptrSwap ty,
       [(.rawPtr xMut xPt, .ptr xPtr), (.rawPtr yMut yPt, .ptr yPtr)] =>

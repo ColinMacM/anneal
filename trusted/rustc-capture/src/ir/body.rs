@@ -2599,6 +2599,65 @@ impl Body {
                                     mutability: Mutability::Mut,
                                     pointee: Box::new(pointee.clone()),
                                 } => {}
+                        // `write_bytes(dst: *mut T, val: u8, count: usize)`
+                        // (`Trusted.MirSemantics.execPtrWriteBytes`).
+                        (
+                            CoreCallOp::PtrWriteBytes { ty },
+                            [Ty::RawPtr { mutability: Mutability::Mut, pointee: arg_pt }, val_ty, count_ty],
+                        ) if **arg_pt == *ty
+                            && ty.is_sized()
+                            && ty.is_supported_v2_pointee()
+                            && *val_ty
+                                == Ty::Int(IntTy {
+                                    width: IntWidth::I8,
+                                    signed: false,
+                                })
+                            && *count_ty == usize_ty
+                            && dst_ty == Ty::Unit => {}
+                        // `<*const T>::cast_mut` / `<*mut T>::cast_const`
+                        // change only the mutability, for the pointees
+                        // `ptrIsNull` admits (thin, slice, or `str`).
+                        (
+                            CoreCallOp::PtrCastMut { pointee },
+                            [Ty::RawPtr { mutability: Mutability::Shared, pointee: arg_pt }],
+                        ) if **arg_pt == *pointee
+                            && pointee.is_cast_mutability_pointee()
+                            && dst_ty
+                                == Ty::RawPtr {
+                                    mutability: Mutability::Mut,
+                                    pointee: Box::new(pointee.clone()),
+                                } => {}
+                        (
+                            CoreCallOp::PtrCastConst { pointee },
+                            [Ty::RawPtr { mutability: Mutability::Mut, pointee: arg_pt }],
+                        ) if **arg_pt == *pointee
+                            && pointee.is_cast_mutability_pointee()
+                            && dst_ty
+                                == Ty::RawPtr {
+                                    mutability: Mutability::Shared,
+                                    pointee: Box::new(pointee.clone()),
+                                } => {}
+                        // `NonNull::<T>::dangling()` on the `*mut T` model
+                        // of `NonNull<T>`, and `ptr::dangling_mut::<T>()`.
+                        (CoreCallOp::NonNullDangling { pointee }, [])
+                            if pointee.is_sized()
+                                && pointee.is_supported_v2_pointee()
+                                && dst_ty
+                                    == Ty::RawPtr {
+                                        mutability: Mutability::Mut,
+                                        pointee: Box::new(pointee.clone()),
+                                    } => {}
+                        // `ptr::eq(a: *const T, b: *const T) -> bool`.
+                        (
+                            CoreCallOp::RawPtrEq { pointee },
+                            [
+                                Ty::RawPtr { mutability: Mutability::Shared, pointee: a_pt },
+                                Ty::RawPtr { mutability: Mutability::Shared, pointee: b_pt },
+                            ],
+                        ) if **a_pt == *pointee
+                            && **b_pt == *pointee
+                            && pointee.is_cast_mutability_pointee()
+                            && dst_ty == Ty::Bool => {}
                         (CoreCallOp::UsizeUncheckedSub, [l_ty, r_ty])
                             if *l_ty == usize_ty && *r_ty == usize_ty && dst_ty == usize_ty => {}
                         (
@@ -3588,6 +3647,13 @@ impl Body {
                         | CoreCallOp::PtrWrappingByteSub { .. } => {
                             check_move_definitely_disjoint(args, dst.local)?;
                         }
+                        CoreCallOp::PtrWriteBytes { .. }
+                        | CoreCallOp::PtrCastMut { .. }
+                        | CoreCallOp::PtrCastConst { .. }
+                        | CoreCallOp::NonNullDangling { .. }
+                        | CoreCallOp::RawPtrEq { .. } => {
+                            check_move_definitely_disjoint(args, dst.local)?;
+                        }
                         _ => {}
                     }
                     let is_diverging_panic = matches!(op, CoreCallOp::PanicAbort);
@@ -4473,6 +4539,11 @@ impl Body {
                         | CoreCallOp::PtrCopyFrom { elem: ty }
                         | CoreCallOp::PtrSwap { ty }
                         | CoreCallOp::NonNullNewUnchecked { pointee: ty }
+                        | CoreCallOp::PtrWriteBytes { ty }
+                        | CoreCallOp::PtrCastMut { pointee: ty }
+                        | CoreCallOp::PtrCastConst { pointee: ty }
+                        | CoreCallOp::NonNullDangling { pointee: ty }
+                        | CoreCallOp::RawPtrEq { pointee: ty }
                         | CoreCallOp::MemReplace { ty }
                         | CoreCallOp::MemSwap { ty }
                         | CoreCallOp::ManuallyDropNew { ty }

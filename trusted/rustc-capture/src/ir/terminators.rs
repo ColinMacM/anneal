@@ -482,6 +482,28 @@ pub enum CoreCallOp {
     NonNullNewUnchecked {
         pointee: Ty,
     },
+    /// `core::ptr::write_bytes<T>(dst: *mut T, val: u8, count: usize)` and
+    /// `<*mut T>::write_bytes(self, val: u8, count: usize)`.
+    PtrWriteBytes {
+        ty: Ty,
+    },
+    /// `<*const T>::cast_mut(self) -> *mut T`.
+    PtrCastMut {
+        pointee: Ty,
+    },
+    /// `<*mut T>::cast_const(self) -> *const T`.
+    PtrCastConst {
+        pointee: Ty,
+    },
+    /// `core::ptr::NonNull::<T>::dangling() -> NonNull<T>` (on the `*mut T`
+    /// model of `NonNull<T>`) and `core::ptr::dangling_mut<T>() -> *mut T`.
+    NonNullDangling {
+        pointee: Ty,
+    },
+    /// `core::ptr::eq<T>(a: *const T, b: *const T) -> bool`.
+    RawPtrEq {
+        pointee: Ty,
+    },
     /// `core::slice::<impl [T]>::as_ptr(&self) -> *const T`.
     SliceAsPtr {
         elem: Ty,
@@ -1005,6 +1027,10 @@ impl Terminator {
                     | CoreCallOp::PtrNull { pointee, .. }
                     | CoreCallOp::PtrIsAligned { pointee, .. }
                     | CoreCallOp::NonNullNewUnchecked { pointee }
+                    | CoreCallOp::PtrCastMut { pointee }
+                    | CoreCallOp::PtrCastConst { pointee }
+                    | CoreCallOp::NonNullDangling { pointee }
+                    | CoreCallOp::RawPtrEq { pointee }
                     | CoreCallOp::MemAlignOfVal { pointee }
                     | CoreCallOp::BoxNew { pointee } => 1 + pointee.ast_nodes(),
                     CoreCallOp::SliceIndexRange { elem, .. }
@@ -1048,6 +1074,7 @@ impl Terminator {
                     | CoreCallOp::PtrRead { ty, .. }
                     | CoreCallOp::PtrWrite { ty }
                     | CoreCallOp::PtrSwap { ty }
+                    | CoreCallOp::PtrWriteBytes { ty }
                     | CoreCallOp::PartialEqNe { ty }
                     | CoreCallOp::DefaultVal { ty }
                     | CoreCallOp::ScalarClone { ty } => 1 + ty.ast_nodes(),

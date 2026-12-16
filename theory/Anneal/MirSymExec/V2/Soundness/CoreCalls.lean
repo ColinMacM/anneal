@@ -157,6 +157,11 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .ptrCopyFrom _ => false
   | .ptrSwap _ => false
   | .nonNullNewUnchecked _ => false
+  | .ptrWriteBytes _ => false
+  | .ptrCastMut _ => false
+  | .ptrCastConst _ => false
+  | .nonNullDangling _ => false
+  | .rawPtrEq _ => false
   | .sliceAsPtr _ => false
   | .sliceAsMutPtr _ => false
   | .sliceFromRawParts _ => false
@@ -717,6 +722,8 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | ptrWriteUnaligned _ | ptrCopyNonoverlapping _ _
   | ptrCopyFromNonoverlapping _
   | nonNullNewUnchecked _
+  | ptrWriteBytes _ | ptrCastMut _ | ptrCastConst _ | nonNullDangling _
+  | rawPtrEq _
   | ptrRead _ _
   | ptrWrite _
   | ptrCopy _ _

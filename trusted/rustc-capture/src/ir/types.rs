@@ -1978,6 +1978,16 @@ impl Ty {
             || matches!(self, Self::Atomic { inner } if inner.is_atomic_elem_v2())
     }
 
+    /// Whether `self` is a pointee admitted by the address-only raw-pointer
+    /// `CoreCallOp`s `PtrCastMut`, `PtrCastConst`, and `RawPtrEq` (matching
+    /// `Trusted.MirSemantics.isAddrOnlyPointeeTyV2`): a sized admitted thin
+    /// pointee, a slice of [`Self::is_sized_no_ref`] elements, or `str`.
+    pub fn is_cast_mutability_pointee(&self) -> bool {
+        (self.is_sized() && self.is_supported_v2_pointee())
+            || matches!(self, Self::Slice { elem } if elem.is_sized_no_ref())
+            || matches!(self, Self::Str)
+    }
+
     /// Whether `self` is a layout-verified, provenance-free, heap-handle-free
     /// Profile v2 data type admitted for byte-level `CastKind::Transmute`
     /// (matching `Trusted.MirSemantics.isTransmuteDataTyV2`): primitives,

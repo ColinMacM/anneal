@@ -1721,3 +1721,39 @@ fixture_module = "CoreContractsRefutations"
 theorem_name = "refute_core_fmt_write_str_guards"
 sanity_module = "CoreContractsSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_contract_ptr_write_bytes_zero_count_align"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "ptrWriteBytes checks alignment of dst even when count * size_of::<T>() is 0"
+anchor = '''
+        match checkZeroByteCopyPtr m true lay.alignLog2 dstPtr with
+        | .error k => .error k
+        | .ok () => .ok (.unit, m)'''
+replacement = '''
+        match (Except.ok () : Except FaultKind Unit) with
+        | .error k => .error k
+        | .ok () => .ok (.unit, m)'''
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_contract_ptr_write_bytes_guards"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_contract_ptr_write_bytes_no_prov"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "ptrWriteBytes faults .undefined on a non-zero write through a provenance-free pointer"
+anchor = '''
+        match dstPtr.allocId with
+        | none => .error .undefined
+        | some dAid =>'''
+replacement = '''
+        match dstPtr.allocId with
+        | none => .ok (.unit, m)
+        | some dAid =>'''
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_contract_ptr_write_bytes_guards"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false
