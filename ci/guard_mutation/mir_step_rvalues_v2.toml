@@ -1537,3 +1537,31 @@ fixture_module = "StepRvaluesRefutations"
 theorem_name = "refute_step_v2_reify_and_unsafe_fn_ptr"
 sanity_module = "StepRvaluesSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_ptr_transmute_rejects_int_pun"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/RvaluesV2.lean"
+target_module = "Trusted/MirSemantics/Step/RvaluesV2"
+description = "a pointer-bearing Tree Borrows transmute fails closed when pointer bytes land on a non-pointer field"
+anchor = """
+        else if !tbValBytesProvOk bytes v castTy || !tbDataPtrsNoFnProv v castTy then"""
+replacement = """
+        else if !tbDataPtrsNoFnProv v castTy then"""
+fixture_module = "StepRvaluesRefutations"
+theorem_name = "refute_tb_ptr_transmute_guards"
+sanity_module = "StepRvaluesSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_ptr_transmute_rejects_fn_prov"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/RvaluesV2.lean"
+target_module = "Trusted/MirSemantics/Step/RvaluesV2"
+description = "a pointer-bearing Tree Borrows transmute fails closed when function-pointer bytes land on a raw pointer"
+anchor = """
+        else if !tbValBytesProvOk bytes v castTy || !tbDataPtrsNoFnProv v castTy then"""
+replacement = """
+        else if !tbValBytesProvOk bytes v castTy then"""
+fixture_module = "StepRvaluesRefutations"
+theorem_name = "refute_tb_ptr_transmute_guards"
+sanity_module = "StepRvaluesSanity"
+needs_wf_helper = false

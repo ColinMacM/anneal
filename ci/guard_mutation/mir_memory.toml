@@ -1016,3 +1016,19 @@ fixture_module = "MemoryRefutations"
 theorem_name = "refute_mem_v2_ptr_wrapping_sub_modular"
 sanity_module = "MemorySanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_collect_mem_tags_whole_pointer"
+target_file = "trusted/lean/Trusted/MirSemantics/Memory.lean"
+target_module = "Trusted/MirSemantics/Memory"
+description = "a Tree Borrows copy moves a stored pointer tag only when all 8 pointer bytes are copied"
+anchor = """
+    if Nat.beq m.allocId aid && Nat.ble off m.byteOffset &&
+        Nat.ble (m.byteOffset + 8) (off + size) then"""
+replacement = """
+    if Nat.beq m.allocId aid && Nat.ble off m.byteOffset &&
+        true then"""
+fixture_module = "MemoryRefutations"
+theorem_name = "refute_tb_collect_mem_tags_whole_pointer"
+sanity_module = "MemorySanity"
+needs_wf_helper = false

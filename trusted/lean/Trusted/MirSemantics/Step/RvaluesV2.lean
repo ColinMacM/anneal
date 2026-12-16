@@ -2989,6 +2989,88 @@ noncomputable def evalFloatUnOpRvalueTb (bodyLocals : List MirTy)
             | .ok res => .ok (res, .none, ls1, ts1, st1)
   | _ => .error .unsupported
 
+/-- Types admitted on either side of a pointer-bearing `CastKind::Transmute`
+under Tree Borrows (`isPtrTransmutePairTb`): Tree Borrows structs of raw
+pointers and data (`isSupportedTbStructTy`), raw pointers and the structs and
+arrays of raw pointers and data that may sit in a pointer-bearing union
+(`isPtrUnionFieldTyTb`), and pointer-bearing unions (`isPtrUnionTyTb`), all
+without references or heap handles. -/
+noncomputable def isPtrTransmuteTyTb (ty : MirTy) : Bool :=
+  (isSupportedTbStructTy ty || isPtrUnionFieldTyTb ty || isPtrUnionTyTb ty) &&
+    !tyHasRefV2 ty && !tyHasHeapHandleV2 ty && !isUnsizedTy ty
+
+/-- Return `true` when `CastKind::Transmute` from `srcTy` to `castTy` is a
+pointer-bearing byte reinterpretation that `evalPtrTransmuteTb` executes under
+Tree Borrows: both types satisfy `isPtrTransmuteTyTb`, at least one holds a raw
+pointer, and both have the same `rustc` size and alignment (for example
+`MaybeUninit<S> -> S`, or two `#[repr(C)]` structs whose pointer fields sit at
+the same offsets). Pairs of raw pointers keep the existing
+`isRawPtrTransmutePairV2` path. -/
+noncomputable def isPtrTransmutePairTb (srcTy castTy : MirTy) : Bool :=
+  isPtrTransmuteTyTb srcTy && isPtrTransmuteTyTb castTy &&
+    (tyHasRawPtrTb srcTy || tyHasRawPtrTb castTy) &&
+    !isRawPtrTransmutePairV2 srcTy castTy &&
+    match layoutOfTyV2 srcTy, layoutOfTyV2 castTy with
+    | Option.some sLay, Option.some dLay =>
+      Nat.beq sLay.size dLay.size && Nat.beq sLay.alignLog2 dLay.alignLog2
+    | _, _ => false
+
+mutual
+  /-- Return `true` when no raw pointer in `v : ty` carries the reserved
+  symbolic function-pointer provenance `some 0`, and no pointer-bearing union
+  byte does: function-pointer bytes reinterpreted as a data pointer fail
+  closed, since their offset is a body index rather than an address. -/
+  noncomputable def tbDataPtrsNoFnProv : Val → MirTy → Bool
+    | .ptr p, .rawPtr _ _ =>
+      match p.allocId with
+      | Option.some 0 => false
+      | _ => true
+    | .tuple vs, .struct_ _ fs => tbDataPtrsNoFnProvList vs fs
+    | .array vs, .array elem _ => tbDataPtrsNoFnProvArray elem vs
+    | .bytes bs, .union_ _ _ => !anyByteHasZeroProv bs
+    | _, _ => true
+
+  noncomputable def tbDataPtrsNoFnProvList : List Val → List MirTy → Bool
+    | v :: vs, t :: ts => tbDataPtrsNoFnProv v t && tbDataPtrsNoFnProvList vs ts
+    | _, _ => true
+
+  noncomputable def tbDataPtrsNoFnProvArray (elem : MirTy) : List Val → Bool
+    | v :: vs => tbDataPtrsNoFnProv v elem && tbDataPtrsNoFnProvArray elem vs
+    | [] => true
+end
+
+/-- Evaluate a pointer-bearing `CastKind::Transmute` (`isPtrTransmutePairTb`)
+of `srcVal : srcTy` with tags `srcTag` under Tree Borrows. The result is the
+value of `castTy` whose bytes are the bytes of `srcVal`, provenance included
+(Miri's transmute is a typed copy that keeps provenance), and the result's
+pointers keep the tags of the source pointers at the same byte offsets:
+
+- uninitialized bytes or invalid bit patterns at `castTy` (`decodeValV2`
+  returns `none`, or `checkValV2` fails) are undefined behavior;
+- pointer bytes that land at a non-pointer position of `castTy` (an integer
+  pun) fail closed with `.unsupported` (`tbValBytesProvOk`), as do
+  function-pointer bytes that land at a raw pointer (`tbDataPtrsNoFnProv`);
+- a result pointer whose source bytes were not one whole tagged pointer at the
+  same offset has no tag, so every access through it faults `.undefined`. -/
+noncomputable def evalPtrTransmuteTb (srcTy : MirTy) (srcVal : Val)
+    (srcTag : TbTagVal) (castTy : MirTy) : Except FaultKind (Val × TbTagVal) :=
+  if !isPtrTransmutePairTb srcTy castTy then
+    .error .unsupported
+  else
+    match encodeValV2 profileV2TargetEndian srcTy srcVal with
+    | .error k => .error k
+    | .ok bytes =>
+      match decodeValV2 profileV2TargetEndian castTy bytes with
+      | .error k => .error k
+      | .ok Option.none => .error .undefined
+      | .ok (Option.some v) =>
+        if !checkValV2 v castTy then .error .undefined
+        else if !tbValBytesProvOk bytes v castTy || !tbDataPtrsNoFnProv v castTy then
+          .error .unsupported
+        else
+          let srcTags := tbRecordValTags 0 0 srcTy srcVal srcTag []
+          .ok (v, tbReadValTags 0 0 castTy v srcTags)
+
 /-- Evaluate an `Rvalue` into `dstTy` (with optional unprojected destination
 local `dstIdOpt`) in a single TB-aware pass without re-invoking `evalRvalueV2`
 on stale state. -/
@@ -3204,6 +3286,9 @@ noncomputable def evalRvalueTb (tmeta : TbTypeMeta) (dstIdOpt : Option LocalId)
           andThen (tbReborrowVal st1 Option.none .default_ false castTy res tval
               dstFacts dstPtSizeOpt vtables)
             fun (st2, tv') => .ok (res, tv', ls1, ts1, st2)
+      else if isPtrTransmutePairTb srcTy castTy then
+        andThen (evalPtrTransmuteTb srcTy val tval castTy) fun (res, resTag) =>
+          .ok (res, resTag, ls1, ts1, st1)
       else
         andThen (evalBitsTransmuteV2 srcTy val castTy) fun res =>
           let resTag := if isRawPtrTransmutePairV2 srcTy castTy then tval else .none
@@ -3414,19 +3499,24 @@ noncomputable def evalRvalueTb (tmeta : TbTypeMeta) (dstIdOpt : Option LocalId)
         let vs := argValues typedVals
         if !typedArgsMatchV2 typedVals fieldTys || !checkValV2List vs fieldTys then .error .unsupported
         else finishAgg st1 (.tuple vs) (.seq tagVals) ls1 ts1
+  -- A pointer-bearing union (`isPtrUnionTyTb`) takes the field value's
+  -- pointer tags by byte offset; Miri does not retag a union aggregate.
   | .aggregateUnion unionTy fieldIdx valOp =>
     match unionTy with
     | .union_ _ fs =>
-      if !MirTy.beq dstTy unionTy || !isSupportedV2DataTy unionTy then .error .unsupported
+      if !MirTy.beq dstTy unionTy || !isSupportedUnionTy unionTy then .error .unsupported
       else match layoutOfTyV2 unionTy, getElem? fs fieldIdx with
         | Option.some uLay, Option.some fTy =>
-          andThen (evalSomeOp valOp) fun (argTy, argVal, _, ls1, ts1, st1) =>
+          andThen (evalSomeOp valOp) fun (argTy, argVal, argTag, ls1, ts1, st1) =>
             if !MirTy.beq argTy fTy || !checkValV2 argVal fTy then .error .unsupported
             else andThen (encodeValV2 profileV2TargetEndian fTy argVal) fun fBytes =>
-              if !Nat.ble fBytes.length uLay.size || !unionBytesNoProv fBytes then .error .unsupported
+              if !Nat.ble fBytes.length uLay.size || !unionBytesAdmitted unionTy fBytes then
+                .error .unsupported
               else
                 let uBytes := fBytes ++ List.replicate (uLay.size - fBytes.length) .uninit
-                .ok (.bytes uBytes, .none, ls1, ts1, st1)
+                let uTag : TbTagVal :=
+                  if isPtrUnionTyTb unionTy then .bytes (tbTyByteTags 0 fTy argTag []) else .none
+                .ok (.bytes uBytes, uTag, ls1, ts1, st1)
         | _, _ => .error .unsupported
     | _ => .error .unsupported
   | .aggregateRawPtr pointeeTy mutability dataOp metaOp =>

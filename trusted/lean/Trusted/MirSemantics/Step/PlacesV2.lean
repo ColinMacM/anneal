@@ -289,12 +289,12 @@ noncomputable def projectOneElemV2 (ty : MirTy) (v : Val)
     | .union_ l fs =>
       match v with
       | .bytes bs =>
-        if !isSupportedV2DataTy (.union_ l fs) then
+        if !isSupportedUnionTy (.union_ l fs) then
           .error .unsupported
         else
           match layoutOfTyV2 (.union_ l fs), getElem? fs idx with
           | some uLay, some elemTy =>
-            if !Nat.beq bs.length uLay.size || !unionBytesNoProv bs ||
+            if !Nat.beq bs.length uLay.size || !unionBytesAdmitted (.union_ l fs) bs ||
                 !MirTy.beq elemTy fTy then
               .error .unsupported
             else
@@ -306,7 +306,15 @@ noncomputable def projectOneElemV2 (ty : MirTy) (v : Val)
                 else
                   match decodeValV2 profileV2TargetEndian elemTy
                       (bs.take fLay.size) with
-                  | .ok (some dv) => .ok (elemTy, dv)
+                  | .ok (some dv) =>
+                    -- Reading a field of a pointer-bearing union must not
+                    -- reinterpret pointer bytes as non-pointer data (an
+                    -- integer pun): such bytes fail closed, as for a typed
+                    -- load from memory (`tbCheckMemProvOk`).
+                    if !tbValBytesProvOk (bs.take fLay.size) dv elemTy then
+                      .error .unsupported
+                    else
+                      .ok (elemTy, dv)
                   | .ok none => .error .undefined
                   | .error k => .error k
           | _, _ => .error .unsupported
@@ -415,7 +423,7 @@ noncomputable def projectMemoryLayoutV2 :
         | .ok (leafTy, subOff) => .ok (leafTy, off + subOff)
     | _, _ => .error .unsupported
   | .union_ l fs, .field idx fTy :: rest =>
-    if !isSupportedV2DataTy (.union_ l fs) then
+    if !isSupportedUnionTy (.union_ l fs) then
       .error .unsupported
     else
       match layoutOfTyV2 (.union_ l fs), getElem? fs idx with
@@ -1802,7 +1810,13 @@ noncomputable def tbProjectValField (ty : MirTy) (v : Val) (tval : TbTagVal) :
     | _, _, _ => .none
   | proj :: rest =>
     match projectOneElemV2 ty v proj with
-    | .ok (eTy, eV) => tbProjectValField eTy eV (tbProjectOneElem ty tval proj) rest
+    | .ok (eTy, eV) =>
+      -- Every union field sits at byte offset 0, so the field's tags are the
+      -- union's byte-indexed tags read back at the field's type.
+      let eT := match ty, tval, proj with
+        | .union_ _ _, .bytes ts, .field _ _ => tbReadValTags 0 0 eTy eV (tbByteTagsAsMemTags ts)
+        | _, _, _ => tbProjectOneElem ty tval proj
+      tbProjectValField eTy eV eT rest
     | .error _ => .none
 
 /-- Pad a `TbTagVal` sequence with `.none` up to `len` elements so immediate
@@ -1867,6 +1881,12 @@ noncomputable def tbUpdateTagAtProj :
       | Option.some fTy =>
         tbUpdateChildTag (fun s => tbUpdateTagAtProj fTy s rest newT) fs.length idx ts rest newT
     | _ => .error .unsupported
+  -- Writing a whole union field replaces the bytes at `[0, size)` of the
+  -- field, so the union's byte-indexed tags become the new field value's tags
+  -- (tags of any longer field's tail are dropped). Writes below a union field
+  -- drop every tag.
+  | .union_ _ _, _, [.field _ fTy], newT =>
+    .ok (.bytes (tbTyByteTags 0 fTy newT []))
   | .union_ _ _, _, .field _ _ :: _, _ =>
     .ok .none
   | .rangeTo (.int .isize false), _, .field 0 (.int .isize false) :: [], _

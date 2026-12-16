@@ -1097,4 +1097,18 @@ theorem refute_tb_move_deinit_writes :
       .error .undefined :=
   rfl
 
+/-- Guard `tb_union_field_read_rejects_int_pun`: reading the `usize` field of a
+pointer-bearing union `union { p: *mut u8, n: usize }` whose bytes hold a
+pointer fails closed with `.unsupported` rather than stripping the pointer's
+provenance, while reading the pointer field decodes the pointer. -/
+theorem refute_tb_union_field_read_rejects_int_pun :
+    let ptrU8 : MirTy := .rawPtr .mut (.int .i8 false)
+    let u : MirTy := .union_ ⟨70, 8, 3, [0, 0]⟩ [ptrU8, .int .isize false]
+    let ptrBytes : List AllocByte := List.replicate 8 (AllocByte.init 0 (some 1))
+    projectOneElemV2 u (.bytes ptrBytes) (.field 1 (.int .isize false)) =
+      .error .unsupported ∧
+    projectOneElemV2 u (.bytes ptrBytes) (.field 0 ptrU8) =
+      .ok (ptrU8, .ptr ⟨some 1, 0, .isize⟩) :=
+  ⟨rfl, rfl⟩
+
 end GuardMutation

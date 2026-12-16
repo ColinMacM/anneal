@@ -827,6 +827,62 @@ noncomputable def execPtrCopyNonoverlapping (m : MemoryState) (elem : MirTy)
                 | .ok m' => .ok (.unit, m')
         | _, _ => .error .undefined
 
+/-- Pointee types whose bytes `execPtrCopyBytesTb` copies under Tree Borrows:
+sized Profile v2 pointees (`isSupportedV2PointeeTy`), raw pointers and the
+structs and arrays of raw pointers and data that may sit in a pointer-bearing
+union (`isPtrUnionFieldTyTb`), and pointer-bearing unions themselves
+(`isPtrUnionTyTb`). -/
+noncomputable def isPtrCopyElemTyTb (elem : MirTy) : Bool :=
+  !isUnsizedTy elem &&
+    (isSupportedV2PointeeTy elem || isPtrUnionFieldTyTb elem || isPtrUnionTyTb elem)
+
+/-- Memory effect of `copy_nonoverlapping` (the `CoreCallOp`s and the
+`intrinsicCopyNonoverlapping` statement) under Tree Borrows: the memory checks
+of `execPtrCopyNonoverlapping`, except that copied bytes keep
+their pointer provenance (`library/core/src/ptr/mod.rs:439-473`,
+`rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`: "The copy is
+'untyped' in the sense that data may be uninitialized or otherwise violate the
+requirements of `T`. The initialization state is preserved exactly."), as
+Miri's `mem_copy` copies provenance. Callers move the Tree Borrows
+tags of the pointers that are copied whole; a pointer copied in part has no
+tag at its destination, so every access through it faults. -/
+noncomputable def execPtrCopyBytesTb (m : MemoryState) (elem : MirTy)
+    (srcPtr dstPtr : PtrVal) (count : Nat) : Except FaultKind MemoryState :=
+  if !isPtrCopyElemTyTb elem ||
+      !IntWidth.beq srcPtr.width .isize || !IntWidth.beq dstPtr.width .isize then
+    .error .unsupported
+  else
+    match layoutOfTyV2 elem with
+    | Option.none => .error .unsupported
+    | Option.some lay =>
+      let totalBytes := count * lay.size
+      if !Nat.blt totalBytes isizeMaxBytes then
+        .error .undefined
+      else if Nat.beq totalBytes 0 then
+        match checkZeroByteCopyPtr m false lay.alignLog2 srcPtr,
+            checkZeroByteCopyPtr m true lay.alignLog2 dstPtr with
+        | .error k, _ => .error k
+        | _, .error k => .error k
+        | .ok (), .ok () => .ok m
+      else
+        match srcPtr.allocId, dstPtr.allocId with
+        | Option.some sAid, Option.some dAid =>
+          let sOff := srcPtr.offsetBytes.toNat
+          let dOff := dstPtr.offsetBytes.toNat
+          if Nat.beq sAid dAid &&
+              !(Nat.ble (sOff + totalBytes) dOff || Nat.ble (dOff + totalBytes) sOff) then
+            .error .undefined
+          else
+            match readBytes m ⟨sAid, sOff⟩ totalBytes lay.alignLog2 with
+            | .error k => .error k
+            | .ok bytes =>
+              -- Function-pointer bytes carry the reserved symbolic provenance
+              -- `some 0`, whose offset is a body index rather than an address,
+              -- so moving them where a data pointer may be read fails closed.
+              if anyByteHasZeroProv bytes then .error .unsupported
+              else writeBytes m ⟨dAid, dOff⟩ lay.alignLog2 bytes
+        | _, _ => .error .undefined
+
 /-- Execute untyped byte-preserving `core::ptr::copy` (and
 `<*const T>::copy_to`, `<*mut T>::copy_to`, and `<*mut T>::copy_from` with
 swapped `src`/`dst`), copying `count * size_of::<elem>()` bytes with `memmove`

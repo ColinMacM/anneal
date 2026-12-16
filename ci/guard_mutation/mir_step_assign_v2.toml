@@ -628,10 +628,8 @@ anchor = '''
                 | .error k => .fault k
                 | .ok st3 =>
                   let tags3 :=
-                    match dstPtr.allocId with
-                    | Option.some dAid =>
-                      tbClearMemTagsRange dAid dstPtr.offsetBytes.toNat totalBytes st3.memTags
-                    | Option.none => st3.memTags
+                    tbCopyMemTags srcPtr.allocId srcPtr.offsetBytes.toNat dstPtr.allocId
+                      dstPtr.offsetBytes.toNat totalBytes st1.memTags st3.memTags
                   .step { st3 with
                     mem := mem2
                     memTags := tags3

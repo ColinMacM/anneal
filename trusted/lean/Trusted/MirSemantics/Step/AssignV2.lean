@@ -165,12 +165,12 @@ noncomputable def updateValAtProjV2 :
       | _, _ => .error .unsupported
     | _ => .error .unsupported
   | .union_ l fs, .bytes bs, .field idx fTy :: rest, newVal =>
-    if !isSupportedV2DataTy (.union_ l fs) then
+    if !isSupportedUnionTy (.union_ l fs) then
       .error .unsupported
     else
       match layoutOfTyV2 (.union_ l fs), getElem? fs idx with
       | some uLay, some elemTy =>
-        if !Nat.beq bs.length uLay.size || !unionBytesNoProv bs ||
+        if !Nat.beq bs.length uLay.size || !unionBytesAdmitted (.union_ l fs) bs ||
             !MirTy.beq elemTy fTy then
           .error .unsupported
         else
@@ -191,14 +191,20 @@ noncomputable def updateValAtProjV2 :
                   | .error k => .error k
                   | .ok none => .error .undefined
                   | .ok (some oldElem) =>
-                    updateValAtProjV2 elemTy oldElem rest newVal
+                    -- Re-encoding the decoded field must not drop pointer
+                    -- provenance from bytes that the field's type reads as
+                    -- non-pointer data.
+                    if !tbValBytesProvOk (bs.take fLay.size) oldElem elemTy then
+                      .error .unsupported
+                    else
+                      updateValAtProjV2 elemTy oldElem rest newVal
               match updRes with
               | .error k => .error k
               | .ok elem' =>
                 match encodeValV2 profileV2TargetEndian elemTy elem' with
                 | .error k => .error k
                 | .ok fBytes =>
-                  if !unionBytesNoProv fBytes then
+                  if !unionBytesAdmitted (.union_ l fs) fBytes then
                     .error .unsupported
                   else
                     match overwriteBytesAt bs 0 fBytes with
@@ -501,7 +507,7 @@ noncomputable def writePlaceDestV2 (locals : List LocalSlot)
       | some (.immediate none) =>
         match baseTy, projs with
         | .union_ l fs, [.field _ _] =>
-          if !isSupportedV2DataTy (.union_ l fs) then
+          if !isSupportedUnionTy (.union_ l fs) then
             .error .unsupported
           else
             match layoutOfTyV2 (.union_ l fs) with
@@ -2506,9 +2512,11 @@ noncomputable def evalStatementTb (tmeta : TbTypeMeta) (body : Body)
           .fault .unsupported
         else
           let countNat := (truncateBits .isize countSv.bits).toNat
-          match execPtrCopyNonoverlapping st1.mem elem srcPtr dstPtr countNat with
+          -- The copy keeps pointer provenance and moves the tags of wholly
+          -- copied pointers (`execPtrCopyBytesTb`, `tbCopyMemTags`).
+          match execPtrCopyBytesTb st1.mem elem srcPtr dstPtr countNat with
           | .error k => .fault k
-          | .ok (_, mem2) =>
+          | .ok mem2 =>
             let totalBytes := countNat * lay.size
             if Nat.beq totalBytes 0 then
               .step { st1 with
@@ -2526,10 +2534,8 @@ noncomputable def evalStatementTb (tmeta : TbTypeMeta) (body : Body)
                 | .error k => .fault k
                 | .ok st3 =>
                   let tags3 :=
-                    match dstPtr.allocId with
-                    | Option.some dAid =>
-                      tbClearMemTagsRange dAid dstPtr.offsetBytes.toNat totalBytes st3.memTags
-                    | Option.none => st3.memTags
+                    tbCopyMemTags srcPtr.allocId srcPtr.offsetBytes.toNat dstPtr.allocId
+                      dstPtr.offsetBytes.toNat totalBytes st1.memTags st3.memTags
                   .step { st3 with
                     mem := mem2
                     memTags := tags3

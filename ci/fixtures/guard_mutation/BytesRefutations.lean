@@ -2490,4 +2490,14 @@ theorem refute_bytes_v2_fnptr_zero_prov_guards :
       .ok (some (.ptr ⟨some 0, UInt64.ofNat 1, .isize⟩)) :=
   ⟨rfl, rfl, rfl, rfl⟩
 
+/-- Guard `union_data_bytes_reject_prov`: a pointer-free union (here
+`MaybeUninit<u64>`) never holds pointer bytes, so decoding pointer bytes at it
+fails closed with `.unsupported`; only pointer-bearing unions keep them. -/
+theorem refute_union_data_bytes_reject_prov :
+    let muU64 : MirTy :=
+      .union_ ⟨78, 8, 3, [0, 0]⟩ [.unit, .struct_ ⟨79, 8, 3, [0]⟩ [.int .i64 false]]
+    decodeValV2 profileV2TargetEndian muU64
+      (List.replicate 8 (AllocByte.init 0 (some 1))) = .error .unsupported :=
+  rfl
+
 end GuardMutation

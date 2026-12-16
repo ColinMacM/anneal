@@ -1300,4 +1300,25 @@ theorem refute_core_fmt_write_str_guards :
     execFmtWriteStrOutcome mem okArgs fmtResTy 2 = .panicked :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Guard `tb_ptr_copy_rejects_fn_prov`: the provenance-preserving Tree Borrows
+`copy_nonoverlapping` fails closed with `.unsupported` on function-pointer
+bytes (symbolic provenance `some 0`) and copies data-pointer bytes. -/
+theorem refute_tb_ptr_copy_rejects_fn_prov :
+    let mkAlloc (aid : Nat) (bs : List AllocByte) : Allocation :=
+      { allocId := aid, alignLog2 := 3, mutability := .mut, bytes := bs, live := true }
+    let dst : Allocation := mkAlloc 2 (List.replicate 8 .uninit)
+    let fnMem : MemoryState :=
+      { nextAllocId := 3,
+        allocations := [mkAlloc 1 (List.replicate 8 (AllocByte.init 1 (some 0))), dst] }
+    let dataMem : MemoryState :=
+      { nextAllocId := 3,
+        allocations := [mkAlloc 1 (List.replicate 8 (AllocByte.init 0 (some 1))), dst] }
+    execPtrCopyBytesTb fnMem (.int .i8 false) ⟨some 1, 0, .isize⟩ ⟨some 2, 0, .isize⟩ 8 =
+      .error .unsupported ∧
+    (match execPtrCopyBytesTb dataMem (.int .i8 false) ⟨some 1, 0, .isize⟩
+        ⟨some 2, 0, .isize⟩ 8 with
+     | .ok _ => true
+     | .error _ => false) = true :=
+  ⟨rfl, rfl⟩
+
 end GuardMutation

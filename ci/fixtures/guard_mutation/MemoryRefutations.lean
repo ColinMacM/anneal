@@ -512,4 +512,12 @@ theorem refute_mem_v2_ptr_wrapping_sub_modular :
     (ptrWrappingAdd 4 p1 1).offsetBytes = 0 :=
   ⟨rfl, rfl, rfl⟩
 
+/-- Guard `tb_collect_mem_tags_whole_pointer`: a Tree Borrows copy moves the tag
+of a stored pointer only when all 8 of the pointer's bytes lie inside the
+copied range, so copying 4 of its bytes moves no tag. -/
+theorem refute_tb_collect_mem_tags_whole_pointer :
+    tbCollectMemTagsRange 1 0 4 [{ allocId := 1, byteOffset := 0, tag := 7 }] = [] ∧
+    tbCollectMemTagsRange 1 0 8 [{ allocId := 1, byteOffset := 0, tag := 7 }] = [(0, 7)] :=
+  ⟨rfl, rfl⟩
+
 end GuardMutation

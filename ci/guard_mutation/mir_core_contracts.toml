@@ -1721,3 +1721,19 @@ fixture_module = "CoreContractsRefutations"
 theorem_name = "refute_core_fmt_write_str_guards"
 sanity_module = "CoreContractsSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_ptr_copy_rejects_fn_prov"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "the provenance-preserving Tree Borrows copy refuses function-pointer bytes"
+anchor = """
+              if anyByteHasZeroProv bytes then .error .unsupported
+              else writeBytes m ⟨dAid, dOff⟩ lay.alignLog2 bytes"""
+replacement = """
+              if false then .error .unsupported
+              else writeBytes m ⟨dAid, dOff⟩ lay.alignLog2 bytes"""
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_tb_ptr_copy_rejects_fn_prov"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false

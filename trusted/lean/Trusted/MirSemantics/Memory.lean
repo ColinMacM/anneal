@@ -821,12 +821,20 @@ execution (`mirProfileVersion = 3`). Kept separate from `MemoryState`'s fields
 so Profile v1 and Profile v2 proofs and `MemoryState.mk` callers remain
 definitionally untouched. -/
 
-/-- Structural Tree Borrows provenance tag tree parallel to `Val`. -/
+/-- Structural Tree Borrows provenance tag tree parallel to `Val`.
+
+`bytes tags` tags a union byte image (`Val.bytes`): each `(off, tag)` entry
+records that the 8 bytes at `[off, off + 8)` are a pointer whose Tree Borrows
+tag is `tag`, mirroring the stored `MemPtrTag` entries of a union in memory.
+Miri keeps provenance on every byte of a union, so copying a union value
+preserves its pointers' tags. An offset without an entry has no tag, and any
+access through a pointer decoded there faults `.undefined`. -/
 inductive TbTagVal where
   | none
   | ptrTag (tag? : Option Nat)
   | seq (elems : List TbTagVal)
   | some (inner : TbTagVal)
+  | bytes (tags : List (Nat × Nat))
 
 /-- Stored pointer provenance tag inside `MemoryState` at
 `(allocId, byteOffset)`. -/
@@ -948,6 +956,64 @@ noncomputable def tbLookupMemTag (aid off : Nat) :
   | m :: rest =>
     if Nat.beq m.allocId aid && Nat.beq m.byteOffset off then Option.some m.tag
     else tbLookupMemTag aid off rest
+
+/-- Collect the stored pointer tags of allocation `aid` whose 8-byte span
+`[m.byteOffset, m.byteOffset + 8)` lies within `[off, off + size)`, as
+`(m.byteOffset - off, m.tag)` byte-indexed entries in `tags` order. Tags of
+pointers that straddle the range boundary are dropped, so a partially copied
+pointer has no tag. -/
+noncomputable def tbCollectMemTagsRange (aid off size : Nat) :
+    List MemPtrTag → List (Nat × Nat)
+  | [] => []
+  | m :: rest =>
+    if Nat.beq m.allocId aid && Nat.ble off m.byteOffset &&
+        Nat.ble (m.byteOffset + 8) (off + size) then
+      (m.byteOffset - off, m.tag) :: tbCollectMemTagsRange aid off size rest
+    else
+      tbCollectMemTagsRange aid off size rest
+
+/-- Store byte-indexed tags `ts` as `MemPtrTag` entries of allocation `aid`
+relative to byte offset `base`, ahead of `tags`. -/
+noncomputable def tbRecordByteTags (aid base : Nat) :
+    List (Nat × Nat) → List MemPtrTag → List MemPtrTag
+  | [], tags => tags
+  | (o, t) :: rest, tags =>
+    { allocId := aid, byteOffset := base + o, tag := t } ::
+      tbRecordByteTags aid base rest tags
+
+/-- Byte-indexed tags `ts` as `MemPtrTag` entries of the placeholder
+allocation `0` at offset `0`, so the `MemPtrTag` readers (`tbLookupMemTag`,
+`tbReadValTags`) can rebuild the `TbTagVal` of a value decoded from an
+immediate union byte image. -/
+noncomputable def tbByteTagsAsMemTags (ts : List (Nat × Nat)) : List MemPtrTag :=
+  tbRecordByteTags 0 0 ts []
+
+/-- Tags after copying `size` bytes from `(src?, srcOff)` to `(dst?, dstOff)`:
+clear the overwritten tags in `after` and store there the tags that `before`
+holds for pointers wholly inside the copied source range, at the same
+relative offsets. A pointer copied only in part has no tag at its
+destination. -/
+noncomputable def tbCopyMemTags (src? : Option AllocId) (srcOff : Nat)
+    (dst? : Option AllocId) (dstOff size : Nat) (before after : List MemPtrTag) :
+    List MemPtrTag :=
+  let moved :=
+    match src? with
+    | Option.some s => tbCollectMemTagsRange s srcOff size before
+    | Option.none => []
+  match dst? with
+  | Option.some d => tbRecordByteTags d dstOff moved (tbClearMemTagsRange d dstOff size after)
+  | Option.none => after
+
+/-- `MemPtrTag` entries of allocation `aid` as byte-indexed tags relative to
+`base`, dropping entries of other allocations or below `base`. -/
+noncomputable def tbMemTagsAsByteTags (aid base : Nat) :
+    List MemPtrTag → List (Nat × Nat)
+  | [] => []
+  | m :: rest =>
+    if Nat.beq m.allocId aid && Nat.ble base m.byteOffset then
+      (m.byteOffset - base, m.tag) :: tbMemTagsAsByteTags aid base rest
+    else
+      tbMemTagsAsByteTags aid base rest
 
 /-- Record exposed Tree Borrows tag `tag` for allocation `aid` (most recent
 exposure first). -/

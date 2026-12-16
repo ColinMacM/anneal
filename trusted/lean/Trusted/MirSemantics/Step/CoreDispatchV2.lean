@@ -272,17 +272,18 @@ and the size and alignment of `inner`, matching the pinned definition
 >     value: ManuallyDrop<T>,
 > }"
 
-`inner` must be inhabited, sized, pointer-free data without function
-pointers or interior mutability (`isSupportedV2DataTy` on the union), so
-every byte of a `MaybeUninit<inner>` value is provenance-free and
-`assume_init`'s `intrinsics::assert_inhabited::<T>()` abort is
-unreachable. -/
+`inner` must be inhabited and sized, without function pointers or interior
+mutability, so `assume_init`'s `intrinsics::assert_inhabited::<T>()` abort is
+unreachable. The union is either pointer-free data (`isSupportedV2DataTy`),
+whose every byte is provenance-free, or, under Profile v3 Tree Borrows only, a
+pointer-bearing union (`isPtrUnionTyTb`) for an `inner` of raw pointers and
+data, whose bytes may carry pointer provenance. -/
 noncomputable def isMaybeUninitTyV2 (inner : MirTy) : MirTy → Bool
   | .union_ lay [.unit, .struct_ mdLay [f]] =>
     isTransparentWrapperStructV2 inner mdLay [f] &&
       !isUnsizedTy inner && isInhabitedV2Ty inner &&
       !tyContainsUnsafeCellOrAtomic inner &&
-      isSupportedV2DataTy (.union_ lay [.unit, .struct_ mdLay [f]]) &&
+      isSupportedUnionTy (.union_ lay [.unit, .struct_ mdLay [f]]) &&
       (match layoutOfTyV2 inner,
           layoutOfTyV2 (.union_ lay [.unit, .struct_ mdLay [f]]) with
        | some innerLay, some muLay =>
@@ -299,6 +300,21 @@ noncomputable def maybeUninitSizeV2 (inner muTy : MirTy) : Option Nat :=
     none
   else
     (layoutOfTyV2 muTy).map LayoutData.size
+
+/-- Validity of a `&MaybeUninit<inner>` / `&mut MaybeUninit<inner>` receiver
+`p` at `muTy`: `refValidInMem` for a pointer-free union, which accepts any
+bytes. A pointer-bearing union (`isPtrUnionTyTb`, Profile v3 Tree Borrows
+only) is outside `refValidInMem`'s pointee fragment; since Miri never validates
+union contents, it needs only a live, in-bounds, aligned (and, for `&mut`,
+mutable) allocation (`tbCheckOpaquePtrValid`). -/
+noncomputable def maybeUninitRefValidV2 (m : MemoryState) (reqMut : Mutability)
+    (muTy : MirTy) (p : PtrVal) : Except FaultKind Unit :=
+  if isPtrUnionTyTb muTy then
+    match layoutOfTyV2 muTy with
+    | some lay => tbCheckOpaquePtrValid m reqMut lay p
+    | none => .error .unsupported
+  else
+    refValidInMem m reqMut muTy (.ptr p)
 
 /-- Execute `MaybeUninit::<T>::write(&mut self, val: T) -> &mut T` against
 `m` for `T = inner` and `self : &mut muTy` holding `p`, returning the updated
@@ -320,7 +336,7 @@ noncomputable def execMaybeUninitWrite (m : MemoryState) (inner muTy : MirTy)
   if !isMaybeUninitTyV2 inner muTy || !checkValV2 v inner then
     .error .unsupported
   else
-    match refValidInMem m .mut muTy (.ptr p) with
+    match maybeUninitRefValidV2 m .mut muTy p with
     | .error k => .error k
     | .ok () =>
       match layoutOfTyV2 inner, p.allocId with
@@ -1190,7 +1206,7 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
         match encodeValV2 profileV2TargetEndian ty v with
         | .error k => .error k
         | .ok bs =>
-          if !Nat.beq bs.length sz || !unionBytesNoProv bs then
+          if !Nat.beq bs.length sz || !unionBytesAdmitted dstTy bs then
             .error .unsupported
           else
             .ok (.bytes bs)
@@ -1210,18 +1226,18 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
   -- Neither carries `#[rustc_no_writable]`.
   | .maybeUninitAsPtr ty, [(.ref .shared muTy, .ptr p)] =>
     if !MirTy.beq dstTy (.rawPtr .shared ty) || !isMaybeUninitTyV2 ty muTy ||
-        !isSupportedV2LocalTy dstTy then
+        (!isSupportedV2LocalTy dstTy && !isSupportedTbLocalTy dstTy) then
       .error .unsupported
     else
-      match refValidInMem m .shared muTy (.ptr p) with
+      match maybeUninitRefValidV2 m .shared muTy p with
       | .error k => .error k
       | .ok () => .ok (.ptr p)
   | .maybeUninitAsMutPtr ty, [(.ref .mut muTy, .ptr p)] =>
     if !MirTy.beq dstTy (.rawPtr .mut ty) || !isMaybeUninitTyV2 ty muTy ||
-        !isSupportedV2LocalTy dstTy then
+        (!isSupportedV2LocalTy dstTy && !isSupportedTbLocalTy dstTy) then
       .error .unsupported
     else
-      match refValidInMem m .mut muTy (.ptr p) with
+      match maybeUninitRefValidV2 m .mut muTy p with
       | .error k => .error k
       | .ok () => .ok (.ptr p)
   -- `MaybeUninit::<T>::assume_init(self) -> T`
@@ -1237,11 +1253,16 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
       match maybeUninitSizeV2 ty muTy with
       | none => .error .unsupported
       | some sz =>
-        if !Nat.beq bs.length sz || !unionBytesNoProv bs then
+        if !Nat.beq bs.length sz || !unionBytesAdmitted muTy bs then
           .error .unsupported
         else
           match decodeValV2 profileV2TargetEndian ty bs with
-          | .ok (some v) => if checkValV2 v ty then .ok v else .error .undefined
+          | .ok (some v) =>
+            if !checkValV2 v ty then .error .undefined
+            -- Pointer bytes decoded at a non-pointer position of `T` (an
+            -- integer pun) fail closed, as for a typed load from memory.
+            else if !tbValBytesProvOk bs v ty then .error .unsupported
+            else .ok v
           | .ok none => .error .undefined
           | .error k => .error k
   -- `MaybeUninit::<T>::assume_init_read(&self) -> T`
@@ -1252,7 +1273,7 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
     if !MirTy.beq ty dstTy || !isMaybeUninitTyV2 ty muTy then
       .error .unsupported
     else
-      match refValidInMem m .shared muTy (.ptr p) with
+      match maybeUninitRefValidV2 m .shared muTy p with
       | .error k => .error k
       | .ok () => loadRefPointeeV2 m ty p
   -- `MaybeUninit::<T>::assume_init_ref(&self) -> &T` and
@@ -1404,7 +1425,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
     match args with
     | [(.ref .mut muTy, .ptr p), (valTy, v)] =>
       if !MirTy.beq ty valTy || !MirTy.beq dstTy (.ref .mut ty) ||
-          !isSupportedV2LocalTy dstTy then
+          (!isSupportedV2LocalTy dstTy && !isSupportedTbLocalTy dstTy) then
         .fault .unsupported
       else
         match execMaybeUninitWrite m ty muTy p v with
@@ -1618,11 +1639,32 @@ noncomputable def isPureValueCoreCallOpTb : CoreCallOp → Bool
   | .fromResidualResult _ _ | .fromResidualOption _ | .panicAbort => true
   | _ => false
 
+/-- Argument and destination checks of `CoreCallOp.ptrCopyNonoverlapping` /
+`ptrCopyFromNonoverlapping`, as `execCoreContractOpOutcome` performs them:
+`*const T`/`*mut T` source and `*mut T` destination for `T = elem`, a
+non-negative `usize` count, and a `()` result. -/
+noncomputable def ptrCopyCallShapeOkTb (op : CoreCallOp) (elem : MirTy)
+    (args : List (MirTy × Val)) (dstTy : MirTy) : Bool :=
+  MirTy.beq dstTy .unit &&
+    match op, args with
+    | .ptrCopyNonoverlapping srcMut _,
+        [(.rawPtr sMut sPt, _), (.rawPtr dMut dPt, _), (.int .isize false, .scalar countSv)] =>
+      Mutability.beq srcMut sMut && Mutability.beq dMut .mut &&
+        MirTy.beq elem sPt && MirTy.beq elem dPt &&
+        !countSv.signed && countSv.wf && IntWidth.beq countSv.width .isize
+    | .ptrCopyFromNonoverlapping _,
+        [(.rawPtr dMut dPt, _), (.rawPtr sMut sPt, _), (.int .isize false, .scalar countSv)] =>
+      Mutability.beq dMut .mut && Mutability.beq sMut .shared &&
+        MirTy.beq elem sPt && MirTy.beq elem dPt &&
+        !countSv.signed && countSv.wf && IntWidth.beq countSv.width .isize
+    | _, _ => false
+
 /-- Execute `CoreCallOp.ptrCopyNonoverlapping` / `ptrCopyFromNonoverlapping`
-under Tree Borrows: delegates memory validation, overlap, alignment, and
-provenance-free byte copy to `execCoreCallOpWithMemOutcome`, then for non-zero
-copies (`count * elemSize > 0`) runs Tree Borrows `.read` on `src` and `.write`
-on `dst` and clears overwritten `memTags` in `dst`. -/
+under Tree Borrows: copies the bytes with their provenance
+(`execPtrCopyBytesTb`), then for non-zero copies (`count * elemSize > 0`) runs
+Tree Borrows `.read` on `src` and `.write` on `dst`, clears the overwritten
+`memTags` in `dst`, and moves to `dst` the `memTags` of every pointer that
+lies wholly inside the copied `src` range. -/
 noncomputable def execPtrCopyTb (st : StateTb) (op : CoreCallOp)
     (elem : MirTy) (srcPtr dstPtr : PtrVal) (tSrc tDst : TbTagVal)
     (count : Nat) (args : List (MirTy × Val)) (dstTy : MirTy) :
@@ -1630,13 +1672,13 @@ noncomputable def execPtrCopyTb (st : StateTb) (op : CoreCallOp)
   match layoutOfTyV2 elem with
   | Option.none => (.fault .unsupported, .none, st)
   | Option.some lay =>
-    match execCoreCallOpWithMemOutcome st.mem op args dstTy with
-    | .fault k => (.fault k, .none, st)
-    | .panicked => (.panicked, .none, st)
-    | .ok resVal mem2 =>
+    if !ptrCopyCallShapeOkTb op elem args dstTy then (.fault .unsupported, .none, st)
+    else match execPtrCopyBytesTb st.mem elem srcPtr dstPtr count with
+    | .error k => (.fault k, .none, st)
+    | .ok mem2 =>
       let totalBytes := count * lay.size
       if Nat.beq totalBytes 0 then
-        (.ok resVal mem2, .none, { st with mem := mem2 })
+        (.ok .unit mem2, .none, { st with mem := mem2 })
       else
         match tbAccessMem st srcPtr.allocId (tbExtractPtrTag? tSrc)
             srcPtr.offsetBytes.toNat totalBytes .read with
@@ -1647,11 +1689,9 @@ noncomputable def execPtrCopyTb (st : StateTb) (op : CoreCallOp)
           | .error k => (.fault k, .none, st1)
           | .ok st2 =>
             let tags2 :=
-              match dstPtr.allocId with
-              | Option.some dAid =>
-                tbClearMemTagsRange dAid dstPtr.offsetBytes.toNat totalBytes st2.memTags
-              | Option.none => st2.memTags
-            (.ok resVal mem2, .none, { st2 with mem := mem2, memTags := tags2 })
+              tbCopyMemTags srcPtr.allocId srcPtr.offsetBytes.toNat dstPtr.allocId
+                dstPtr.offsetBytes.toNat totalBytes st.memTags st2.memTags
+            (.ok .unit mem2, .none, { st2 with mem := mem2, memTags := tags2 })
 
 /-- Whether `wrapperTy` is a single-field `#[repr(transparent)]` struct
 wrapping `inner` at offset `0` with identical size and alignment (matching
@@ -2022,6 +2062,28 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
         match tbCellWriteVal st2 inner p selfTag lay newVal tVal with
         | .error k => (.fault k, .none, st2)
         | .ok st3 => (.ok oldVal st3.mem, oldTv, st3)
+  -- A `MaybeUninit<T>` value of a pointer-bearing `T` carries the tags of
+  -- `T`'s pointers by byte offset (`TbTagVal.bytes`): `uninit` and `zeroed`
+  -- hold no pointer, `new` keeps `val`'s tags, and `assume_init` reads them
+  -- back at `T`. These calls are pure, so for a pointer-free `T` they are the
+  -- generic pure-value calls below.
+  | .maybeUninitUninit _, [], _ | .maybeUninitZeroed _, [], _ =>
+    if !tyHasRawPtrTb dstTy then execPure .none else execPure (.bytes [])
+  | .maybeUninitNew ty, [_], t0 :: _ =>
+    if !tyHasRawPtrTb dstTy then execPure .none
+    else execPure (.bytes (tbTyByteTags 0 ty t0 []))
+  | .maybeUninitAssumeInit ty, [_], t0 :: _ =>
+    if !tyHasRawPtrTb ty then execPure .none
+    else
+      match execCoreCallOpWithVTablesOutcome vtables st.mem op args dstTy with
+      | .fault k => (.fault k, .none, st)
+      | .panicked => (.panicked, .none, st)
+      | .ok resVal mem2 =>
+        let resTag :=
+          match t0 with
+          | .bytes ts => tbReadValTags 0 0 ty resVal (tbByteTagsAsMemTags ts)
+          | _ => .none
+        (.ok resVal mem2, resTag, { st with mem := mem2 })
   -- `MaybeUninit::<T>::{as_ptr, as_mut_ptr}` return `self`'s address with
   -- the transient `FnEntry` retag of `self` (neither method carries
   -- `#[rustc_no_writable]`).
@@ -2046,7 +2108,8 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
       | .error k => (.fault k, .none, st1)
       | .ok resV => reborrowRes st1 resV st1.mem selfTag
   -- `assume_init_read` reads `T` through `self.as_ptr()`, a Tree Borrows
-  -- read access with `self`'s retagged tag. A pointer-free `T` carries no
+  -- read access with `self`'s retagged tag. Pointer bytes at non-pointer
+  -- positions of `T` fail closed, and the pointers read keep their stored
   -- tags.
   | .maybeUninitAssumeInitRead ty, [(.ref .shared muTy, .ptr p)], t0 :: _ =>
     runSlice .shared .shared muTy (.ptr p) t0 fun st1 selfTag =>
@@ -2060,11 +2123,15 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
           match tbAccessMem st1 (Option.some aid) (tbExtractPtrTag? selfTag)
               p.offsetBytes.toNat lay.size .read with
           | .error k => (.fault k, .none, st1)
-          | .ok st2 => (.ok resV st2.mem, .none, st2)
+          | .ok st2 =>
+            if !tbCheckMemProvOk st2.mem aid p.offsetBytes.toNat lay.size ty resV then
+              (.fault .unsupported, .none, st2)
+            else
+              (.ok resV st2.mem, tbReadValTags aid p.offsetBytes.toNat ty resV st2.memTags, st2)
   -- `write` stores through `self` (a Tree Borrows write access with
-  -- `self`'s retagged tag), clears the overwritten tags, and returns
-  -- `&mut T` reborrowed from `self`.
-  | .maybeUninitWrite ty, [(.ref .mut muTy, .ptr p), _], t0 :: _ =>
+  -- `self`'s retagged tag), replaces the overwritten tags with `val`'s, and
+  -- returns `&mut T` reborrowed from `self`.
+  | .maybeUninitWrite ty, [(.ref .mut muTy, .ptr p), (_, newVal)], t0 :: tVal :: _ =>
     runSlice .mut .mut muTy (.ptr p) t0 fun st1 selfTag =>
       match layoutOfTyV2 ty with
       | Option.none => (.fault .unsupported, .none, st1)
@@ -2085,7 +2152,8 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
             let tags2 :=
               match p.allocId with
               | Option.some aid =>
-                tbClearMemTagsRange aid p.offsetBytes.toNat lay.size st2.memTags
+                tbRecordValTags aid p.offsetBytes.toNat ty newVal tVal
+                  (tbClearMemTagsRange aid p.offsetBytes.toNat lay.size st2.memTags)
               | Option.none => st2.memTags
             reborrowRes { st2 with memTags := tags2 } resV mem2 selfTag
   | .ptrAdd _ _, _, t0 :: _

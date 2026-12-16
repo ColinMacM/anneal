@@ -701,4 +701,44 @@ theorem refute_step_v2_simd_core_call_guards :
     execCoreCallOp MemoryState.empty (.simdToArray simdTy)
       [(simdTy, v4)] (.array u32Ty 3) = .error .unsupported :=
   ⟨rfl, rfl, rfl⟩
+/-- Guard `step_v2_core_call_maybe_uninit_assume_init_int_pun`:
+`MaybeUninit::<S>::assume_init` for `S = { p: *mut u8, n: usize }` fails
+closed with `.unsupported` when pointer bytes sit in `n`. -/
+theorem refute_step_v2_maybe_uninit_assume_init_int_pun :
+    let ptrU8 : MirTy := .rawPtr .mut (.int .i8 false)
+    let s : MirTy := .struct_ ⟨75, 16, 3, [0, 8]⟩ [ptrU8, .int .isize false]
+    let muS : MirTy := .union_ ⟨76, 16, 3, [0, 0]⟩ [.unit, .struct_ ⟨77, 16, 3, [0]⟩ [s]]
+    execCoreCallOp MemoryState.empty (.maybeUninitAssumeInit s)
+      [(muS, .bytes (List.replicate 16 (AllocByte.init 0 (some 1))))] s =
+      .error .unsupported :=
+  rfl
+
+/-- Guard `tb_ptr_copy_moves_whole_ptr_tags`: `copy_nonoverlapping::<*mut u8>`
+under Tree Borrows keeps the copied pointer's provenance and moves its stored
+tag (`9`) from the source slot to the destination slot. -/
+theorem refute_tb_ptr_copy_moves_whole_ptr_tags :
+    let ptrU8 : MirTy := .rawPtr .mut (.int .i8 false)
+    let a1 : Allocation :=
+      { allocId := 1, alignLog2 := 3, mutability := .mut,
+        bytes := List.replicate 8 (AllocByte.init 0 (some 1)), live := true }
+    let a2 : Allocation :=
+      { allocId := 2, alignLog2 := 3, mutability := .mut,
+        bytes := List.replicate 8 .uninit, live := true }
+    let tb1 := miriInitAllocTree { frames := [], allocTrees := [] } 1 1 8
+    let tb2 := miriInitAllocTree tb1 2 2 8
+    let st : StateTb :=
+      { frames := [], nextFrameId := 2, nextTag := 10, tbState := tb2,
+        memTags := [{ allocId := 1, byteOffset := 0, tag := 9 }],
+        allocRootTags := [(1, 1), (2, 2)], callerMem := ⟨[a1, a2]⟩,
+        mem := { nextAllocId := 3, allocations := [a1, a2] } }
+    (match execCoreCallTb { implicitWrites := true } 0 { isFreeze := true } st
+        (.ptrCopyNonoverlapping .shared ptrU8)
+        [(.rawPtr .shared ptrU8, .ptr ⟨some 1, 0, .isize⟩),
+         (.rawPtr .mut ptrU8, .ptr ⟨some 2, 0, .isize⟩),
+         (.int .isize false, .scalar ⟨.isize, false, BitVec.ofNat 128 1⟩)]
+        [.ptrTag (some 1), .ptrTag (some 2), .none] .unit with
+     | (.ok _ _, _, st1) => tbLookupMemTag 2 0 st1.memTags
+     | _ => none) = some 9 :=
+  rfl
+
 end GuardMutation

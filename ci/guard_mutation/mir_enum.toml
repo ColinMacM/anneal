@@ -979,3 +979,15 @@ replacement = '''
 fixture_module = "EnumRefutations"
 theorem_name = "refute_enum_v2_check_val_fnptr_nonnull"
 needs_wf_helper = true
+
+[[guards]]
+guard_id = "union_data_bytes_reject_prov"
+target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
+target_module = "Trusted/MirSemantics/Enum"
+description = "a pointer-free union never holds pointer bytes; only pointer-bearing unions keep provenance"
+anchor = """
+  (isSupportedV2DataTy ty && unionBytesNoProv data) || isPtrUnionTyTb ty"""
+replacement = """
+  isSupportedV2DataTy ty || isPtrUnionTyTb ty"""
+fixture_module = "BytesRefutations"
+theorem_name = "refute_union_data_bytes_reject_prov"

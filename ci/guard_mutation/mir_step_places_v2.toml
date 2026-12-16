@@ -1020,3 +1020,17 @@ fixture_module = "StepPlacesRefutations"
 theorem_name = "refute_step_v2_moved_enum_discr_no_reread"
 sanity_module = "StepPlacesSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_union_field_read_rejects_int_pun"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/PlacesV2.lean"
+target_module = "Trusted/MirSemantics/Step/PlacesV2"
+description = "reading a non-pointer field of a pointer-bearing union from pointer bytes fails closed"
+anchor = """
+                    if !tbValBytesProvOk (bs.take fLay.size) dv elemTy then"""
+replacement = """
+                    if false then"""
+fixture_module = "StepPlacesRefutations"
+theorem_name = "refute_tb_union_field_read_rejects_int_pun"
+sanity_module = "StepPlacesSanity"
+needs_wf_helper = false

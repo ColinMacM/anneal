@@ -698,6 +698,7 @@ mutual
   - `.tuple fs` and `.struct_ _ fs`: inhabited iff every field type is
     inhabited, and `.recAdt _ defn` iff `defn` is (its back edges `.recSelf`
     count as inhabited);
+  - `.union_ _ _`: always inhabited, matching `rustc`'s `layout_of_union`;
   - `.adtEnum _ vs`: inhabited iff some variant's payload struct is, as
     `rustc` treats an enum;
   - `.option _`: always inhabited by `None` (`Val.optionVal none`);
@@ -717,7 +718,9 @@ mutual
     | .array elem n => Nat.beq n 0 || isInhabitedV2Ty elem
     | .tuple fs => isInhabitedV2TyList fs
     | .struct_ _ fs => isInhabitedV2TyList fs
-    | .union_ _ fs => isInhabitedV2TyAny fs
+    -- `rustc`'s `layout_of_union` never marks a union uninhabited, so even
+    -- `MaybeUninit<!>` has a value (all-uninitialized bytes).
+    | .union_ _ _ => true
     | .adtEnum _ vs => isInhabitedV2TyAny vs
     | .recAdt _ defn => isInhabitedV2Ty defn
     | .unsafeCell inner | .atomic inner => isInhabitedV2Ty inner
@@ -1382,6 +1385,34 @@ noncomputable def programRecTysAdmittedV2 (p : Program) : Bool :=
   else
     recTysAdmittedV2 (bodiesLocalTysV2 p.bodies ++ vtableConcreteTysV2 p.vtables)
 
+mutual
+  /-- Field type admitted inside a pointer-bearing union (`isPtrUnionTyTb`):
+  a thin raw pointer to a sized, heap-handle-free Profile v2 pointee, a struct
+  or fixed-size array of such fields, or function-pointer-free Profile v2
+  data. -/
+  noncomputable def isPtrUnionFieldTyTb : MirTy → Bool
+    | .rawPtr _ pt =>
+      !isUnsizedTy pt && isSupportedV2PointeeTy pt && !tyHasHeapHandleV2 pt
+    | .struct_ _ fs => isPtrUnionFieldTyListTb fs
+    | .array elem _ => isPtrUnionFieldTyTb elem
+    | ty => isSupportedV2DataTy ty && !tyHasFnPtrV2 ty
+
+  noncomputable def isPtrUnionFieldTyListTb : List MirTy → Bool
+    | [] => true
+    | t :: ts => isPtrUnionFieldTyTb t && isPtrUnionFieldTyListTb ts
+end
+
+/-- Return `true` when `ty` is a union that holds a raw pointer, admitted only
+under Profile v3 Tree Borrows (for example `MaybeUninit<*mut u8>` or
+`MaybeUninit<S>` for a struct `S` of raw pointers and data). Its byte image
+(`Val.bytes`) may carry pointer provenance, and the union's Tree Borrows tags
+are tracked per byte offset (`TbTagVal.bytes`). Profile v2 never admits such a
+union (`isSupportedV2DataTy` excludes raw pointers), so it never sees union
+bytes with provenance. -/
+noncomputable def isPtrUnionTyTb : MirTy → Bool
+  | .union_ _ fs => !fs.isEmpty && isPtrUnionFieldTyListTb fs && !isSupportedV2DataTyList fs
+  | _ => false
+
 /-- Validate uniform element types across a list of values (used for `[T; N]`
 array element checking without requiring `mutual` recursion). -/
 noncomputable def checkValUniformV2 (check : Val → Bool) : List Val → Bool
@@ -1395,6 +1426,18 @@ noncomputable def unionBytesNoProv : List AllocByte → Bool
   | .uninit :: bs => unionBytesNoProv bs
   | .init _ none :: bs => unionBytesNoProv bs
   | .init _ (some _) :: _ => false
+
+/-- Return `true` when `ty` is a union with a modeled byte image: a data
+union (`isSupportedV2DataTy`) or a pointer-bearing union (`isPtrUnionTyTb`,
+Profile v3 Tree Borrows only). -/
+noncomputable def isSupportedUnionTy (ty : MirTy) : Bool :=
+  isSupportedV2DataTy ty || isPtrUnionTyTb ty
+
+/-- Return `true` when union `ty` may hold the byte image `data`: data unions
+(`isSupportedV2DataTy`) hold only provenance-free bytes, while
+pointer-bearing unions (`isPtrUnionTyTb`) may also hold pointer bytes. -/
+noncomputable def unionBytesAdmitted (ty : MirTy) (data : List AllocByte) : Bool :=
+  (isSupportedV2DataTy ty && unionBytesNoProv data) || isPtrUnionTyTb ty
 
 mutual
   /-- Validate runtime value `v` against Profile v2 static type `ty`, matching
@@ -1464,9 +1507,7 @@ mutual
     | .tuple vs, .tuple ts => checkValV2List vs ts
     | .tuple vs, .struct_ _ fs => checkValV2List vs fs
     | .bytes data, .union_ l fs =>
-      isSupportedV2DataTy (.union_ l fs) &&
-        Nat.beq data.length l.size &&
-        unionBytesNoProv data
+      Nat.beq data.length l.size && unionBytesAdmitted (.union_ l fs) data
     | v, .recAdt _ defn => checkValV2 v defn
     | .adtVal i p, .adtEnum _ vs => checkValV2Nth p i vs
     | v, .unsafeCell inner => checkValV2 v inner

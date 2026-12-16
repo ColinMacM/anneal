@@ -855,13 +855,11 @@ anchor = """
           | .error k => (.fault k, .none, st1)
           | .ok st2 =>
             let tags2 :=
-              match dstPtr.allocId with
-              | Option.some dAid =>
-                tbClearMemTagsRange dAid dstPtr.offsetBytes.toNat totalBytes st2.memTags
-              | Option.none => st2.memTags
-            (.ok resVal mem2, .none, { st2 with mem := mem2, memTags := tags2 })"""
+              tbCopyMemTags srcPtr.allocId srcPtr.offsetBytes.toNat dstPtr.allocId
+                dstPtr.offsetBytes.toNat totalBytes st.memTags st2.memTags
+            (.ok .unit mem2, .none, { st2 with mem := mem2, memTags := tags2 })"""
 replacement = """
-        (.ok resVal mem2, .none, { st with mem := mem2 })"""
+        (.ok .unit mem2, .none, { st with mem := mem2 })"""
 fixture_module = "StepCoreDispatchRefutations"
 theorem_name = "refute_tb_ptr_copy_nonoverlapping_checks_tb_access"
 sanity_module = "StepCoreDispatchSanity"
@@ -965,12 +963,10 @@ target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
 target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
 description = "maybeUninitAssumeInit faults .undefined when the bytes do not decode to a valid payload value"
 anchor = """
-          match decodeValV2 profileV2TargetEndian ty bs with
-          | .ok (some v) => if checkValV2 v ty then .ok v else .error .undefined
+            else .ok v
           | .ok none => .error .undefined"""
 replacement = """
-          match decodeValV2 profileV2TargetEndian ty bs with
-          | .ok (some v) => if checkValV2 v ty then .ok v else .error .undefined
+            else .ok v
           | .ok none => .ok .unit"""
 fixture_module = "StepCoreDispatchRefutations"
 theorem_name = "refute_step_v2_maybe_uninit_guards"
@@ -1089,5 +1085,37 @@ replacement = """
           false ||"""
 fixture_module = "StepCoreDispatchRefutations"
 theorem_name = "refute_step_v2_simd_core_call_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_maybe_uninit_assume_init_int_pun"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "MaybeUninit::assume_init fails closed when pointer bytes sit at a non-pointer position of T"
+anchor = """
+            else if !tbValBytesProvOk bs v ty then .error .unsupported"""
+replacement = """
+            else if false then .error .unsupported"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_maybe_uninit_assume_init_int_pun"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_ptr_copy_moves_whole_ptr_tags"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "execPtrCopyTb keeps copied pointer provenance usable by moving the source pointer tags to the destination"
+anchor = """
+            let tags2 :=
+              tbCopyMemTags srcPtr.allocId srcPtr.offsetBytes.toNat dstPtr.allocId
+                dstPtr.offsetBytes.toNat totalBytes st.memTags st2.memTags"""
+replacement = """
+            let tags2 :=
+              tbCopyMemTags srcPtr.allocId srcPtr.offsetBytes.toNat dstPtr.allocId
+                dstPtr.offsetBytes.toNat totalBytes [] st2.memTags"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_tb_ptr_copy_moves_whole_ptr_tags"
 sanity_module = "StepCoreDispatchSanity"
 needs_wf_helper = false
