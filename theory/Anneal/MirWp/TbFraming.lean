@@ -807,7 +807,104 @@ theorem tbLookupMemTag_tbClearMemTagsRange_ne (aid1 off1 sz1 aid2 off2 : Nat)
           else tbLookupMemTag aid2 off2 rest)
       rw [ih]
 
-/-! ## Part IV: Single-Step `evalStepTbWith` Framing Rules -/
+/-! ### Sibling raw-pointer fields in one allocation
+
+A raw-pointer field of a (possibly nested) `Freeze` Tree Borrows struct
+(`isSupportedTbStructFieldTy`) keeps its tag in `memTags` at the field's byte
+offset. Writing one field clears only the tags overlapping that field's bytes,
+so the tag of a sibling field whose 8-byte span is disjoint survives, even in
+the same allocation. -/
+
+/-- Clearing the tags that overlap `[off1, off1 + sz1)` of `aid1` preserves the
+tag at `(aid2, off2)` whenever the 8-byte span at `off2` lies wholly before or
+after the cleared range, whether or not `aid1 = aid2`. -/
+theorem tbLookupMemTag_tbClearMemTagsRange_disjoint
+    (aid1 off1 sz1 aid2 off2 : Nat) (tags : List MemPtrTag)
+    (hDisj : Nat.ble (off2 + 8) off1 = true ∨ Nat.ble (off1 + sz1) off2 = true) :
+    tbLookupMemTag aid2 off2 (tbClearMemTagsRange aid1 off1 sz1 tags) =
+      tbLookupMemTag aid2 off2 tags := by
+  induction tags with
+  | nil => rfl
+  | cons m rest ih =>
+    unfold tbClearMemTagsRange
+    dsimp only [List.filter]
+    cases hKeep : !(Nat.beq m.allocId aid1 && Nat.blt 0 sz1 &&
+        Nat.blt off1 (m.byteOffset + 8) && Nat.blt m.byteOffset (off1 + sz1)) with
+    | true =>
+      change (if Nat.beq m.allocId aid2 && Nat.beq m.byteOffset off2 then some m.tag
+          else tbLookupMemTag aid2 off2 (tbClearMemTagsRange aid1 off1 sz1 rest)) =
+        (if Nat.beq m.allocId aid2 && Nat.beq m.byteOffset off2 then some m.tag
+          else tbLookupMemTag aid2 off2 rest)
+      rw [ih]
+    | false =>
+      -- A cleared tag overlaps `[off1, off1 + sz1)`, so it is not at `off2`.
+      have hOff : Nat.beq m.byteOffset off2 = false := by
+        cases hB : Nat.beq m.byteOffset off2 with
+        | false => rfl
+        | true =>
+          have hEq : m.byteOffset = off2 := Nat.eq_of_beq_eq_true hB
+          cases hC : Nat.blt off1 (m.byteOffset + 8) with
+          | false =>
+            rw [hC, Bool.and_false, Bool.false_and, Bool.not_false] at hKeep
+            cases hKeep
+          | true =>
+            cases hD : Nat.blt m.byteOffset (off1 + sz1) with
+            | false =>
+              rw [hD, Bool.and_false, Bool.not_false] at hKeep
+              cases hKeep
+            | true =>
+              have hLo : off1 + 1 ≤ off2 + 8 := by
+                rw [← hEq]
+                exact Nat.le_of_ble_eq_true hC
+              have hHi : off2 + 1 ≤ off1 + sz1 := by
+                rw [← hEq]
+                exact Nat.le_of_ble_eq_true hD
+              cases hDisj with
+              | inl h =>
+                exact absurd (Nat.le_trans hLo (Nat.le_of_ble_eq_true h))
+                  (Nat.not_succ_le_self off1)
+              | inr h =>
+                exact absurd (Nat.le_trans hHi (Nat.le_of_ble_eq_true h))
+                  (Nat.not_succ_le_self off2)
+      change tbLookupMemTag aid2 off2 (tbClearMemTagsRange aid1 off1 sz1 rest) =
+        (if Nat.beq m.allocId aid2 && Nat.beq m.byteOffset off2 then some m.tag
+          else tbLookupMemTag aid2 off2 rest)
+      rw [hOff, Bool.and_false]
+      exact ih
+
+/-- Re-recording the tag of the raw-pointer field at `off1` of `aid` (after
+clearing its 8 bytes, as `tbRecordValTags` does) preserves the tag of a
+sibling raw-pointer field at `off2` whose 8-byte span is disjoint. -/
+theorem tbLookupMemTag_sibling_field_store (aid off1 off2 tag : Nat)
+    (tags : List MemPtrTag)
+    (hDisj : Nat.ble (off2 + 8) off1 = true ∨ Nat.ble (off1 + 8) off2 = true) :
+    tbLookupMemTag aid off2
+        ({ allocId := aid, byteOffset := off1, tag := tag } ::
+          tbClearMemTagsRange aid off1 8 tags) =
+      tbLookupMemTag aid off2 tags := by
+  -- Disjoint 8-byte spans start at distinct offsets.
+  have hNe : Nat.beq off1 off2 = false := by
+    cases hB : Nat.beq off1 off2 with
+    | false => rfl
+    | true =>
+      have hEq : off1 = off2 := Nat.eq_of_beq_eq_true hB
+      have h18 : 1 ≤ 8 := Nat.le_of_ble_eq_true rfl
+      cases hDisj with
+      | inl h =>
+        rw [hEq] at h
+        exact absurd
+          (Nat.le_trans (Nat.add_le_add_left h18 off2) (Nat.le_of_ble_eq_true h))
+          (Nat.not_succ_le_self off2)
+      | inr h =>
+        rw [hEq] at h
+        exact absurd
+          (Nat.le_trans (Nat.add_le_add_left h18 off2) (Nat.le_of_ble_eq_true h))
+          (Nat.not_succ_le_self off2)
+  change (if Nat.beq aid aid && Nat.beq off1 off2 then some tag
+      else tbLookupMemTag aid off2 (tbClearMemTagsRange aid off1 8 tags)) =
+    tbLookupMemTag aid off2 tags
+  rw [hNe, Bool.and_false]
+  exact tbLookupMemTag_tbClearMemTagsRange_disjoint aid off1 8 aid off2 tags hDisj
 
 /-- A `.nop` statement advances `stmtIdx` by `1` while framing `tbState`,
 `mem`, `memTags`, `allocRootTags`, `nextTag`, and `nextFrameId`. -/

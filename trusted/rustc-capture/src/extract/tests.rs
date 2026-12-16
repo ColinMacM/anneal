@@ -1543,6 +1543,72 @@ pub fn selected(y: u32) -> u32 {
     });
 }
 
+#[test]
+fn tree_borrows_admits_nested_freeze_raw_ptr_structs_behind_pointers() {
+    // Shapes modeled on the zlib-rs inflate state (`BitReader`, `Window`,
+    // `Writer`, `WeakSliceMut`).
+    let src = r#"
+extern crate core;
+pub struct BitReader { pub ptr: *const u8, pub end: *const u8, pub bits: u64 }
+pub struct WeakSliceMut { pub ptr: *mut u8, pub len: usize }
+pub struct Window { pub buf: WeakSliceMut, pub have: usize, pub next: usize }
+pub struct Writer { pub buf: WeakSliceMut, pub filled: usize }
+pub struct Readers { pub pair: [BitReader; 2], pub n: u32 }
+pub struct Celled { pub ptr: *const u8, pub cell: core::cell::Cell<u8> }
+pub struct CelledOuter { pub inner: Celled }
+pub struct RefField { pub r: &'static u8, pub ptr: *const u8 }
+pub struct RefOuter { pub inner: RefField }
+"#;
+    crate::family::lower::tests::run_unit_tcx("tb_nested_freeze_structs", src, |tcx| {
+        use rustc_middle::ty::Ty;
+        let find_ty = |name: &str| {
+            let def = tcx
+                .hir_crate_items(())
+                .definitions()
+                .find(|d| tcx.def_path_str(d.to_def_id()) == name)
+                .unwrap_or_else(|| panic!("find {name}"));
+            Ty::new_adt(tcx, tcx.adt_def(def.to_def_id()), tcx.mk_args(&[]))
+        };
+        let re = tcx.lifetimes.re_erased;
+        let lower = |t| {
+            super::types::with_aliasing_mode(ir::AliasingMode::TreeBorrowsV3, || super::ty(tcx, t))
+        };
+        let admitted = |t| match lower(t) {
+            Ok(lowered) => lowered.is_supported_tb_local(),
+            Err(_) => false,
+        };
+        for name in ["BitReader", "Window", "Writer", "WeakSliceMut", "Readers"] {
+            let t = find_ty(name);
+            assert!(admitted(t), "{name} must be a Tree Borrows local");
+            assert!(admitted(Ty::new_mut_ref(tcx, re, t)), "&mut {name} must be admitted");
+            assert!(admitted(Ty::new_imm_ref(tcx, re, t)), "&{name} must be admitted");
+            assert!(admitted(Ty::new_mut_ptr(tcx, t)), "*mut {name} must be admitted");
+            // Profile v2 still refuses a pointer to a raw-pointer struct.
+            let ref_ty = lower(Ty::new_mut_ref(tcx, re, t)).unwrap();
+            assert!(!ref_ty.is_supported_v2_local(), "&mut {name} is not a Profile v2 local");
+        }
+        // Two-level raw-pointer slots.
+        let const_u8 = Ty::new_imm_ptr(tcx, tcx.types.u8);
+        let mut_u8 = Ty::new_mut_ptr(tcx, tcx.types.u8);
+        assert!(admitted(Ty::new_mut_ref(tcx, re, const_u8)), "&mut *const u8");
+        assert!(admitted(Ty::new_mut_ptr(tcx, mut_u8)), "*mut *mut u8");
+        // Three levels and `&mut &mut T` stay refused.
+        assert!(!admitted(Ty::new_mut_ptr(tcx, Ty::new_mut_ptr(tcx, mut_u8))), "*mut *mut *mut u8");
+        let mut_ref_u8 = Ty::new_mut_ref(tcx, re, tcx.types.u8);
+        assert!(!admitted(Ty::new_mut_ref(tcx, re, mut_ref_u8)), "&mut &mut u8");
+        // A nested `!Freeze` struct and a nested struct with a reference
+        // field stay refused behind a pointer. Capture lowers `Cell<u8>` to
+        // synthetic structs, which the refusal recognizes.
+        let celled = lower(find_ty("CelledOuter")).expect("CelledOuter lowers");
+        assert!(celled.has_interior_mutability_tb(), "{celled:?}");
+        for name in ["CelledOuter", "RefOuter", "RefField"] {
+            let t = find_ty(name);
+            assert!(!admitted(Ty::new_mut_ref(tcx, re, t)), "&mut {name} must be refused");
+            assert!(!admitted(Ty::new_mut_ptr(tcx, t)), "*mut {name} must be refused");
+        }
+    });
+}
+
 /// Source shared by the user `Drop::drop` glue tests: `Counter` and `Quiet`
 /// have a crate-local `Drop` impl and no field glue (`Quiet` wraps a
 /// drop-bearing payload in `ManuallyDrop`), `Loud` has a `Drop` impl and a

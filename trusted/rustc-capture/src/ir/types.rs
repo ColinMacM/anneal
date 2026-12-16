@@ -534,6 +534,15 @@ impl StructTy {
         Ok(Self { synthetic: Some(key), ..sty })
     }
 
+    /// Whether this is the synthetic struct that capture lowers
+    /// `core::cell::UnsafeCell<T>` to under `AliasingMode::TreeBorrowsV3`
+    /// (keyed by `extract::types::std_adt_key`). Every `!Freeze` type
+    /// contains one, since `UnsafeCell` is the only type that opts out of
+    /// `Freeze`.
+    pub fn is_tb_unsafe_cell(&self) -> bool {
+        self.synthetic.as_deref().is_some_and(|key| key.starts_with(TB_UNSAFE_CELL_KEY_PREFIX))
+    }
+
     pub(super) fn try_new_with(
         id: u32,
         size: usize,
@@ -866,6 +875,10 @@ pub fn synthetic_struct_id(key: &str) -> u32 {
     let digest = Sha256::digest(key);
     u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
+
+/// Prefix of the synthetic struct key of `core::cell::UnsafeCell<T>`
+/// ([`StructTy::is_tb_unsafe_cell`]).
+const TB_UNSAFE_CELL_KEY_PREFIX: &str = "anneal:adt:v1:core::cell::UnsafeCell<";
 
 /// Canonical pre-hash key for a tuple lowered to a struct: the JSON encoding
 /// of the layout and translated field types as capture serializes them
@@ -2244,16 +2257,65 @@ impl Ty {
     }
 
     /// Struct field admission under Profile v3 Tree Borrows
-    /// (`Trusted.MirSemantics.isSupportedTbStructFieldTy`). Disallows
-    /// `Vec`/`Box` heap handles so raw-pointer wrapper structs cannot expose
-    /// hardcoded handle layouts.
+    /// (`Trusted.MirSemantics.isSupportedTbStructFieldTy`): a raw pointer to a
+    /// heap-handle-free admitted pointee, heap-handle-free owned data, or a
+    /// nested struct, fixed-size array of structs, or payload enum of payload
+    /// structs whose fields are admitted in turn and that is `Freeze`
+    /// ([`Self::has_interior_mutability_tb`]). Nested aggregates must be
+    /// `Freeze` because Tree Borrows execution defaults missing freeze facts
+    /// to `Freeze`. Disallows `Vec`/`Box` heap handles so raw-pointer wrapper
+    /// structs cannot expose hardcoded handle layouts.
     pub fn is_supported_tb_struct_field(&self) -> bool {
+        let heap_free_owned = || self.is_owned_data() && !self.has_heap_handle_v2();
+        // Mirrors the model's nested-aggregate disjuncts.
+        let freeze_fields = |fs: &[Ty]| {
+            !fs.iter().any(Self::has_interior_mutability_tb)
+                && fs.iter().all(Self::is_supported_tb_struct_field)
+        };
         match self {
             Self::RawPtr { pointee, .. } => match &**pointee {
                 Self::Slice { elem } => elem.is_sized_no_ref() && !elem.has_heap_handle_v2(),
                 other => other.is_supported_v2_pointee() && !other.has_heap_handle_v2(),
             },
-            other => other.is_owned_data() && !other.has_heap_handle_v2(),
+            Self::Struct(sty) => heap_free_owned() || freeze_fields(sty.fields()),
+            Self::Array { elem, .. } => match &**elem {
+                Self::Struct(sty) => heap_free_owned() || freeze_fields(sty.fields()),
+                _ => heap_free_owned(),
+            },
+            Self::AdtEnum(aty) => {
+                heap_free_owned()
+                    || (!aty.variants().iter().any(Self::has_interior_mutability_tb)
+                        && aty.variants().iter().all(|v| {
+                            matches!(v, Self::Struct(sty)
+                                if sty.fields().iter().all(Self::is_supported_tb_struct_field))
+                        }))
+            }
+            _ => heap_free_owned(),
+        }
+    }
+
+    /// Whether this type is or contains an `UnsafeCell` or atomic, mirroring
+    /// `Trusted.MirSemantics.tyContainsUnsafeCellOrAtomic` and also counting
+    /// the synthetic struct that `UnsafeCell<T>` lowers to under
+    /// `AliasingMode::TreeBorrowsV3` ([`StructTy::is_tb_unsafe_cell`]). The
+    /// model cannot tell that struct from a crate-local one, so capture is
+    /// where `!Freeze` nested Tree Borrows aggregates are refused.
+    pub fn has_interior_mutability_tb(&self) -> bool {
+        match self {
+            Self::UnsafeCell { .. } | Self::Atomic { .. } => true,
+            Self::Tuple { fields } => fields.iter().any(Self::has_interior_mutability_tb),
+            Self::Struct(sty) => {
+                sty.is_tb_unsafe_cell() || sty.fields().iter().any(Self::has_interior_mutability_tb)
+            }
+            Self::Union(uty) => uty.fields().iter().any(Self::has_interior_mutability_tb),
+            Self::AdtEnum(aty) => aty.variants().iter().any(Self::has_interior_mutability_tb),
+            Self::Array { elem, .. }
+            | Self::Slice { elem }
+            | Self::Option { elem }
+            | Self::Vec { elem } => elem.has_interior_mutability_tb(),
+            Self::Box { pointee } => pointee.has_interior_mutability_tb(),
+            Self::RecAdt { defn, .. } => defn.has_interior_mutability_tb(),
+            _ => false,
         }
     }
 
@@ -2266,15 +2328,28 @@ impl Ty {
         }
     }
 
+    /// Pointee admitted behind a Profile v3 Tree Borrows reference or raw
+    /// pointer local (`Trusted.MirSemantics.isSupportedTbPointeeTy`): a
+    /// [`Self::is_supported_tb_struct`] struct, or a raw pointer admitted as a
+    /// TB struct field, so the local is exactly two pointers deep
+    /// (`*mut *mut T`, `&mut *const T`). References stay refused as pointees
+    /// (`&mut &mut T`).
+    pub fn is_supported_tb_pointee(&self) -> bool {
+        match self {
+            Self::RawPtr { .. } => self.is_supported_tb_struct_field(),
+            _ => self.is_supported_tb_struct(),
+        }
+    }
+
     /// Local type admission under Profile v3 Tree Borrows
     /// (`Trusted.MirSemantics.isSupportedTbLocalTy`).
     pub fn is_supported_tb_local(&self) -> bool {
         self.is_supported_v2_local()
             || match self {
                 Self::Struct(_) => self.is_supported_tb_struct(),
-                Self::Ref { pointee, .. } => pointee.is_supported_tb_struct(),
+                Self::Ref { pointee, .. } => pointee.is_supported_tb_pointee(),
                 Self::RawPtr { pointee, .. } => {
-                    pointee.is_supported_tb_struct() && !pointee.has_heap_handle_v2()
+                    pointee.is_supported_tb_pointee() && !pointee.has_heap_handle_v2()
                 }
                 _ => false,
             }

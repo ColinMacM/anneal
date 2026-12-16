@@ -1458,29 +1458,77 @@ noncomputable def tbReborrowVal (st : StateTb) (frameIdOpt : Option Nat)
     tbReborrowValCore vtables sff frameIdOpt mode implicitWrites val st ty tval facts
       ptSizeOpt
 
-/-- Field type admitted inside a Profile v3 TB struct: heap-handle-free
-Profile v2 owned data or a raw pointer to a heap-handle-free admitted Profile
-v2 pointee (e.g. `WriteBackOnDrop { copy: T, slf: *mut Unalign<T> }`). -/
-noncomputable def isSupportedTbStructFieldTy : MirTy → Bool
-  | .rawPtr _ (.slice elem) => isSizedNoRefV2Ty elem && !tyHasHeapHandleV2 elem
-  | .rawPtr _ pt => isSupportedV2PointeeTy pt && !tyHasHeapHandleV2 pt
-  | ty => isOwnedDataTyV2 ty && !tyHasHeapHandleV2 ty
+mutual
+  /-- Field type admitted inside a Profile v3 TB struct:
+  - a raw pointer to a heap-handle-free admitted Profile v2 pointee (e.g.
+    `WriteBackOnDrop { copy: T, slf: *mut Unalign<T> }`);
+  - heap-handle-free Profile v2 owned data;
+  - a nested struct, a fixed-size array of structs, or a payload enum of
+    payload structs, provided it contains no `.unsafeCell` or `.atomic` and
+    its fields satisfy this predicate in turn.
+
+  Nested aggregates must be `Freeze` because Tree Borrows execution takes
+  freeze facts from `TbProgramMeta`, whose missing entries default to
+  `isFreeze := true` (`lookupLocalFacts`, `lookupStructFieldFacts`). Profile
+  v3 capture lowers `UnsafeCell<T>` to a plain `.struct_`, which this
+  predicate cannot tell apart, so capture also refuses nested aggregates
+  containing one (`Ty::has_interior_mutability_tb` in `rustc-capture`). By
+  induction on the field type, every admitted field is free of `Vec`/`Box`
+  handles. -/
+  noncomputable def isSupportedTbStructFieldTy : MirTy → Bool
+    | .rawPtr _ (.slice elem) => isSizedNoRefV2Ty elem && !tyHasHeapHandleV2 elem
+    | .rawPtr _ pt => isSupportedV2PointeeTy pt && !tyHasHeapHandleV2 pt
+    | .struct_ l fs =>
+      isOwnedDataTyV2 (.struct_ l fs) && !tyHasHeapHandleV2 (.struct_ l fs) ||
+        !tyListContainsUnsafeCellOrAtomic fs && isSupportedTbStructFieldListTy fs
+    | .array (.struct_ l fs) n =>
+      isOwnedDataTyV2 (.array (.struct_ l fs) n) &&
+          !tyHasHeapHandleV2 (.array (.struct_ l fs) n) ||
+        !tyListContainsUnsafeCellOrAtomic fs && isSupportedTbStructFieldListTy fs
+    | .adtEnum l vs =>
+      isOwnedDataTyV2 (.adtEnum l vs) && !tyHasHeapHandleV2 (.adtEnum l vs) ||
+        !tyListContainsUnsafeCellOrAtomic vs && isSupportedTbVariantListTy vs
+    | ty => isOwnedDataTyV2 ty && !tyHasHeapHandleV2 ty
+
+  /-- Every type in the list satisfies `isSupportedTbStructFieldTy`. -/
+  noncomputable def isSupportedTbStructFieldListTy : List MirTy → Bool
+    | [] => true
+    | f :: fs =>
+      isSupportedTbStructFieldTy f && isSupportedTbStructFieldListTy fs
+
+  /-- Every variant is a payload struct whose fields satisfy
+  `isSupportedTbStructFieldTy`. -/
+  noncomputable def isSupportedTbVariantListTy : List MirTy → Bool
+    | [] => true
+    | .struct_ _ fs :: vs =>
+      isSupportedTbStructFieldListTy fs && isSupportedTbVariantListTy vs
+    | _ :: _ => false
+end
 
 /-- Structs whose fields satisfy `isSupportedTbStructFieldTy`. -/
 noncomputable def isSupportedTbStructTy : MirTy → Bool
   | .struct_ _ fs => fs.all isSupportedTbStructFieldTy
   | _ => false
 
+/-- Pointee admitted behind a Profile v3 TB reference or raw-pointer local: an
+`isSupportedTbStructTy` struct, or a raw pointer admitted as a TB struct field,
+so the local is exactly two pointers deep (`*mut *mut T`, `&mut *const T`).
+References stay refused as pointees (`&mut &mut T`). -/
+noncomputable def isSupportedTbPointeeTy : MirTy → Bool
+  | .rawPtr m pt => isSupportedTbStructFieldTy (.rawPtr m pt)
+  | ty => isSupportedTbStructTy ty
+
 /-- Profile v3 Tree Borrows local type admission: extends
-`isSupportedV2LocalTy` with `isSupportedTbStructTy` structs, references to
-them, and raw pointers to heap-handle-free TB structs (preserving Profile v2's
-`Vec`/`Box` handle encapsulation invariant). -/
+`isSupportedV2LocalTy` with `isSupportedTbStructTy` structs, and references and
+raw pointers to `isSupportedTbPointeeTy` pointees, which must be
+heap-handle-free behind a raw pointer (preserving Profile v2's `Vec`/`Box`
+handle encapsulation invariant). -/
 noncomputable def isSupportedTbLocalTy (ty : MirTy) : Bool :=
   isSupportedV2LocalTy ty ||
     match ty with
     | .struct_ _ _ => isSupportedTbStructTy ty
-    | .ref _ pt => isSupportedTbStructTy pt
-    | .rawPtr _ pt => isSupportedTbStructTy pt && !tyHasHeapHandleV2 pt
+    | .ref _ pt => isSupportedTbPointeeTy pt
+    | .rawPtr _ pt => isSupportedTbPointeeTy pt && !tyHasHeapHandleV2 pt
     | _ => false
 
 /-- Check liveness, bounds, optional alignment, and optional mutability of
@@ -1623,8 +1671,8 @@ noncomputable def tbCheckOpaquePtrValid (m : MemoryState)
 pointees to `refValidInMemWithVTables vtables`, accepts synthetic
 `pointeeSizes` when `facts.isDynTrait = true`, treats `.unsafeCell` and
 `.atomic` bytes as opaque, skips byte decoding on `frozen = false` freeze
-spans, accepts `isSupportedTbStructTy` structs, and delegates all other
-pointees to `refValidInMem`. -/
+spans, accepts `isSupportedTbPointeeTy` structs and raw pointers, and
+delegates all other pointees to `refValidInMem`. -/
 noncomputable def refValidInMemTb (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (v : Val) (facts : MiriTypeFacts)
     (ptSizeOpt : Option Nat) (vtables : List VTableDesc := []) :
@@ -1654,7 +1702,7 @@ noncomputable def refValidInMemTb (m : MemoryState) (reqMut : Mutability)
   | _ =>
     if (!facts.isFreeze || !facts.freezeSpans.isEmpty) &&
         (isSupportedV2PointeeTy pointee || isOwnedDataTyV2 pointee ||
-          isSupportedTbStructTy pointee) then
+          isSupportedTbPointeeTy pointee) then
       match v, layoutOfTyV2 pointee with
       | .ptr p, Option.some lay =>
         match miriNormalizeFreezeSpans lay.size facts with
@@ -1680,7 +1728,7 @@ noncomputable def refValidInMemTb (m : MemoryState) (reqMut : Mutability)
                 pointee ((a.bytes.drop p.offsetBytes.toNat).take lay.size)
       | _, _ => refValidInMem m reqMut pointee v
     else if !isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee &&
-        isSupportedTbStructTy pointee then
+        isSupportedTbPointeeTy pointee then
       match v, layoutOfTyV2 pointee with
       | .ptr p, Option.some lay =>
         let isMut := Mutability.beq reqMut .mut

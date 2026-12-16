@@ -1859,6 +1859,120 @@ fn tree_borrows_v3_admits_mixed_ref_raw_ptr_and_const_to_mut_cast_while_v2_refus
 }
 
 #[test]
+fn tree_borrows_tb_pointee_admission_recurses_into_freeze_aggregates() {
+    let u8_ty = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
+    let u64_ity = IntTy { width: IntWidth::I64, signed: false };
+    let u64_ty = Ty::Int(u64_ity);
+    let raw = |mutability, pointee: Ty| Ty::RawPtr { mutability, pointee: Box::new(pointee) };
+    let mut_ref = |pointee: Ty| Ty::Ref { mutability: Mutability::Mut, pointee: Box::new(pointee) };
+    let const_u8 = raw(Mutability::Shared, u8_ty.clone());
+    let mut_u8 = raw(Mutability::Mut, u8_ty.clone());
+
+    // `BitReader { ptr, end, bits }` and `Window { reader, pos }`.
+    let reader = Ty::Struct(
+        StructTy::try_new_tb(
+            9201,
+            24,
+            3,
+            vec![0, 8, 16],
+            vec![const_u8.clone(), const_u8.clone(), u64_ty.clone()],
+        )
+        .unwrap(),
+    );
+    let window = Ty::Struct(
+        StructTy::try_new_tb(9202, 32, 3, vec![0, 24], vec![reader.clone(), u64_ty.clone()])
+            .unwrap(),
+    );
+    let readers = Ty::Struct(
+        StructTy::try_new_tb(
+            9203,
+            48,
+            3,
+            vec![0],
+            vec![Ty::Array { elem: Box::new(reader.clone()), len: 2 }],
+        )
+        .unwrap(),
+    );
+    for ty in [&reader, &window, &readers] {
+        assert!(ty.is_supported_tb_local());
+        assert!(mut_ref(ty.clone()).is_supported_tb_local());
+        assert!(raw(Mutability::Mut, ty.clone()).is_supported_tb_local());
+    }
+    assert!(!mut_ref(window.clone()).is_supported_v2_local());
+
+    // `Option<*const u8>`-shaped payload enum fields.
+    let opt_ptr = Ty::AdtEnum(Box::new(
+        AdtEnumTy::try_new(
+            9204,
+            false,
+            16,
+            3,
+            u64_ity,
+            vec![0, 1],
+            0,
+            u64_ity,
+            (0, 1),
+            AdtTagEncoding::Direct,
+            vec![
+                Ty::Struct(StructTy::try_new(9205, 16, 3, vec![], vec![]).unwrap()),
+                Ty::Struct(
+                    StructTy::try_new_tb(9206, 16, 3, vec![8], vec![const_u8.clone()]).unwrap(),
+                ),
+            ],
+        )
+        .unwrap(),
+    ));
+    assert!(!opt_ptr.is_owned_data());
+    assert!(opt_ptr.is_supported_tb_struct_field());
+
+    // Two-level raw-pointer slots are admitted; three levels and
+    // `&mut &mut T` are not.
+    assert!(mut_ref(const_u8.clone()).is_supported_tb_local());
+    assert!(raw(Mutability::Mut, mut_u8.clone()).is_supported_tb_local());
+    assert!(!raw(Mutability::Mut, raw(Mutability::Mut, mut_u8.clone())).is_supported_tb_local());
+    assert!(!mut_ref(mut_ref(u8_ty.clone())).is_supported_tb_local());
+
+    // A nested struct containing an `UnsafeCell` or atomic, or a reference
+    // field, is refused.
+    let celled = Ty::Struct(
+        StructTy::try_new_tb(
+            9207,
+            16,
+            3,
+            vec![0, 8],
+            vec![const_u8.clone(), Ty::UnsafeCell { inner: Box::new(u8_ty.clone()) }],
+        )
+        .unwrap(),
+    );
+    assert!(celled.has_interior_mutability_tb());
+    assert!(!celled.is_supported_tb_struct_field());
+    let atomic_field = Ty::Atomic { inner: Box::new(u64_ty.clone()) };
+    assert!(atomic_field.has_interior_mutability_tb());
+    // Under Tree Borrows capture lowers `UnsafeCell<T>` to a synthetic
+    // struct, which also counts as interior mutability.
+    let tb_cell = Ty::Struct(
+        StructTy::try_new_synthetic(
+            "anneal:adt:v1:core::cell::UnsafeCell<u8>".into(),
+            1,
+            0,
+            vec![0],
+            vec![u8_ty.clone()],
+        )
+        .unwrap(),
+    );
+    assert!(tb_cell.has_interior_mutability_tb());
+    let tb_celled = Ty::Struct(
+        StructTy::try_new_tb(9210, 16, 3, vec![0, 8], vec![const_u8.clone(), tb_cell]).unwrap(),
+    );
+    assert!(tb_celled.is_supported_tb_struct());
+    assert!(!tb_celled.is_supported_tb_struct_field());
+    let ref_field = Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(u8_ty.clone()) };
+    assert!(!ref_field.is_supported_tb_struct_field());
+    assert!(StructTy::try_new_tb(9208, 16, 3, vec![0], vec![celled]).is_err());
+    assert!(StructTy::try_new_tb(9209, 16, 3, vec![0, 8], vec![ref_field, const_u8]).is_err());
+}
+
+#[test]
 fn program_rejects_dyn_trait_body_and_vtable_call_with_zero_matching_vtables() {
     let u32_ty = Ty::Int(IntTy { width: IntWidth::I32, signed: false });
     let dyn_ref_ty = Ty::Ref {
