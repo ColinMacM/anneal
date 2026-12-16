@@ -290,6 +290,29 @@ theorem canary_d3a_framework_profile_v3_tb :
        .callerRawPtrAliasing "mir_profile_v3_tb"] :=
   ⟨rfl, rfl, rfl, rfl, rfl⟩
 
+/-- `DisclosedGap.callerNestedRefAliasing` fires exactly when a return or
+argument local holds a reference behind another pointer. The verbatim
+`Unalign::<u64>::update` body (`&mut Unalign<u64>` and `u64` arguments; its
+`&mut u64` local `_7` is not an argument) does not disclose it, nor do by-value
+tuples of references or raw pointers to scalars, while `&mut &mut T`, `&[&T]`,
+and `&Box<T>` do. Swapping `_1` to `&mut &mut Unalign<u64>` appends the gap
+after `callerRawPtrAliasing`. -/
+theorem canary_d3a_profile_v3_tb_nested_ref_gap :
+    bodyHasNestedRefEntryTb unalignUpdateSlowBody = false ∧
+    tyHasNestedRefTb [] (.ref .mut (.ref .mut u64Ty)) = true ∧
+    tyHasNestedRefTb [] (.ref .shared (.slice (.ref .shared u64Ty))) = true ∧
+    tyHasNestedRefTb [] (.ref .shared (.box u64Ty)) = true ∧
+    tyHasNestedRefTb [] (.tuple [.ref .mut u64Ty, .ref .shared u64Ty]) = false ∧
+    tyHasNestedRefTb [] (.rawPtr .mut u64Ty) = false ∧
+    mirProfileV3RequiredGaps
+        { unalignUpdateSlowBody with
+          locals := u64Ty :: .ref .mut (.ref .mut unalignU64Ty) ::
+            unalignUpdateSlowBody.locals.drop 2 } =
+      [.callerMemoryThreadIsolation "mir_profile_v3_tb",
+       .callerRawPtrAliasing "mir_profile_v3_tb",
+       .callerNestedRefAliasing "mir_profile_v3_tb"] :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 private noncomputable def uslowS0 : StateTb :=
   (Trusted.MirSemantics.StateTb.mk [(Trusted.MirSemantics.FrameTb.mk 1 (Trusted.MirSemantics.FrameState.mk 0 0 0 [(Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.some _ (Trusted.MirSemantics.Val.ptr (Trusted.MirSemantics.PtrVal.mk (@Option.some _ 1) (UInt64.ofNat 0) Trusted.MirAst.IntWidth.isize)))), (Trusted.MirSemantics.LocalSlot.immediate (@Option.some _ (Trusted.MirSemantics.Val.scalar (Trusted.MirSemantics.ScalarVal.mk Trusted.MirAst.IntWidth.i64 Bool.false (BitVec.ofNat 128 99))))), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.none _)), (Trusted.MirSemantics.LocalSlot.immediate (@Option.some _ Trusted.MirSemantics.Val.unit))] (@Option.none _) (@Option.none _) (@Option.none _)) [Trusted.MirSemantics.TbTagVal.none, (Trusted.MirSemantics.TbTagVal.ptrTag (@Option.some _ 2)), Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none, Trusted.MirSemantics.TbTagVal.none])] 2 3 (Trusted.MirSemantics.MiriTbState.mk [(Trusted.MirSemantics.MiriFrameProtectors.mk 1 [(1, 2)])] [(Trusted.MirSemantics.MiriAllocTree.mk 1 [(Trusted.MirSemantics.MiriTopoNode.mk 1 (@Option.none _) [2]), (Trusted.MirSemantics.MiriTopoNode.mk 2 (@Option.some _ 1) [])] [(Trusted.MirSemantics.MiriSegment.mk 0 8 [(Trusted.MirSemantics.MiriTagEntry.mk 1 (Trusted.MirSemantics.MiriLocState.mk Trusted.MirSemantics.MiriPerm.unique Bool.true Trusted.MirSemantics.MiriSifa.none)), (Trusted.MirSemantics.MiriTagEntry.mk 2 (Trusted.MirSemantics.MiriLocState.mk Trusted.MirSemantics.MiriPerm.unique Bool.true Trusted.MirSemantics.MiriSifa.none))])])]) [] [(1, 1)] (Trusted.MirSemantics.CallerMemory.mk [(Trusted.MirSemantics.Allocation.mk 1 3 Trusted.MirAst.Mutability.mut [(Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 42) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _))] Bool.true)]) (Trusted.MirSemantics.MemoryState.mk 2 [(Trusted.MirSemantics.Allocation.mk 1 3 Trusted.MirAst.Mutability.mut [(Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 42) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _)), (Trusted.MirSemantics.AllocByte.init (UInt8.ofNat 0) (@Option.none _))] Bool.true)] []) [])
 private noncomputable def uslowS3 : StateTb :=

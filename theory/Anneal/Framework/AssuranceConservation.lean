@@ -2151,12 +2151,13 @@ theorem extAssumption_eq_of_beq {a b : ExtAssumption}
   dsimp only at hKind hId hSha
   rw [hKind, hId, hSha]
 
-/-- Exhaustive 11-arm classifier distinguishing Ring-0 scope/profile disclosures
+/-- Exhaustive 12-arm classifier distinguishing Ring-0 scope/profile disclosures
 (`false`) from undischarged boundary assumptions (`.assumedExternalCallee`,
 `.waivedInhabitation`) that block `.coreVerified` (`true`). -/
 @[expose] def isBoundaryGap : DisclosedGap → Bool
   | .unbridgedSemantics _          => false
   | .callerRawPtrAliasing _        => false
+  | .callerNestedRefAliasing _     => false
   | .callerMemoryThreadIsolation _ => false
   | .configuredReferenceScope _    => false
   | .assumedExternalCallee _       => true
@@ -2522,6 +2523,7 @@ private theorem eraseDischargedStubGap_not_mem_local (sym : String) :
           exact eraseDischargedStubGap_not_mem_local sym rest hTl
     | unbridgedSemantics _
     | callerRawPtrAliasing _
+    | callerNestedRefAliasing _
     | callerMemoryThreadIsolation _
     | configuredReferenceScope _
     | waivedInhabitation _
@@ -2554,6 +2556,7 @@ private theorem eraseDischargedStubGap_preserves_other_local (sym : String)
         | false => exact List.Mem.head _
       | unbridgedSemantics _
       | callerRawPtrAliasing _
+      | callerNestedRefAliasing _
       | callerMemoryThreadIsolation _
       | configuredReferenceScope _
       | waivedInhabitation _
@@ -2575,6 +2578,7 @@ private theorem eraseDischargedStubGap_preserves_other_local (sym : String)
         | false => exact List.Mem.tail _ hRec
       | unbridgedSemantics _
       | callerRawPtrAliasing _
+      | callerNestedRefAliasing _
       | callerMemoryThreadIsolation _
       | configuredReferenceScope _
       | waivedInhabitation _
@@ -2968,6 +2972,7 @@ private theorem eraseDischargedStubGap_sub (sym : String) (g : DisclosedGap) :
           exact List.Mem.tail _ (eraseDischargedStubGap_sub sym g tl hT)
     | unbridgedSemantics _
     | callerRawPtrAliasing _
+    | callerNestedRefAliasing _
     | callerMemoryThreadIsolation _
     | configuredReferenceScope _
     | waivedInhabitation _

@@ -97,6 +97,7 @@ verification obligation (`VerificationEnvelope.gaps`). -/
 inductive DisclosedGap where
   | unbridgedSemantics          (profileId : String)
   | callerRawPtrAliasing        (profileId : String)
+  | callerNestedRefAliasing     (profileId : String)
   | callerMemoryThreadIsolation (profileId : String)
   | configuredReferenceScope    (oracleId : String)
   | assumedExternalCallee       (identity : String)

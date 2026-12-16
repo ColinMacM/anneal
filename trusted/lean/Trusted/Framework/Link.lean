@@ -225,6 +225,8 @@ noncomputable def eraseDischargedStubGap (sym : String) :
     .unbridgedSemantics p :: eraseDischargedStubGap sym rest
   | .callerRawPtrAliasing p :: rest =>
     .callerRawPtrAliasing p :: eraseDischargedStubGap sym rest
+  | .callerNestedRefAliasing p :: rest =>
+    .callerNestedRefAliasing p :: eraseDischargedStubGap sym rest
   | .callerMemoryThreadIsolation p :: rest =>
     .callerMemoryThreadIsolation p :: eraseDischargedStubGap sym rest
   | .configuredReferenceScope o :: rest =>

@@ -1011,11 +1011,15 @@ fn concurrent_expected_source(
 
 const PROFILE_V3_TB_SEMANTICS_ASSUMPTION: &str = "\
     experimental Profile v3 MIR semantics: Tree Borrows dynamic intra-body \
-    aliasing over caller memory, single-level references and raw pointers, \
+    aliasing over caller memory, references (including references stored \
+    behind references) and raw pointers, \
     little-endian byte order, reference validity, Unpin mutable reference \
     disjointness, and Vec/Box unique heap-ownership forest checked at entry \
     and return, and root-tagged caller raw pointers (retaining \
-    callerRawPtrAliasing until caller-side provenance narrowing is modeled); \
+    callerRawPtrAliasing until caller-side provenance narrowing is modeled), \
+    and root-tagged references stored inside caller pointees under shallow \
+    entry retags (retaining callerNestedRefAliasing on bodies whose return or \
+    argument locals hold a reference behind another pointer); \
     async Pass 2 lean-miri Tree Borrows correspondence is unbridged \
     (OracleGrade.unbridged mir_profile_v3_tb)";
 

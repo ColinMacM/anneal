@@ -389,7 +389,7 @@ without wrapping inner small-step execution rules:
   constructive parameter-domain non-vacuity (`NonVacuousEntry`), explicit
   3-bit `EffectMask` guarantees (no field defaults), `OracleGrade.licenses`
   claim-shape licensing, and explicit `DisclosedGap` accounting
-  (`unbridgedSemantics`, `callerRawPtrAliasing`,
+  (`unbridgedSemantics`, `callerRawPtrAliasing`, `callerNestedRefAliasing`,
   `callerMemoryThreadIsolation`, `configuredReferenceScope`,
   `assumedExternalCallee`, `waivedInhabitation`, `selectedUnitScope`,
   `rawLegacySpec`, `unverifiedDownstream`, `targetProfileScope`, and
@@ -424,10 +424,13 @@ without wrapping inner small-step execution rules:
   integrating `Trusted.MirSemantics.TreeBorrows` into shared
   `Memory`/`State`/`Step`/`Boundary` to enforce dynamic intra-body Tree Borrows
   aliasing and entry/return `spansPairwiseDisjoint` while retaining
-  `mirProfileV3ModelGaps`, `.callerMemoryThreadIsolation`, and
-  `.callerRawPtrAliasing` on bodies with non-fake raw-pointer locals until
-  caller-side provenance narrowing and async Pass-2 `lean-miri` Tree Borrows
-  correspondence land) over
+  `mirProfileV3ModelGaps`, `.callerMemoryThreadIsolation`,
+  `.callerRawPtrAliasing` on bodies with non-fake raw-pointer locals, and
+  `.callerNestedRefAliasing` on bodies whose return or argument locals hold a
+  reference behind another pointer (entry spans and `FnEntry` retags stay
+  shallow, matching Miri, and references stored inside caller pointees are
+  stamped with root tags) until caller-side provenance narrowing and async
+  Pass-2 `lean-miri` Tree Borrows correspondence land) over
   existing `WellFormed` / `WellFormedV2` / `WellFormedTbWith`,
   `Behavior` / `BehaviorV2` / `BehaviorTbWith`, and
   `Diverges` / `DivergesV2` / `DivergesTbWith`. `MirProfileV1` keeps

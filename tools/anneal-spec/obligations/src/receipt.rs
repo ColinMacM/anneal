@@ -454,6 +454,8 @@ impl Receipt {
                     conditions.insert("caller_memory_thread_isolation".to_owned());
                 } else if gap.starts_with("callerRawPtrAliasing(") && gap.ends_with(')') {
                     conditions.insert("caller_raw_ptr_aliasing".to_owned());
+                } else if gap.starts_with("callerNestedRefAliasing(") && gap.ends_with(')') {
+                    conditions.insert("caller_nested_ref_aliasing".to_owned());
                 } else if gap.starts_with("unverifiedDownstream(") && gap.ends_with(')') {
                     // Standard downstream toolchain assumptions; not a proof
                     // condition.

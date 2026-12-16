@@ -29,7 +29,7 @@ Zero-TCB Pass-1 multi-hop DAG linking theory extending
 `Trusted.Framework.Link`, `Anneal.Framework.Link`, and
 `Anneal.Framework.ExtensibleLink`:
 
-1. **Exhaustive 11-constructor `DisclosedGap` equality and deduplication
+1. **Exhaustive 12-constructor `DisclosedGap` equality and deduplication
    (`disclosedGapEq`, `dedupGaps`, `NoDupGaps`):** Compares all 11
    `DisclosedGap` constructors (including both nullary constructors
    `.selectedUnitScope` and `.rawLegacySpec`) via exhaustive tag/payload
@@ -58,7 +58,7 @@ Zero-TCB Pass-1 multi-hop DAG linking theory extending
    - Bridges directly to `ExtensibleLink` (`composeExtensibleDagGaps` and
      `composeExtensibleDagLedger`), upgrading forward-indexed
      (`callerIdx < calleeIdx < n`) multi-hop DAGs with fail-closed `Option`
-     back-edge and unreachability rejection, 11-constructor deduplication,
+     back-edge and unreachability rejection, 12-constructor deduplication,
      caller-supplied per-edge gap annotation propagation, and
      `dagEdgeSimPlugins` tracking proving non-empty `ExtSimConv` edges never
      classify as `.coreVerified`
@@ -85,13 +85,14 @@ namespace Anneal.Framework.LinkDag
 open Trusted.Framework Anneal.InitLemmas Anneal.Framework.Link
 open Anneal.Framework.ExtensibleLink
 
-/-! ## 1. Exhaustive 11-Constructor `DisclosedGap` Equality and Deduplication -/
+/-! ## 1. Exhaustive 12-Constructor `DisclosedGap` Equality and Deduplication -/
 
-/-- Exhaustive 11-arm constructor tag projection for `DisclosedGap` (`0`
+/-- Exhaustive 12-arm constructor tag projection for `DisclosedGap` (`0`
 `_sparseCasesOn`). -/
 @[expose] def disclosedGapTag : DisclosedGap → Nat
   | .unbridgedSemantics _          => 0
   | .callerRawPtrAliasing _        => 1
+  | .callerNestedRefAliasing _     => 11
   | .callerMemoryThreadIsolation _ => 2
   | .configuredReferenceScope _    => 3
   | .assumedExternalCallee _       => 4
@@ -102,11 +103,12 @@ open Anneal.Framework.ExtensibleLink
   | .targetProfileScope _          => 9
   | .panicRuntimeAbstraction _     => 10
 
-/-- Exhaustive 11-arm payload projection for `DisclosedGap` (`""` for nullary
+/-- Exhaustive 12-arm payload projection for `DisclosedGap` (`""` for nullary
 constructors; `0` `_sparseCasesOn`). -/
 @[expose] def disclosedGapPayload : DisclosedGap → String
   | .unbridgedSemantics p          => p
   | .callerRawPtrAliasing p        => p
+  | .callerNestedRefAliasing p     => p
   | .callerMemoryThreadIsolation p => p
   | .configuredReferenceScope o    => o
   | .assumedExternalCallee id      => id
@@ -117,20 +119,20 @@ constructors; `0` `_sparseCasesOn`). -/
   | .targetProfileScope s          => s
   | .panicRuntimeAbstraction p     => p
 
-/-- Exact 11-constructor boolean equality on `DisclosedGap` (handles all 9
+/-- Exact 12-constructor boolean equality on `DisclosedGap` (handles all 10
 payload-carrying and 2 nullary constructors with `0` `_sparseCasesOn`). -/
 @[expose] def disclosedGapEq (g1 g2 : DisclosedGap) : Bool :=
   Nat.beq (disclosedGapTag g1) (disclosedGapTag g2) &&
   (disclosedGapPayload g1 == disclosedGapPayload g2)
 
-/-- `disclosedGapEq` is reflexive for all 11 constructors. -/
+/-- `disclosedGapEq` is reflexive for all 12 constructors. -/
 theorem disclosedGapEq_refl (g : DisclosedGap) :
     disclosedGapEq g g = true := by
   dsimp only [disclosedGapEq]
   rw [nat_beq_refl, string_beq_self]
   rfl
 
-/-- `disclosedGapEq` reflects propositional equality `g1 = g2` across all 11
+/-- `disclosedGapEq` reflects propositional equality `g1 = g2` across all 12
 constructors of `DisclosedGap`. -/
 theorem disclosedGapEq_eq_true_iff (g1 g2 : DisclosedGap) :
     disclosedGapEq g1 g2 = true ↔ g1 = g2 := by
@@ -189,7 +191,7 @@ theorem gapMemB_eq_true_iff (g : DisclosedGap) :
       | false => g :: acc)
     seen
 
-/-- First-seen-order deduplication of `List DisclosedGap` using 11-constructor
+/-- First-seen-order deduplication of `List DisclosedGap` using 12-constructor
 `disclosedGapEq`. -/
 @[expose] def dedupGaps (gs : List DisclosedGap) : List DisclosedGap :=
   (dedupGapsRev [] gs).reverse
@@ -412,6 +414,7 @@ private theorem mem_of_mem_eraseDischargedStubGap {sym : String}
           exact List.Mem.tail _ (mem_of_mem_eraseDischargedStubGap hTl)
     | unbridgedSemantics _
     | callerRawPtrAliasing _
+    | callerNestedRefAliasing _
     | callerMemoryThreadIsolation _
     | configuredReferenceScope _
     | waivedInhabitation _
@@ -578,7 +581,7 @@ For any valid topological graph (`e.callee < e.caller ≤ k'`), every caller
 @[expose] def allReachableFromDagRoot (k' : Nat) (es : List DagEdge) : Bool :=
   List.foldr (fun pair acc => pair.2 && acc) true (dagReachTable k' es k')
 
-/-- Fail-closed, 11-constructor-deduplicated multi-hop DAG gap composition:
+/-- Fail-closed, 12-constructor-deduplicated multi-hop DAG gap composition:
 returns `none` whenever `k = 0`, any edge violates `callee < caller < k`
 (back-edge, self-loop, or out-of-range caller), or any node in `0..k-1` is
 unreachable from root `k - 1`, and otherwise returns `some (eff (k - 1))` with
@@ -1597,7 +1600,7 @@ memoized table `fwdReachTable edges m` (`List.foldr`, `0` `._unsafe_rec`). -/
     (edges : List (DagLinkEdge × List DisclosedGap)) (m : Nat) : Bool :=
   List.foldr (fun pair acc => pair.2 && acc) true (fwdReachTable edges m)
 
-/-- Fail-closed, 11-constructor-deduplicated upgrade to
+/-- Fail-closed, 12-constructor-deduplicated upgrade to
 `ExtensibleLink.dagEffectiveGaps` propagating caller-supplied per-edge
 `List DisclosedGap` annotations (unlike `DagEdgeDischarged` /
 `DagLinkedTheorem`, which formally bind `sim.disclosedGaps ⊆ edge.simGaps`,
@@ -1698,7 +1701,7 @@ theorem composeExtensibleDagGaps_nodup
         exact composeDagGaps_nodup hComp
 
 /-- Full extensible-DAG ledger upgrade returning BOTH the fail-closed,
-11-constructor-deduplicated effective gap list AND the `dagEdgeSimPlugins`
+12-constructor-deduplicated effective gap list AND the `dagEdgeSimPlugins`
 `ExtPluginDisclosure` ledger for every `ExtSimConv` edge, preserving
 `ExtensibleLink.classifyExtVerdict` parity (non-empty `ExtSimConv` edges can
 never classify as `.coreVerified`). -/
@@ -1992,7 +1995,7 @@ uniting:
 3. Strict topological edge ordering (`e.callee < e.caller ∧ e.caller < k`) and
    per-edge existential `DagEdgeDischarged` bound directly to the exact same
    caller (`nodes e.caller`) and callee (`nodes e.callee`) envelopes,
-4. Exact fail-closed, root-reachable, 11-constructor-deduplicated effective gap
+4. Exact fail-closed, root-reachable, 12-constructor-deduplicated effective gap
    composition
    (`composeDagGaps k (fun u => (nodes u).gaps) es = some effectiveGaps`).
 -/

@@ -316,6 +316,26 @@ fn canonical_root_must_match_scope() {
             "unbridged_semantics"
         ]
     );
+
+    // `callerNestedRefAliasing(...)` normalizes to
+    // `caller_nested_ref_aliasing`.
+    let mut env_v2_nested = env_v2.clone();
+    env_v2_nested["audit"]["specificationEnvelope"]["gaps"] = json!([
+        "selectedUnitScope",
+        "unbridgedSemantics(mir_profile_v2)",
+        "callerMemoryThreadIsolation(mir_profile_v2)",
+        "callerNestedRefAliasing(mir_profile_v2)"
+    ]);
+    assert_eq!(
+        conditions(&parse(&env_v2_nested)),
+        [
+            "caller_memory_thread_isolation",
+            "caller_nested_ref_aliasing",
+            "panic_runtime_abstraction",
+            "selected_unit_scope",
+            "unbridged_semantics"
+        ]
+    );
 }
 
 #[test]

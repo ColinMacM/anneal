@@ -760,7 +760,12 @@ four outcome cases:
    `DisclosedGap.panicRuntimeAbstraction "mir_profile_v3_tb"`, and
    `DisclosedGap.callerRawPtrAliasing "mir_profile_v3_tb"` on bodies with
    non-fake raw-pointer locals (since caller raw pointers are currently
-   root-tagged) while async Pass-2 `lean-miri` Tree Borrows correspondence is
+   root-tagged), plus
+   `DisclosedGap.callerNestedRefAliasing "mir_profile_v3_tb"` on bodies
+   whose return or argument locals hold a reference behind another pointer
+   (since references stored inside caller pointees are root-tagged and
+   entry retags stay shallow), while async Pass-2 `lean-miri` Tree Borrows
+   correspondence is
    tracked against pinned `vendor/lean-miri/Miri/TreeBorrows/`;
    `EnvelopeTheorem` gates
    `terminates = true` on `noAbort = true` whenever

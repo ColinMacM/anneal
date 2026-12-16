@@ -94,6 +94,7 @@ theorem eraseDischargedStubGap_not_mem (sym : String)
           exact ih hTail
     | unbridgedSemantics _
     | callerRawPtrAliasing _
+    | callerNestedRefAliasing _
     | callerMemoryThreadIsolation _
     | configuredReferenceScope _
     | waivedInhabitation _
@@ -129,6 +130,7 @@ theorem eraseDischargedStubGap_preserves_other (sym : String)
           exact List.Mem.head _
       | unbridgedSemantics _
       | callerRawPtrAliasing _
+      | callerNestedRefAliasing _
       | callerMemoryThreadIsolation _
       | configuredReferenceScope _
       | waivedInhabitation _
@@ -149,6 +151,7 @@ theorem eraseDischargedStubGap_preserves_other (sym : String)
         | false => exact List.Mem.tail _ hRec
       | unbridgedSemantics _
       | callerRawPtrAliasing _
+      | callerNestedRefAliasing _
       | callerMemoryThreadIsolation _
       | configuredReferenceScope _
       | waivedInhabitation _

@@ -158,6 +158,7 @@ theorem hasPanicRuntimeAbstractionGap_of_mem {pid : String} :
   | .panicRuntimeAbstraction _ :: _, _ => rfl
   | .unbridgedSemantics _ :: rest, .tail _ h
   | .callerRawPtrAliasing _ :: rest, .tail _ h
+  | .callerNestedRefAliasing _ :: rest, .tail _ h
   | .callerMemoryThreadIsolation _ :: rest, .tail _ h
   | .configuredReferenceScope _ :: rest, .tail _ h
   | .assumedExternalCallee _ :: rest, .tail _ h

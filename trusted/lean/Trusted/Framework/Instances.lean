@@ -359,6 +359,99 @@ noncomputable def ValidMirReturnValTb (body : Body) (ret : Val)
     (mem : CallerMemory) : Prop :=
   ValidMirReturnValTbWith body.tbMeta body ret mem
 
+mutual
+  /-- Return `true` when a value of type `ty` can reach a reference (`.ref`, or
+  a `.box`/`.vec` handle, which the aliasing models treat like a unique
+  reference) anywhere inside it, including behind raw pointers, slices,
+  `VTableDesc` concrete receivers of trait objects (`vtables`), and every
+  `adtEnum` variant. Over-approximates `tyHasRefV2` so the
+  `DisclosedGap.callerNestedRefAliasing` disclosure never misses a reference
+  stored in caller memory. Kept exhaustive over `MirTy` so adding new
+  constructors forces updating this check. -/
+  noncomputable def tyReachesRefTb (vtables : List VTableDesc) : MirTy → Bool
+    | .ref _ _ | .box _ | .vec _ => true
+    | .rawPtr _ pt => tyReachesRefTb vtables pt
+    | .slice e | .array e _ => tyReachesRefTb vtables e
+    | .option e | .rangeTo e | .rangeFrom e | .range e => tyReachesRefTb vtables e
+    | .unsafeCell e | .atomic e => tyReachesRefTb vtables e
+    | .tuple fs | .struct_ _ fs | .union_ _ fs | .adtEnum _ fs =>
+      tyListReachesRefTb vtables fs
+    | .recAdt _ defn => tyReachesRefTb vtables defn
+    | .dynTrait tid =>
+      vtables.any (fun vt => Nat.beq vt.traitId tid && tyHasRefV2 vt.concreteTy)
+    -- A back edge is reached only through its binder, already traversed.
+    | .bool
+    | .int _ _
+    | .nonZero _ _
+    | .float _
+    | .simd _ _ _
+    | .unit
+    | .never
+    | .char
+    | .ordering
+    | .enum _
+    | .str
+    | .recSelf _
+    | .dynMetadata _
+    | .fmtFormatter
+    | .fnDef _
+    | .fnPtr _
+    | .unsupported => false
+
+  noncomputable def tyListReachesRefTb (vtables : List VTableDesc) :
+      List MirTy → Bool
+    | [] => false
+    | t :: ts => tyReachesRefTb vtables t || tyListReachesRefTb vtables ts
+end
+
+mutual
+  /-- Return `true` when a value of type `ty` holds, at some position reachable
+  through tuples, structs, unions, arrays, options, ranges, cells, or any
+  `adtEnum` variant, a pointer (`.ref`, `.rawPtr`, `.box`, or `.vec`) whose
+  pointee can itself reach a reference (`tyReachesRefTb`), e.g. `&&T`,
+  `&StructWithRef`, `&[&T]`, or `&Box<T>`. Kept exhaustive over `MirTy`. -/
+  noncomputable def tyHasNestedRefTb (vtables : List VTableDesc) : MirTy → Bool
+    | .ref _ pt | .rawPtr _ pt | .box pt | .vec pt => tyReachesRefTb vtables pt
+    | .array e _ => tyHasNestedRefTb vtables e
+    | .option e | .rangeTo e | .rangeFrom e | .range e => tyHasNestedRefTb vtables e
+    | .unsafeCell e | .atomic e => tyHasNestedRefTb vtables e
+    | .tuple fs | .struct_ _ fs | .union_ _ fs | .adtEnum _ fs =>
+      tyListHasNestedRefTb vtables fs
+    | .recAdt _ defn => tyHasNestedRefTb vtables defn
+    | .bool
+    | .int _ _
+    | .nonZero _ _
+    | .float _
+    | .simd _ _ _
+    | .unit
+    | .never
+    | .char
+    | .ordering
+    | .enum _
+    | .slice _
+    | .str
+    | .recSelf _
+    | .dynTrait _
+    | .dynMetadata _
+    | .fmtFormatter
+    | .fnDef _
+    | .fnPtr _
+    | .unsupported => false
+
+  noncomputable def tyListHasNestedRefTb (vtables : List VTableDesc) :
+      List MirTy → Bool
+    | [] => false
+    | t :: ts => tyHasNestedRefTb vtables t || tyListHasNestedRefTb vtables ts
+end
+
+/-- Return `true` when the return local or any argument local of `body`
+(`body.locals.take (body.argumentCount + 1)`) holds a reference reachable
+behind another pointer (`tyHasNestedRefTb`), so caller-side aliasing of that
+nested reference is assumed rather than checked under Profile v3 Tree Borrows
+(`DisclosedGap.callerNestedRefAliasing "mir_profile_v3_tb"`). -/
+noncomputable def bodyHasNestedRefEntryTb (body : Body) : Bool :=
+  (body.locals.take (body.argumentCount + 1)).any (tyHasNestedRefTb body.vtables)
+
 /-- Per-body semantic gaps required by Profile v3 Tree Borrows
 (`mir_profile_v3_tb`): assumes single-threaded caller/callee memory isolation
 (`DisclosedGap.callerMemoryThreadIsolation "mir_profile_v3_tb"`). While Tree
@@ -366,8 +459,15 @@ Borrows enforces intra-body ref/raw-pointer aliasing dynamically,
 `initStateTbWith` currently stamps caller-supplied raw pointers with root
 allocation tags (`tbStampValFromRoots`), so bodies with non-fake raw-pointer
 locals retain `DisclosedGap.callerRawPtrAliasing "mir_profile_v3_tb"` until
-caller-side raw-pointer provenance restrictions are modeled. External stub
-bodies retain `DisclosedGap.unverifiedDownstream "uninspected_stub_body"`. -/
+caller-side raw-pointer provenance restrictions are modeled. Profile v3 also
+keeps `tbEntryValueSpans` and `FnEntry` retags shallow on `&StructWithRef`
+(matching Miri), and `initStateTbWith` stamps references stored inside caller
+pointees with the target allocation's root tag, so caller-side aliasing of
+nested references is assumed, not checked: bodies whose return or argument
+locals hold a reference behind another pointer (`bodyHasNestedRefEntryTb`)
+additionally retain `DisclosedGap.callerNestedRefAliasing "mir_profile_v3_tb"`,
+ordered after `callerRawPtrAliasing`. External stub bodies retain
+`DisclosedGap.unverifiedDownstream "uninspected_stub_body"`. -/
 noncomputable def mirProfileV3RequiredGaps (body : Body) : List DisclosedGap :=
   let base : List DisclosedGap :=
     if bodyHasRawPtrLocalTb body then
@@ -383,10 +483,15 @@ noncomputable def mirProfileV3RequiredGaps (body : Body) : List DisclosedGap :=
        .callerMemoryThreadIsolation "mir_profile_v3_tb"]
     else
       [.callerMemoryThreadIsolation "mir_profile_v3_tb"]
+  let withNested : List DisclosedGap :=
+    if bodyHasNestedRefEntryTb body then
+      base ++ [.callerNestedRefAliasing "mir_profile_v3_tb"]
+    else
+      base
   if bodyHasDynV2 body then
-    .unverifiedDownstream "closed_world_dyn_vtables" :: base
+    .unverifiedDownstream "closed_world_dyn_vtables" :: withNested
   else
-    base
+    withNested
 
 /-- Model-wide gaps required by Profile v3 Tree Borrows (`mir_profile_v3_tb`),
 matching `mirProfileV2ModelGaps` for `--panic abort` runtime abstraction. -/

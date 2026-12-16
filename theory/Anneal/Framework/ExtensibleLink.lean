@@ -125,12 +125,13 @@ inductive OriginTag where
   | extensionModel (extId : String) (coneSha256 : String)
   | proof
 
-/-- Exhaustive 11-arm classifier distinguishing Ring-0 scope/profile disclosures
+/-- Exhaustive 12-arm classifier distinguishing Ring-0 scope/profile disclosures
 (`false`) from boundary assumptions requiring `verifiedWithExtensions` (`true`).
 -/
 @[expose] def isBoundaryAssumption : DisclosedGap → Bool
   | .unbridgedSemantics _          => false
   | .callerRawPtrAliasing _        => false
+  | .callerNestedRefAliasing _     => false
   | .callerMemoryThreadIsolation _ => false
   | .configuredReferenceScope _    => false
   | .assumedExternalCallee _       => true
@@ -1368,13 +1369,14 @@ symbol `sym`. -/
     (fun e acc => (Nat.beq e.callerIdx nodeIdx && (e.sym == sym)) || acc)
     false edges
 
-/-- Exhaustive 11-arm single-gap filter erasing `.assumedExternalCallee id`
+/-- Exhaustive 12-arm single-gap filter erasing `.assumedExternalCallee id`
 strictly when `dischargedForNode nodeIdx id edges = true`. -/
 @[expose] def filterLocalGap (nodeIdx : Nat) (edges : List DagLinkEdge)
     (g : DisclosedGap) (acc : List DisclosedGap) : List DisclosedGap :=
   match g with
   | .unbridgedSemantics p => .unbridgedSemantics p :: acc
   | .callerRawPtrAliasing p => .callerRawPtrAliasing p :: acc
+  | .callerNestedRefAliasing p => .callerNestedRefAliasing p :: acc
   | .callerMemoryThreadIsolation p => .callerMemoryThreadIsolation p :: acc
   | .configuredReferenceScope o => .configuredReferenceScope o :: acc
   | .assumedExternalCallee id =>
@@ -1505,6 +1507,7 @@ private theorem mem_filterLocalGap_tail {nodeIdx : Nat}
   cases g with
   | unbridgedSemantics _ => exact List.Mem.tail _ h
   | callerRawPtrAliasing _ => exact List.Mem.tail _ h
+  | callerNestedRefAliasing _ => exact List.Mem.tail _ h
   | callerMemoryThreadIsolation _ => exact List.Mem.tail _ h
   | configuredReferenceScope _ => exact List.Mem.tail _ h
   | assumedExternalCallee id =>
@@ -2087,6 +2090,7 @@ private theorem hasPanicRuntimeAbstractionGap_of_mem_local {pid : String} :
   | .panicRuntimeAbstraction _ :: _, _ => rfl
   | .unbridgedSemantics _ :: rest, .tail _ h
   | .callerRawPtrAliasing _ :: rest, .tail _ h
+  | .callerNestedRefAliasing _ :: rest, .tail _ h
   | .callerMemoryThreadIsolation _ :: rest, .tail _ h
   | .configuredReferenceScope _ :: rest, .tail _ h
   | .assumedExternalCallee _ :: rest, .tail _ h
@@ -2105,6 +2109,7 @@ private theorem mem_of_hasPanicRuntimeAbstractionGap_local :
   | .panicRuntimeAbstraction pid :: _, _ => ⟨pid, List.Mem.head _⟩
   | .unbridgedSemantics _ :: rest, h
   | .callerRawPtrAliasing _ :: rest, h
+  | .callerNestedRefAliasing _ :: rest, h
   | .callerMemoryThreadIsolation _ :: rest, h
   | .configuredReferenceScope _ :: rest, h
   | .assumedExternalCallee _ :: rest, h

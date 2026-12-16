@@ -397,6 +397,7 @@ private theorem hasPanicGap_append_unbridged (adapterProfileId : String) :
     cases g with
     | unbridgedSemantics _          => exact hasPanicGap_append_unbridged adapterProfileId tl
     | callerRawPtrAliasing _        => exact hasPanicGap_append_unbridged adapterProfileId tl
+    | callerNestedRefAliasing _     => exact hasPanicGap_append_unbridged adapterProfileId tl
     | callerMemoryThreadIsolation _ => exact hasPanicGap_append_unbridged adapterProfileId tl
     | configuredReferenceScope _    => exact hasPanicGap_append_unbridged adapterProfileId tl
     | assumedExternalCallee _       => exact hasPanicGap_append_unbridged adapterProfileId tl

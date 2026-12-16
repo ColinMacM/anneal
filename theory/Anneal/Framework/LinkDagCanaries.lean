@@ -39,7 +39,7 @@ Zero-hypothesis constructive positive and negative canaries for
 2. **Fail-closed topological guards:** Verifies `composeDagGaps` returns
    `none` on back-edges, in-range back-edges, self-loops, out-of-range callers,
    and empty graphs (`canary_invalid_graphs_fail_closed`).
-3. **Diamond DAG 11-constructor deduplication:** Verifies shared-callee
+3. **Diamond DAG 12-constructor deduplication:** Verifies shared-callee
    payload gaps AND nullary gaps (`.selectedUnitScope`, `.rawLegacySpec`)
    deduplicate cleanly (`canary_diamond_dedup_payload_and_nullary`) while
    distinct payloads and constructors are never conflated
@@ -132,7 +132,7 @@ theorem canary_invalid_graphs_fail_closed :
     composeDagGaps 2 backGaps [] = none :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-! ## 3. Diamond DAG 11-Constructor Deduplication -/
+/-! ## 3. Diamond DAG 12-Constructor Deduplication -/
 
 @[expose] def diamondGaps : Nat → List DisclosedGap
   | 3 => [.assumedExternalCallee "branch_a", .assumedExternalCallee "branch_b"]
