@@ -1813,3 +1813,32 @@ pub fn selected(a: Simd<u32, 4>, b: Simd<u32, 4>) -> Simd<u32, 4> {
     );
     simd_add.assert_no_capture_artifacts();
 }
+
+#[test]
+fn profile_v2_captures_fn_addr_eq_and_reified_fn_ptr_eq() {
+    // Both comparisons of provenance-bearing function pointers reach the Lean
+    // model, which resolves them by a 2-way demonic choice:
+    // `core::ptr::fn_addr_eq` lowers to `CoreCallOp.fnAddrEq`, and `==` on
+    // two `fn()` values lowers to a raw `BinOp.eq` on `MirTy.fnPtr` operands.
+    let fixture = Capture::new(
+        b"fn target() {}\n\
+          pub fn selected() -> bool {\n\
+              let a: fn() = target;\n\
+              let b: fn() = target;\n\
+              core::ptr::fn_addr_eq(a, b) && a == b\n\
+          }\n",
+    );
+    let output = fixture.selected_command().output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let subject = fixture.lean_source();
+    assert!(
+        subject.contains("Trusted.MirAst.TerminatorKind.coreCall")
+            && subject.contains("Trusted.MirAst.CoreCallOp.fnAddrEq"),
+        "fn_addr_eq must lower to CoreCallOp.fnAddrEq:\n{subject}"
+    );
+    assert!(
+        subject.contains("Trusted.MirAst.Rvalue.reifyFnPtr")
+            && subject.contains("Trusted.MirAst.BinOp.eq"),
+        "reified fn pointer == must lower to BinOp.eq:\n{subject}"
+    );
+}

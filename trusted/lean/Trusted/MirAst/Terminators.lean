@@ -213,6 +213,13 @@ Every other external `Call` remains `.unsupported`.
   demonic choice via `ValidChoiceV2` (`Ok(())`, `Err(core::fmt::Error)`, or
   underlying `<dyn core::fmt::Write>::write_str` panic/abort) after validating
   `&mut Formatter` and `&str`.
+- `.fnAddrEq` is `core::ptr::fn_addr_eq::<T: FnPtr, U: FnPtr>(f: T, g: U)
+  -> bool` (`library/core/src/ptr/mod.rs`), modeled as a 2-way demonic choice
+  via `ValidChoiceV2` / `ValidChoiceTb` (`false` or `true`) after evaluating
+  both initialized function-pointer operands. Function-pointer addresses are
+  not determined by the abstract machine: Miri gives two reifications of one
+  `fn` distinct addresses on most seeds, and LLVM identical-code folding can
+  merge distinct functions.
 - `.ptrCast mutability` is `core::ptr::const_ptr::<impl *const T>::cast::<U>`
   (`.shared`, `library/core/src/ptr/const_ptr.rs:48-50`, same pin) or
   `core::ptr::mut_ptr::<impl *mut T>::cast::<U>` (`.mut`,
@@ -391,6 +398,7 @@ inductive CoreCallOp where
   | memAlignOfVal (pointee : MirTy)
   | strAsBytes
   | fmtWriteStr
+  | fnAddrEq
   | ptrCast (mutability : Mutability)
   | optionIsSome (inner : MirTy)
   | optionIsNone (inner : MirTy)

@@ -1525,4 +1525,59 @@ theorem refute_step_v2_reify_and_unsafe_fn_ptr :
     evalBitsTransmuteV2 (.fnPtr 1) (.ptr ⟨some 0, UInt64.ofNat 1, .isize⟩)
       (.int .isize false) = .error .unsupported :=
   ⟨rfl, rfl, rfl, rfl⟩
+/-- Value projection of an `Except` rvalue result in Profile v2. -/
+private noncomputable def fpcRvVal :
+    Except FaultKind (Val × List LocalSlot × MemoryState) → Option Val
+  | .ok (v, _, _) => some v
+  | .error _ => none
+
+/-- Value projection of an `Except` rvalue result under Tree Borrows. -/
+private noncomputable def fpcRvValTb :
+    Except FaultKind (Val × TbTagVal × List LocalSlot × List TbTagVal × StateTb) →
+      Option Val
+  | .ok (v, _, _, _, _) => some v
+  | .error _ => none
+
+/-- Guards `step_v2_fnptr_eq_choice_result`, `step_v2_fnptr_eq_ne_only`, and
+`step_tb_fnptr_eq_choice_result`: the deterministic function-pointer comparison
+refuses provenance-bearing operands while deciding provenance-free ones, and
+the demonic evaluators return `c == 1` for `==`/`!=` with a provenance-bearing
+operand, refuse ordering, and refuse provenance-free operand pairs. -/
+theorem refute_step_v2_fnptr_prov_cmp_rvalue :
+    let tys : List MirTy := [.bool, .fnPtr 1, .fnPtr 1, .fnPtr 1]
+    let reified : Val := .ptr ⟨some 0, UInt64.ofNat 1, .isize⟩
+    let scalar : Val := .scalar ⟨.isize, false, BitVec.ofNat 128 4096⟩
+    let locals : List LocalSlot :=
+      [.immediate none, .immediate (some reified), .immediate (some reified),
+       .immediate (some scalar)]
+    let tags : List TbTagVal := [.none, .none, .none, .none]
+    let st : StateTb := {
+      frames := []
+      nextFrameId := 1
+      nextTag := 1
+      tbState := { frames := [], allocTrees := [] }
+      memTags := []
+      allocRootTags := []
+      mem := MemoryState.empty
+    }
+    let a : Operand := .copy ⟨1, []⟩
+    let b : Operand := .copy ⟨2, []⟩
+    let k : Operand := .copy ⟨3, []⟩
+    fpcRvVal (evalFnPtrCmpRvalueV2 tys locals MemoryState.empty .bool .eq a b) = none ∧
+    fpcRvVal (evalFnPtrCmpRvalueV2 tys locals MemoryState.empty .bool .le k k) =
+      some (.bool true) ∧
+    fpcRvVal (evalFnPtrProvCmpRvalueV2 tys locals MemoryState.empty .bool .eq a b 0) =
+      some (.bool false) ∧
+    fpcRvVal (evalFnPtrProvCmpRvalueV2 tys locals MemoryState.empty .bool .ne a k 1) =
+      some (.bool true) ∧
+    fpcRvVal (evalFnPtrProvCmpRvalueV2 tys locals MemoryState.empty .bool .lt a b 0) =
+      none ∧
+    fpcRvVal (evalFnPtrProvCmpRvalueV2 tys locals MemoryState.empty .bool .eq k k 1) =
+      none ∧
+    fpcRvValTb (evalFnPtrCmpRvalueTb tys locals tags st .bool .eq a b) = none ∧
+    fpcRvValTb (evalFnPtrProvCmpRvalueTb tys locals tags st .bool .eq a b 1) =
+      some (.bool true) ∧
+    fpcRvValTb (evalFnPtrProvCmpRvalueTb tys locals tags st .bool .ge a b 1) = none :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 end GuardMutation

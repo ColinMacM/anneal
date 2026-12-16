@@ -551,7 +551,10 @@ theorem canary_contained_rejects_unreachable :
           unfold ValidChoiceV2
           cases isFmtWriteStrStepV2 (entryProgForBody progUnreach 0) s₀ with
           | true => exact Or.inl rfl
-          | false => rfl
+          | false =>
+            cases isFnPtrChoiceStepV2 (entryProgForBody progUnreach 0) s₀ with
+            | true => exact Or.inl rfl
+            | false => rfl
         exact ⟨s₀, ReachesV2.refl s₀, 0, hVc, hPair.2⟩
       exact hWf.2 .undefined hReach
 

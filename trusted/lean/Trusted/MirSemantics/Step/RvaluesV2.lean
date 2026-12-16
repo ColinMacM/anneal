@@ -924,6 +924,24 @@ noncomputable def isFnPtrCmpOpV2 : BinOp → Bool
   | .eq | .ne | .lt | .le | .gt | .ge => true
   | _ => false
 
+/-- Return `true` when `op` is an equality comparison (`==` or `!=`), the only
+function-pointer comparisons that the statement-level demonic choice hooks
+(`evalStepV2Choice`, `evalStepTbWith`) resolve for provenance-bearing
+operands. Ordering comparisons on such operands stay refused. -/
+noncomputable def isFnPtrEqNeOpV2 : BinOp → Bool
+  | .eq | .ne => true
+  | _ => false
+
+/-- Return `true` when a pair of evaluated function-pointer values has
+provenance on at least one side: each value is a provenance-free `Val.scalar`
+or a provenance-bearing `Val.ptr`, and at least one is a `Val.ptr`. This is
+exactly the set of `MirTy.fnPtr` operand pairs that the deterministic
+`evalFnPtrScalarCmpV2` refuses. -/
+noncomputable def fnPtrPairHasProvV2 (lVal rVal : Val) : Bool :=
+  match lVal, rVal with
+  | .ptr _, .ptr _ | .ptr _, .scalar _ | .scalar _, .ptr _ => true
+  | _, _ => false
+
 /-- Return `true` when `CastKind::Transmute` from `srcTy` to `castTy` is a
 same-width raw-pointer reinterpretation (thin-to-thin 8 bytes or wide-to-wide
 16 bytes across `[T]`/`str` with sized non-overflow-pair pointees/elements)
@@ -1306,11 +1324,33 @@ noncomputable def evalFloatUnOpRvalueV2 (bodyLocals : List MirTy)
             | .ok res => .ok (res, locals1, mem1)
   | _ => .error .unsupported
 
+/-- Compare two evaluated function-pointer values deterministically, but only
+when both are provenance-free integer-derived values (`Val.scalar`).
+
+A function pointer produced by `Rvalue.reifyFnPtr`, `ConstLit.fnPtr`, or a
+`.rodata` relocation is a `Val.ptr` carrying provenance. Whether two such
+pointers compare equal is not determined by the abstract machine: Miri
+(`nightly-2026-05-31`) returns `false` for two reifications of the same `fn`
+on most seeds and `true` on others, and LLVM identical-code folding can merge
+distinct functions onto one address. A deterministic answer for those values
+would therefore be unsound, so this helper fails closed with `.unsupported`
+whenever either operand is not a `Val.scalar`. The demonic `{false, true}`
+result for provenance-bearing `Eq`/`Ne` is supplied separately by the
+statement-level choice hooks (`evalStepV2Choice`, `evalStepTbWith`), which fire
+only when the deterministic step returns `.unsupported`; ordering comparisons
+on provenance-bearing values remain refused. -/
+noncomputable def evalFnPtrScalarCmpV2 (op : BinOp) (lVal rVal : Val) :
+    Except FaultKind Val :=
+  match lVal, rVal with
+  | .scalar _, .scalar _ => evalBinOp op lVal rVal
+  | _, _ => .error .unsupported
+
 /-- Evaluate an equal-typed function-pointer comparison (`isFnPtrCmpOpV2`) on
 `MirTy.fnPtr` operands into `.bool` in Profile v2. Both operands are evaluated
 left to right; non-comparison operators, non-`bool` destinations, non-`fnPtr`
-operands, and operands of distinct `fnPtr` types fail closed with
-`.unsupported`, while uninitialized `fnPtr` operands fault with `.undefined`. -/
+operands, operands of distinct `fnPtr` types, and provenance-bearing operands
+(`evalFnPtrScalarCmpV2`) fail closed with `.unsupported`, while uninitialized
+`fnPtr` operands fault with `.undefined`. -/
 noncomputable def evalFnPtrCmpRvalueV2 (bodyLocals : List MirTy)
     (locals : List LocalSlot) (mem : MemoryState) (dstTy : MirTy)
     (op : BinOp) (lhs rhs : Operand) :
@@ -1328,9 +1368,42 @@ noncomputable def evalFnPtrCmpRvalueV2 (bodyLocals : List MirTy)
         if !Nat.beq lid rid then
           .error .unsupported
         else
-          match evalBinOp op lVal rVal with
+          match evalFnPtrScalarCmpV2 op lVal rVal with
           | .error k => .error k
           | .ok res => .ok (res, locals2, mem2)
+      | .ok (.fnPtr _, none, _, _) => .error .undefined
+      | .ok _ => .error .unsupported
+    | .ok _ => .error .unsupported
+
+/-- Evaluate a provenance-bearing function-pointer `==` or `!=` at demonic
+choice `c` in Profile v2, returning `Val.bool (c == 1)` for both operators.
+
+The abstract machine does not determine whether two provenance-bearing
+function pointers are equal (see `evalFnPtrScalarCmpV2`), so the result is
+quantified demonically: `ValidChoiceV2` admits `c ∈ {0, 1}` at such a
+statement, and a verified property must hold for both `false` and `true`.
+Operand evaluation order, typing, and initialization checks match
+`evalFnPtrCmpRvalueV2`. Every operand pair that the deterministic evaluator
+decides (both `Val.scalar`), every ordering operator, and every non-`bool`
+destination fail closed with `.unsupported`. -/
+noncomputable def evalFnPtrProvCmpRvalueV2 (bodyLocals : List MirTy)
+    (locals : List LocalSlot) (mem : MemoryState) (dstTy : MirTy)
+    (op : BinOp) (lhs rhs : Operand) (c : Choice) :
+    Except FaultKind (Val × List LocalSlot × MemoryState) :=
+  if !isFnPtrEqNeOpV2 op || !MirTy.beq dstTy .bool then
+    .error .unsupported
+  else
+    match evalOperandToSlotV2 bodyLocals locals mem lhs with
+    | .error k => .error k
+    | .ok (.fnPtr _, none, _, _) => .error .undefined
+    | .ok (.fnPtr lid, some lVal, locals1, mem1) =>
+      match evalOperandToSlotV2 bodyLocals locals1 mem1 rhs with
+      | .error k => .error k
+      | .ok (.fnPtr rid, some rVal, locals2, mem2) =>
+        if !Nat.beq lid rid || !fnPtrPairHasProvV2 lVal rVal then
+          .error .unsupported
+        else
+          .ok (.bool (Nat.beq c 1), locals2, mem2)
       | .ok (.fnPtr _, none, _, _) => .error .undefined
       | .ok _ => .error .unsupported
     | .ok _ => .error .unsupported
@@ -2951,9 +3024,31 @@ noncomputable def evalFnPtrCmpRvalueTb (bodyLocals : List MirTy)
       | .error k => .error k
       | .ok (.fnPtr rid, Option.some rVal, _, ls2, ts2, st2) =>
         if !Nat.beq lid rid then .error .unsupported
-        else match evalBinOp op lVal rVal with
+        else match evalFnPtrScalarCmpV2 op lVal rVal with
           | .error k => .error k
           | .ok res => .ok (res, .none, ls2, ts2, st2)
+      | .ok (.fnPtr _, Option.none, _, _, _, _) => .error .undefined
+      | .ok _ => .error .unsupported
+    | .ok _ => .error .unsupported
+
+/-- Evaluate a provenance-bearing function-pointer `==` or `!=` at demonic
+choice `c` under Tree Borrows (mirroring `evalFnPtrProvCmpRvalueV2`), returning
+`Val.bool (c == 1)` with no tag. `ValidChoiceTb` admits `c ∈ {0, 1}` at such a
+statement. -/
+noncomputable def evalFnPtrProvCmpRvalueTb (bodyLocals : List MirTy)
+    (locals : List LocalSlot) (lTags : List TbTagVal) (st : StateTb)
+    (dstTy : MirTy) (op : BinOp) (lhs rhs : Operand) (c : Choice) :
+    Except FaultKind (Val × TbTagVal × List LocalSlot × List TbTagVal × StateTb) :=
+  if !isFnPtrEqNeOpV2 op || !MirTy.beq dstTy .bool then .error .unsupported
+  else match evalOperandToSlotTb bodyLocals locals lTags st lhs with
+    | .error k => .error k
+    | .ok (.fnPtr _, Option.none, _, _, _, _) => .error .undefined
+    | .ok (.fnPtr lid, Option.some lVal, _, ls1, ts1, st1) =>
+      match evalOperandToSlotTb bodyLocals ls1 ts1 st1 rhs with
+      | .error k => .error k
+      | .ok (.fnPtr rid, Option.some rVal, _, ls2, ts2, st2) =>
+        if !Nat.beq lid rid || !fnPtrPairHasProvV2 lVal rVal then .error .unsupported
+        else .ok (.bool (Nat.beq c 1), .none, ls2, ts2, st2)
       | .ok (.fnPtr _, Option.none, _, _, _, _) => .error .undefined
       | .ok _ => .error .unsupported
     | .ok _ => .error .unsupported

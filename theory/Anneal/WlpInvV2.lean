@@ -602,6 +602,12 @@ theorem evalFloatBinOpRvalueV2_slot_inv {bl : List MirTy}
                                   cases h
                                   exact ⟨ta, lw, va, la, ma, tb, vb, hFL, rfl, hB⟩
 
+/-- A successful provenance-free function-pointer comparison
+(`evalFnPtrScalarCmpV2`) agrees with `evalBinOp`. -/
+theorem evalFnPtrScalarCmpV2_ok_evalBinOp {op : BinOp} {va vb v : Val}
+    (h : evalFnPtrScalarCmpV2 op va vb = .ok v) : evalBinOp op va vb = .ok v := by
+  cases va <;> cases vb <;> first | exact h | cases h
+
 /-- A successful function-pointer comparison evaluates both operands as
 initialized `MirTy.fnPtr` slots left to right and applies `evalBinOp`. -/
 theorem evalFnPtrCmpRvalueV2_inv {bl : List MirTy}
@@ -653,12 +659,13 @@ theorem evalFnPtrCmpRvalueV2_inv {bl : List MirTy}
                             | true => rw [hId, ite_bool_true rfl] at h; cases h
                             | false =>
                               rw [hId, ite_bool_false rfl] at h
-                              cases hC : evalBinOp op va vb with
+                              cases hC : evalFnPtrScalarCmpV2 op va vb with
                               | error e => rw [hC] at h; cases h
                               | ok r =>
                                 rw [hC] at h
                                 cases h
-                                exact ⟨lid, va, la, ma, rid, vb, rfl, hB', hC⟩
+                                exact ⟨lid, va, la, ma, rid, vb, rfl, hB',
+                                  evalFnPtrScalarCmpV2_ok_evalBinOp hC⟩
                         | _ => cases h
             | _ => cases h
 

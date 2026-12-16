@@ -433,7 +433,7 @@ theorem case_direct_write_dead_fmt_ub :
 private theorem valid_choice_v2_never_3 (p : Program) (s : State) :
     ¬ ValidChoiceV2 p s 3 := by
   unfold ValidChoiceV2
-  cases isFmtWriteStrStepV2 p s <;> decide
+  cases isFmtWriteStrStepV2 p s <;> cases isFnPtrChoiceStepV2 p s <;> decide
 "#
     ));
 

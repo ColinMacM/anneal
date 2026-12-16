@@ -660,3 +660,18 @@ replacement = "  | .callIndirect _ _ _ _ _ _ => false"
 fixture_module = "BoundaryRefutations"
 theorem_name = "refute_boundary_v2_terminator_calls_unsafe_indirect"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_tb_fnptr_eq_valid_choice"
+target_file = "trusted/lean/Trusted/MirSemantics/Boundary.lean"
+target_module = "Trusted/MirSemantics/Boundary"
+description = "ValidChoiceTb admits c in {0, 1} at a demonic function-pointer comparison so both false and true are StepTbWith outcomes"
+anchor = '''
+  if isFnPtrChoiceStepTb p s = true then
+    c = 0 ∨ c = 1'''
+replacement = '''
+  if isFnPtrChoiceStepTb p s = true then
+    c = 0'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_tb_fnptr_eq_demonic_choice"
+needs_wf_helper = false

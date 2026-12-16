@@ -86,3 +86,61 @@ replacement = '''
             (evalStatement body frame s.mem s.callerMem stmt)'''
 fixture_module = "StepEvalRefutations"
 theorem_name = "refute_step_oob_block_idx_faults"
+
+[[guards]]
+guard_id = "step_tb_fnptr_eq_choice_dispatch"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/EvalStep.lean"
+target_module = "Trusted/MirSemantics/Step/EvalStep"
+description = "evalStepTbWith dispatches a refused function-pointer ==/!= statement to evalFnPtrProvCmpStepTb at choice c"
+anchor = '''
+                evalFnPtrProvCmpStepTb
+                  (lookupBodyTbMeta f.frame.defId progMeta.bodyMeta) body f rest
+                  s dst op lhs rhs c'''
+replacement = '''
+                .fault .unsupported'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_tb_fnptr_eq_demonic_choice"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_tb_fnptr_prov_cmp_step_dynamic"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/EvalStep.lean"
+target_module = "Trusted/MirSemantics/Step/EvalStep"
+description = "isFnPtrProvCmpStepTb admits choice only when evalFnPtrProvCmpRvalueTb succeeds, keeping provenance-free comparisons at c = 0"
+anchor = '''
+                  f.localTags s .bool op lhs rhs 0 with
+              | .ok _ => true
+              | .error _ => false'''
+replacement = '''
+                  f.localTags s .bool op lhs rhs 0 with
+              | .ok _ => true
+              | .error _ => true'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_tb_fnptr_eq_demonic_choice"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_tb_fn_addr_eq_choice_dispatch"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/EvalStep.lean"
+target_module = "Trusted/MirSemantics/Step/EvalStep"
+description = "evalStepTbWith dispatches a refused CoreCallOp.fnAddrEq terminator to evalFnAddrEqStepTb at choice c"
+anchor = '''
+                evalFnAddrEqStepTb body f rest s args dst target c'''
+replacement = '''
+                .fault .unsupported'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_fn_addr_eq_demonic_choice"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_tb_fn_addr_eq_result"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/EvalStep.lean"
+target_module = "Trusted/MirSemantics/Step/EvalStep"
+description = "evalFnAddrEqStepTb writes Val.bool (c == 1) so c = 1 yields true"
+anchor = '''
+                  (.bool (Nat.beq c 1)) .none with'''
+replacement = '''
+                  (.bool false) .none with'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_fn_addr_eq_demonic_choice"
+needs_wf_helper = false

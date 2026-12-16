@@ -1711,3 +1711,84 @@ noncomputable def evalUnwindResumeTb (p : Program) (bb : BasicBlock)
 fixture_module = "StepCallsTermRefutations"
 theorem_name = "refute_step_v2_tb_unwind_resume_releases_protector"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_fnptr_eq_valid_choice"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CallsTermV2.lean"
+target_module = "Trusted/MirSemantics/Step/CallsTermV2"
+description = "ValidChoiceV2 admits c in {0, 1} at a demonic function-pointer comparison so both false and true are StepV2 outcomes"
+anchor = '''
+  else if isFnPtrChoiceStepV2 p s = true then
+    c = 0 ∨ c = 1'''
+replacement = '''
+  else if isFnPtrChoiceStepV2 p s = true then
+    c = 0'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_v2_fnptr_eq_demonic_choice"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_fnptr_eq_choice_dispatch"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CallsTermV2.lean"
+target_module = "Trusted/MirSemantics/Step/CallsTermV2"
+description = "evalStepV2Choice dispatches a refused function-pointer ==/!= statement to evalFnPtrProvCmpStepV2 at choice c"
+anchor = '''
+                attachCallers callers
+                  (evalFnPtrProvCmpStepV2 body frame s.mem s.callerMem dst op
+                    lhs rhs c)'''
+replacement = '''
+                attachCallers callers
+                  (.fault .unsupported)'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_v2_fnptr_eq_demonic_choice"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_fnptr_prov_cmp_step_dynamic"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CallsTermV2.lean"
+target_module = "Trusted/MirSemantics/Step/CallsTermV2"
+description = "isFnPtrProvCmpStepV2 admits choice only when evalFnPtrProvCmpRvalueV2 succeeds, keeping provenance-free comparisons at c = 0"
+anchor = '''
+              match evalFnPtrProvCmpRvalueV2 body.locals frame.locals s.mem
+                  .bool op lhs rhs 0 with
+              | .ok _ => true
+              | .error _ => false'''
+replacement = '''
+              match evalFnPtrProvCmpRvalueV2 body.locals frame.locals s.mem
+                  .bool op lhs rhs 0 with
+              | .ok _ => true
+              | .error _ => true'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_v2_fnptr_eq_demonic_choice"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_fn_addr_eq_choice_dispatch"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CallsTermV2.lean"
+target_module = "Trusted/MirSemantics/Step/CallsTermV2"
+description = "evalStepV2Choice dispatches a refused CoreCallOp.fnAddrEq terminator to evalFnAddrEqStepV2 at choice c"
+anchor = '''
+                | some (args, dst, target) =>
+                  evalFnAddrEqStepV2 body frame callers s.mem s.callerMem args
+                    dst target c'''
+replacement = '''
+                | some _ =>
+                  .fault .unsupported'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_fn_addr_eq_demonic_choice"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_fn_addr_eq_result"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CallsTermV2.lean"
+target_module = "Trusted/MirSemantics/Step/CallsTermV2"
+description = "evalFnAddrEqStepV2 writes Val.bool (c == 1) so c = 1 yields true"
+anchor = '''
+              match writePlaceV2 body.locals locals1 mem1 dst dstTy
+                  (.bool (Nat.beq c 1)) with'''
+replacement = '''
+              match writePlaceV2 body.locals locals1 mem1 dst dstTy
+                  (.bool false) with'''
+fixture_module = "FnPtrChoiceRefutations"
+theorem_name = "refute_step_fn_addr_eq_demonic_choice"
+needs_wf_helper = false

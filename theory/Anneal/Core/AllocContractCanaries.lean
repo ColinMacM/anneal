@@ -1227,7 +1227,10 @@ private theorem validChoiceV2_zero_local (p : Program) (s : State) :
   unfold ValidChoiceV2
   cases isFmtWriteStrStepV2 p s with
   | true => exact Or.inl rfl
-  | false => rfl
+  | false =>
+    cases isFnPtrChoiceStepV2 p s with
+    | true => exact Or.inl rfl
+    | false => rfl
 
 private theorem evalStepV2Choice_eq_of_evalStepV2 {p : Program} {c : Choice}
     {s : State} {r : StepResult State TerminalOut}

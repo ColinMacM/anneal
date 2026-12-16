@@ -1537,3 +1537,47 @@ fixture_module = "StepRvaluesRefutations"
 theorem_name = "refute_step_v2_reify_and_unsafe_fn_ptr"
 sanity_module = "StepRvaluesSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_fnptr_eq_choice_result"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/RvaluesV2.lean"
+target_module = "Trusted/MirSemantics/Step/RvaluesV2"
+description = "evalFnPtrProvCmpRvalueV2 returns Val.bool (c == 1) so c = 1 yields true"
+anchor = '''
+          .ok (.bool (Nat.beq c 1), locals2, mem2)'''
+replacement = '''
+          .ok (.bool false, locals2, mem2)'''
+fixture_module = "StepRvaluesRefutations"
+theorem_name = "refute_step_v2_fnptr_prov_cmp_rvalue"
+sanity_module = "StepRvaluesSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_fnptr_eq_ne_only"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/RvaluesV2.lean"
+target_module = "Trusted/MirSemantics/Step/RvaluesV2"
+description = "isFnPtrEqNeOpV2 admits only == and != so ordering on provenance-bearing function pointers stays refused at every choice"
+anchor = '''
+noncomputable def isFnPtrEqNeOpV2 : BinOp → Bool
+  | .eq | .ne => true'''
+replacement = '''
+noncomputable def isFnPtrEqNeOpV2 : BinOp → Bool
+  | .eq | .ne | .lt | .le | .gt | .ge => true'''
+fixture_module = "StepRvaluesRefutations"
+theorem_name = "refute_step_v2_fnptr_prov_cmp_rvalue"
+sanity_module = "StepRvaluesSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_tb_fnptr_eq_choice_result"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/RvaluesV2.lean"
+target_module = "Trusted/MirSemantics/Step/RvaluesV2"
+description = "evalFnPtrProvCmpRvalueTb returns Val.bool (c == 1) so c = 1 yields true"
+anchor = '''
+        else .ok (.bool (Nat.beq c 1), .none, ls2, ts2, st2)'''
+replacement = '''
+        else .ok (.bool false, .none, ls2, ts2, st2)'''
+fixture_module = "StepRvaluesRefutations"
+theorem_name = "refute_step_v2_fnptr_prov_cmp_rvalue"
+sanity_module = "StepRvaluesSanity"
+needs_wf_helper = false

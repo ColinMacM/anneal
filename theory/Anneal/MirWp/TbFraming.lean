@@ -20,6 +20,7 @@ public import Trusted.MirSemantics.TreeBorrows
 public import Trusted.MirSemantics.State
 public import Trusted.MirSemantics.Step
 public import Trusted.MirSemantics.Boundary
+public import Anneal.MirWp.Core
 
 public section
 
@@ -94,14 +95,18 @@ open Trusted.MirAst Trusted.MirSemantics
     | .done _ => none
     | .fault _ => none
 
-/-- Structural fuel-bounded outcome predicate over
-`evalStepTbWith p progMeta 0`. -/
+/-- Structural fuel-bounded outcome predicate over the deterministic
+evaluator `evalStepTbDet p progMeta`. Following `evalStepTbDet` (rather than
+`evalStepTbWith p progMeta 0`) keeps the predicate universal over demonic
+choice: whenever `evalStepTbDet` does not fail closed with `.unsupported`,
+every admissible choice agrees with it
+(`evalStepTbWith_eq_of_det_ne_unsupported`). -/
 @[expose] def execOutcomeStateTb (p : Program) (progMeta : TbProgramMeta)
     (onDone : TerminalOut → Prop) (onFault : FaultKind → Prop) :
     Nat → StateTb → Prop
   | 0, _ => False
   | n + 1, s =>
-    match evalStepTbWith p progMeta 0 s with
+    match evalStepTbDet p progMeta s with
     | .step s' => execOutcomeStateTb p progMeta onDone onFault n s'
     | .done out => onDone out
     | .fault k => onFault k
@@ -141,14 +146,14 @@ theorem runStepsLoopTb_done_reaches (p : Program) (progMeta : TbProgramMeta)
     | done o =>
       rw [hStep] at hRun
       cases hRun
-      exact ⟨s, .refl s, 0, rfl, hStep⟩
+      exact ⟨s, .refl s, 0, validChoiceTb_zero p s, hStep⟩
     | step sNext =>
       rw [hStep] at hRun
       cases ih sNext hRun with
       | intro sEnd hPair =>
         cases hPair with
         | intro hReach hLast =>
-          exact ⟨sEnd, reachesTbWith_prepend ⟨0, rfl, hStep⟩ hReach, hLast⟩
+          exact ⟨sEnd, reachesTbWith_prepend ⟨0, validChoiceTb_zero p s, hStep⟩ hReach, hLast⟩
 
 /-- Lift `runStepsLoopTb = .fault kf` (`kf ≠ .unsupported`) into
 `ReachesTbWith` + faulting step. -/
@@ -172,14 +177,14 @@ theorem runStepsLoopTb_fault_reaches (p : Program) (progMeta : TbProgramMeta)
     | fault kf' =>
       rw [hStep] at hRun
       cases hRun
-      exact ⟨s, .refl s, 0, rfl, hStep⟩
+      exact ⟨s, .refl s, 0, validChoiceTb_zero p s, hStep⟩
     | step sNext =>
       rw [hStep] at hRun
       cases ih sNext hRun with
       | intro sEnd hPair =>
         cases hPair with
         | intro hReach hLast =>
-          exact ⟨sEnd, reachesTbWith_prepend ⟨0, rfl, hStep⟩ hReach, hLast⟩
+          exact ⟨sEnd, reachesTbWith_prepend ⟨0, validChoiceTb_zero p s, hStep⟩ hReach, hLast⟩
 
 /-- Soundness bridge: `runProgramTbWith ... = .done out → BehaviorTbWith`. -/
 theorem runProgramTbWith_done_implies_behavior (p : Program)
@@ -223,7 +228,7 @@ theorem runNStepsTb_reaches (p : Program) (progMeta : TbProgramMeta)
     | done o => rw [hStep] at hRun; dsimp only at hRun; cases hRun
     | step sNext =>
       rw [hStep] at hRun
-      exact reachesTbWith_prepend ⟨0, rfl, hStep⟩ (ih sNext hRun)
+      exact reachesTbWith_prepend ⟨0, validChoiceTb_zero p s, hStep⟩ (ih sNext hRun)
 
 theorem runProgramTbWith_chunked3_behavior (p : Program)
     (progMeta : TbProgramMeta) (q : Query) (k1 k2 k3 : Nat) (out : TerminalOut)
@@ -266,19 +271,41 @@ theorem runProgramTbWith_chunked4_behavior (p : Program)
           hReachEnd,
         hLast⟩
 
-private theorem stepTbWith_det {p : Program} {progMeta : TbProgramMeta}
-    {s : StateTb} {r1 r2 : StepResult StateTb TerminalOut}
-    (h1 : StepTbWith p progMeta s r1) (h2 : StepTbWith p progMeta s r2) :
-    r1 = r2 := by
-  cases h1 with
-  | intro c1 hc1 =>
-    cases h2 with
-    | intro c2 hc2 =>
-      have e1 : c1 = 0 := hc1.1
-      have e2 : c2 = 0 := hc2.1
-      rw [e1] at hc1
-      rw [e2] at hc2
-      rw [← hc1.2, hc2.2]
+/-- `evalStepTbWith` agrees with `evalStepTbDet` at every choice whenever
+`evalStepTbDet` does not fail closed with `.fault .unsupported`. -/
+theorem evalStepTbWith_eq_of_det_ne_unsupported {p : Program}
+    {progMeta : TbProgramMeta} {s : StateTb} (c : Choice)
+    (hNe : evalStepTbDet p progMeta s ≠ .fault .unsupported) :
+    evalStepTbWith p progMeta c s = evalStepTbDet p progMeta s := by
+  unfold evalStepTbWith
+  cases hEv : evalStepTbDet p progMeta s with
+  | step _ => rfl
+  | done _ => rfl
+  | fault k =>
+    cases k with
+    | undefined => rfl
+    | unsupported => exact False.elim (hNe hEv)
+
+/-- If `evalStepTbDet p progMeta s ≠ .fault .unsupported`, every
+`StepTbWith p progMeta s r` has `r = evalStepTbDet p progMeta s`. -/
+theorem stepTbWith_eq_of_det_ne_unsupported {p : Program}
+    {progMeta : TbProgramMeta} {s : StateTb} {r : StepResult StateTb TerminalOut}
+    (hNe : evalStepTbDet p progMeta s ≠ .fault .unsupported)
+    (hStep : StepTbWith p progMeta s r) :
+    r = evalStepTbDet p progMeta s := by
+  cases hStep with
+  | intro c hc =>
+    rw [← hc.2]
+    exact evalStepTbWith_eq_of_det_ne_unsupported c hNe
+
+/-- If `evalStepTbDet p progMeta s ≠ .fault .unsupported`, then
+`evalStepTbDet p progMeta s` is a `StepTbWith` transition (witnessed by
+`c = 0`). -/
+theorem stepTbWith_of_det_ne_unsupported {p : Program}
+    {progMeta : TbProgramMeta} {s : StateTb}
+    (hNe : evalStepTbDet p progMeta s ≠ .fault .unsupported) :
+    StepTbWith p progMeta s (evalStepTbDet p progMeta s) :=
+  ⟨0, validChoiceTb_zero p s, evalStepTbWith_eq_of_det_ne_unsupported 0 hNe⟩
 
 /-- Determinism + adequacy of `execOutcomeStateTb`: any state satisfying
 `execOutcomeStateTb p progMeta post (fun _ => False) fuel s` never faults along
@@ -294,34 +321,46 @@ theorem execOutcomeStateTb_sound (p : Program) (progMeta : TbProgramMeta)
   | 0, _, h => False.elim h
   | fuel + 1, s, h => by
     unfold execOutcomeStateTb at h
-    cases hStep : evalStepTbWith p progMeta 0 s with
+    cases hStep : evalStepTbDet p progMeta s with
     | fault kf =>
       rw [hStep] at h
       exact False.elim h
     | done out =>
       rw [hStep] at h
-      have hSelf : StepTbWith p progMeta s (.done out) := ⟨0, rfl, hStep⟩
+      have hNe : evalStepTbDet p progMeta s ≠ .fault .unsupported := by
+        rw [hStep]
+        intro hc
+        cases hc
+      have stepDet : ∀ {r : StepResult StateTb TerminalOut},
+          StepTbWith p progMeta s r → StepResult.done out = r :=
+        fun hX => ((stepTbWith_eq_of_det_ne_unsupported hNe hX).trans hStep).symm
       have hReachEq : ∀ s', ReachesTbWith p progMeta s s' → s' = s := by
         intro s' hR
         induction hR with
         | refl => rfl
         | tail hR' hSt ih =>
           rw [ih] at hSt
-          have hEq := stepTbWith_det hSelf hSt
+          have hEq := stepDet hSt
           cases hEq
       refine ⟨?_, ?_⟩
       · intro s' k hR hF
         rw [hReachEq s' hR] at hF
-        have hEq := stepTbWith_det hSelf hF
+        have hEq := stepDet hF
         cases hEq
       · intro s' out' hR hD
         rw [hReachEq s' hR] at hD
-        have hEq := stepTbWith_det hSelf hD
+        have hEq := stepDet hD
         cases hEq
         exact h
     | step sNext =>
       rw [hStep] at h
-      have hSelf : StepTbWith p progMeta s (.step sNext) := ⟨0, rfl, hStep⟩
+      have hNe : evalStepTbDet p progMeta s ≠ .fault .unsupported := by
+        rw [hStep]
+        intro hc
+        cases hc
+      have stepDet : ∀ {r : StepResult StateTb TerminalOut},
+          StepTbWith p progMeta s r → StepResult.step sNext = r :=
+        fun hX => ((stepTbWith_eq_of_det_ne_unsupported hNe hX).trans hStep).symm
       have ih := execOutcomeStateTb_sound p progMeta post fuel sNext h
       have hReachStep : ∀ s', ReachesTbWith p progMeta s s' →
           s' = s ∨ ReachesTbWith p progMeta sNext s' := by
@@ -332,7 +371,7 @@ theorem execOutcomeStateTb_sound (p : Program) (progMeta : TbProgramMeta)
           cases ihR with
           | inl hEq =>
             rw [hEq] at hSt
-            have hStepEq := stepTbWith_det hSelf hSt
+            have hStepEq := stepDet hSt
             cases hStepEq
             exact Or.inr (.refl _)
           | inr hFromNext => exact Or.inr (.tail hFromNext hSt)
@@ -341,14 +380,14 @@ theorem execOutcomeStateTb_sound (p : Program) (progMeta : TbProgramMeta)
         cases hReachStep s' hR with
         | inl hEq =>
           rw [hEq] at hF
-          have hEq' := stepTbWith_det hSelf hF
+          have hEq' := stepDet hF
           cases hEq'
         | inr hFromNext => exact ih.1 s' k hFromNext hF
       · intro s' out' hR hD
         cases hReachStep s' hR with
         | inl hEq =>
           rw [hEq] at hD
-          have hEq' := stepTbWith_det hSelf hD
+          have hEq' := stepDet hD
           cases hEq'
         | inr hFromNext => exact ih.2 s' out' hFromNext hD
 
@@ -362,7 +401,7 @@ theorem wellFormed_and_post_of_execOutcomeStateTb (p : Program)
     WellFormedTbWith p progMeta q ∧
       (∀ out, BehaviorTbWith p progMeta q out → post out) := by
   have hSound := execOutcomeStateTb_sound p progMeta post fuel s0 hExec
-  refine ⟨⟨⟨s0, hInit, fun _ _ => ⟨0, rfl⟩⟩, ?_⟩, ?_⟩
+  refine ⟨⟨⟨s0, hInit, fun s _ => ⟨0, validChoiceTb_zero p s⟩⟩, ?_⟩, ?_⟩
   · intro k hFault
     unfold ReachesResultTbWith at hFault
     rw [hInit] at hFault
@@ -822,15 +861,25 @@ theorem evalStepTbWith_nop (p : Program) (progMeta : TbProgramMeta)
       .step { s with
         frames :=
           { f with frame := { f.frame with stmtIdx := f.frame.stmtIdx + 1 } } :: rest } := by
-  unfold evalStepTbWith
-  rw [hFrames]
-  dsimp only
-  rw [hBody]
-  dsimp only
-  rw [hBb]
-  dsimp only
-  rw [hStmt]
-  rfl
+  have hDet : evalStepTbDet p progMeta s =
+      .step { s with
+        frames :=
+          { f with frame := { f.frame with stmtIdx := f.frame.stmtIdx + 1 } } :: rest } := by
+    unfold evalStepTbDet
+    rw [hFrames]
+    dsimp only
+    rw [hBody]
+    dsimp only
+    rw [hBb]
+    dsimp only
+    rw [hStmt]
+    rfl
+  have hNe : evalStepTbDet p progMeta s ≠ .fault .unsupported := by
+    rw [hDet]
+    intro hc
+    cases hc
+  rw [evalStepTbWith_eq_of_det_ne_unsupported 0 hNe]
+  exact hDet
 
 /-- A `.goto target` terminator transfers control to `(target, 0)` while framing
 `tbState`, `mem`, `memTags`, `allocRootTags`, `nextTag`, and `nextFrameId`. -/
@@ -847,20 +896,30 @@ theorem evalStepTbWith_goto (p : Program) (progMeta : TbProgramMeta)
       .step { s with
         frames :=
           { f with frame := { f.frame with blockIdx := target, stmtIdx := 0 } } :: rest } := by
-  unfold evalStepTbWith
-  rw [hFrames]
-  dsimp only
-  rw [hBody]
-  dsimp only
-  rw [hBb]
-  dsimp only
-  rw [hNone]
-  dsimp only
-  rw [hLen]
-  rw [hTerm]
-  dsimp only [evalTerminatorTb, evalTerminatorV2]
-  rw [hTerm]
-  rfl
+  have hDet : evalStepTbDet p progMeta s =
+      .step { s with
+        frames :=
+          { f with frame := { f.frame with blockIdx := target, stmtIdx := 0 } } :: rest } := by
+    unfold evalStepTbDet
+    rw [hFrames]
+    dsimp only
+    rw [hBody]
+    dsimp only
+    rw [hBb]
+    dsimp only
+    rw [hNone]
+    dsimp only
+    rw [hLen]
+    rw [hTerm]
+    dsimp only [evalTerminatorTb, evalTerminatorV2]
+    rw [hTerm]
+    rfl
+  have hNe : evalStepTbDet p progMeta s ≠ .fault .unsupported := by
+    rw [hDet]
+    intro hc
+    cases hc
+  rw [evalStepTbWith_eq_of_det_ne_unsupported 0 hNe]
+  exact hDet
 
 end Anneal.MirWp
 

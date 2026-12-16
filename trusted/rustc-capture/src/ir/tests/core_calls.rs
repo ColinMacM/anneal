@@ -2877,6 +2877,46 @@ fn fmt_write_str_ir_validation_matrix() {
 }
 
 #[test]
+fn fn_addr_eq_ir_validation_matrix() {
+    let mk = |dst: Ty, args: Vec<Ty>| {
+        let mut locals = vec![dst];
+        let ops: Vec<_> = (1..=args.len() as u32).map(|i| Operand::Copy { local: i }).collect();
+        locals.extend(args);
+        Body::try_new(
+            0,
+            false,
+            locals,
+            vec![
+                Block {
+                    statements: vec![],
+                    terminator: Terminator::CoreCall {
+                        op: CoreCallOp::FnAddrEq,
+                        args: ops,
+                        dst: Place { local: 0, projection: vec![] },
+                        target: Some(1),
+                        unwind: UnwindAction::Unreachable,
+                    },
+                    cleanup: false,
+                },
+                Block { statements: vec![], terminator: Terminator::Ret, cleanup: false },
+            ],
+            "test::fn_addr_eq".into(),
+        )
+    };
+    let usize_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
+
+    assert!(mk(Ty::Bool, vec![Ty::FnPtr { id: 0 }, Ty::FnPtr { id: 0 }]).is_ok());
+    assert!(mk(Ty::Bool, vec![Ty::FnPtr { id: 0 }, Ty::FnPtr { id: 1 }]).is_ok());
+    for (label, dst, args) in [
+        ("usize_dst", usize_ty.clone(), vec![Ty::FnPtr { id: 0 }, Ty::FnPtr { id: 0 }]),
+        ("usize_arg", Ty::Bool, vec![Ty::FnPtr { id: 0 }, usize_ty]),
+        ("wrong_arity_one", Ty::Bool, vec![Ty::FnPtr { id: 0 }]),
+    ] {
+        assert!(mk(dst, args).is_err(), "FnAddrEq must reject {label}");
+    }
+}
+
+#[test]
 fn simd_core_call_ops_validate_signatures() {
     let u32_elem = SimdElemTy::Int(IntTy { width: IntWidth::I32, signed: false });
     let u32_ty = Ty::Int(IntTy { width: IntWidth::I32, signed: false });

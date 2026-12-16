@@ -1400,6 +1400,22 @@ params = [
   { name = "ty", kind = "ty" },
 ]
 
+[[intrinsics]]
+id = "fn_addr_eq"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "fnAddrEq"
+rust_variant = "FnAddrEq"
+rust_style = "unit"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::ptr::fn_addr_eq"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Observes function-pointer addresses, which the abstract machine leaves undetermined; modeled as a 2-way demonic choice via ValidChoiceV2/ValidChoiceTb."
+params = []
+
 # ---------------------------------------------------------------------------
 # Explicit Exclusion Ledger (remaining live CoreCallOps)
 # ---------------------------------------------------------------------------

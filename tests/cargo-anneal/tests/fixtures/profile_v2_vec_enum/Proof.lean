@@ -231,7 +231,10 @@ private theorem local_validChoiceV2_zero (p : Program) (s : State) :
   unfold ValidChoiceV2
   cases isFmtWriteStrStepV2 p s with
   | true => exact Or.inl rfl
-  | false => rfl
+  | false =>
+    cases isFnPtrChoiceStepV2 p s with
+    | true => exact Or.inl rfl
+    | false => rfl
 
 private theorem local_evalStepV2Choice_eq_of_ne_unsup {p : Program} {s : State}
     (c : Choice) (hNe : evalStepV2 p s ≠ .fault .unsupported) :

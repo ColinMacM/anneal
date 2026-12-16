@@ -412,9 +412,11 @@ noncomputable def forceAllocation (p : Program) (s : State)
 
 /-! ### Cluster: EvalStep — Tree Borrows Small-Step Driver -/
 
-/-- Single small-step transition under Tree Borrows (`MirProfileV3Tb`). -/
-noncomputable def evalStepTbWith (p : Program) (progMeta : TbProgramMeta)
-    (_c : Choice) (s : StateTb) : StepResult StateTb TerminalOut :=
+/-- Deterministic single small-step transition under Tree Borrows
+(`MirProfileV3Tb`). `evalStepTbWith` extends it with demonic choice where it
+fails closed with `.fault .unsupported`. -/
+noncomputable def evalStepTbDet (p : Program) (progMeta : TbProgramMeta)
+    (s : StateTb) : StepResult StateTb TerminalOut :=
   match s.frames with
   | f :: rest =>
     match activeFrameBody p f.frame with
@@ -448,6 +450,173 @@ noncomputable def evalStepTbWith (p : Program) (progMeta : TbProgramMeta)
                 p.hasLocalPanicHandler p.overflowChecks
           else .fault .unsupported
   | [] => .fault .unsupported
+
+/-- Whether Tree Borrows state `s` is positioned at a function-pointer
+`==`/`!=` statement (`isFnPtrEqNeStmtV2`) whose operands evaluate to
+equal-typed initialized function pointers with provenance on at least one side
+(`evalFnPtrProvCmpRvalueTb` succeeds). Mirrors `isFnPtrProvCmpStepV2`; depends
+only on `(p, s)`, not on `TbProgramMeta`. -/
+noncomputable def isFnPtrProvCmpStepTb (p : Program) (s : StateTb) : Bool :=
+  match s.frames with
+  | f :: _ =>
+    match activeFrameBody p f.frame with
+    | Option.none => false
+    | Option.some body =>
+      match getElem? body.basicBlocks f.frame.blockIdx with
+      | Option.none => false
+      | Option.some bb =>
+        match getElem? bb.statements f.frame.stmtIdx with
+        | Option.none => false
+        | Option.some stmt =>
+          if isFnPtrEqNeStmtV2 body.locals stmt then
+            match fnPtrEqNeAssign? stmt with
+            | Option.some (_, op, lhs, rhs) =>
+              match evalFnPtrProvCmpRvalueTb body.locals f.frame.locals
+                  f.localTags s .bool op lhs rhs 0 with
+              | .ok _ => true
+              | .error _ => false
+            | Option.none => false
+          else
+            false
+  | [] => false
+
+/-- Whether Tree Borrows state `s` is positioned at a returning
+`CoreCallOp.fnAddrEq` terminator (mirroring `isFnAddrEqStepV2`). -/
+noncomputable def isFnAddrEqStepTb (p : Program) (s : StateTb) : Bool :=
+  match s.frames with
+  | f :: _ =>
+    match activeFrameBody p f.frame with
+    | Option.none => false
+    | Option.some body =>
+      match getElem? body.basicBlocks f.frame.blockIdx with
+      | Option.none => false
+      | Option.some bb =>
+        if Nat.beq f.frame.stmtIdx bb.statements.length then
+          (fnAddrEqTerm? bb.terminator).isSome
+        else
+          false
+  | [] => false
+
+/-- Whether Tree Borrows state `s` is positioned at a function-pointer
+comparison resolved by a 2-way demonic choice (`ValidChoiceTb`). -/
+noncomputable def isFnPtrChoiceStepTb (p : Program) (s : StateTb) : Bool :=
+  isFnPtrProvCmpStepTb p s || isFnAddrEqStepTb p s
+
+/-- Execute a provenance-bearing function-pointer `==`/`!=` statement
+`dst = op(lhs, rhs)` at demonic choice `c` under Tree Borrows. This is the
+`.assign` arm of `evalStatementTb` with `evalRvalueTb` replaced by
+`evalFnPtrProvCmpRvalueTb`. -/
+noncomputable def evalFnPtrProvCmpStepTb (tmeta : TbTypeMeta) (body : Body)
+    (f : FrameTb) (rest : List FrameTb) (st : StateTb) (dst : Place)
+    (op : BinOp) (lhs rhs : Operand) (c : Choice) :
+    StepResult StateTb TerminalOut :=
+  match placeStaticTyV2 body.locals dst with
+  | Option.none => .fault .unsupported
+  | Option.some dstTy =>
+    match resolvePlaceDestTb body.locals f.frame.locals f.localTags st dst dstTy with
+    | .error k => .fault k
+    | .ok (dest, st0) =>
+      if !dst.projection.isEmpty && tyHasRefV2 dstTy &&
+          (!tmeta.localFacts.isEmpty || !tmeta.pointeeSizes.isEmpty) then
+        .fault .unsupported
+      else
+      match evalFnPtrProvCmpRvalueTb body.locals f.frame.locals f.localTags st0
+          dstTy op lhs rhs c with
+      | .error k => .fault k
+      | .ok (val, tval, locals1, lTags1, st1) =>
+        match writePlaceDestTb locals1 lTags1 st1 dest dstTy val tval with
+        | .error k => .fault k
+        | .ok (locals2, lTags2, st2) =>
+          match checkAssignCopyHazardV2 body.locals f.frame.locals st.mem
+              dest.dest dstTy (.binaryOp op lhs rhs) with
+          | .error k => .fault k
+          | .ok () =>
+            .step { st2 with
+              frames := { f with
+                frame := { f.frame with stmtIdx := f.frame.stmtIdx + 1, locals := locals2 }
+                localTags := lTags2 } :: rest }
+
+/-- Execute a returning `CoreCallOp.fnAddrEq` terminator at demonic choice `c`
+under Tree Borrows (mirroring `evalFnAddrEqStepV2` and the `.coreCall` arm of
+`evalTerminatorTb`), writing an untagged `Val.bool (c == 1)`. -/
+noncomputable def evalFnAddrEqStepTb (body : Body) (f : FrameTb)
+    (rest : List FrameTb) (st : StateTb) (args : List Operand) (dst : Place)
+    (target : BasicBlockId) (c : Choice) : StepResult StateTb TerminalOut :=
+  if !dst.projection.isEmpty ||
+      !coreCallOperandsAdmittedV2 f.frame.locals .fnAddrEq args dst then
+    .fault .unsupported
+  else if !moveDefinitelyDisjoint args dst ||
+      callInPlaceArgsV2 f.frame.locals args ||
+      localIsIndirectV2 f.frame.locals dst.localId then
+    .fault .unsupported
+  else
+    match getElem? body.locals dst.localId with
+    | Option.none => .fault .unsupported
+    | Option.some dstTy =>
+      if !MirTy.beq dstTy .bool then
+        .fault .unsupported
+      else
+        match evalArgOperandsTb body.locals f.frame.locals f.localTags st args with
+        | .error k => .fault k
+        | .ok ([(.fnPtr _, lVal), (.fnPtr _, rVal)], _, locals1, lTags1, st1) =>
+          if !isFnPtrRuntimeValV2 lVal || !isFnPtrRuntimeValV2 rVal then
+            .fault .unsupported
+          else
+            match getElem? locals1 dst.localId with
+            | Option.none => .fault .unsupported
+            | Option.some .dead => .fault .undefined
+            | Option.some _ =>
+              match writePlaceTb body.locals locals1 lTags1 st1 dst dstTy
+                  (.bool (Nat.beq c 1)) .none with
+              | .error k => .fault k
+              | .ok (locals2, lTags2, st2) =>
+                jumpToBlockTb
+                  { f with
+                    frame := { f.frame with locals := locals2 }
+                    localTags := lTags2 }
+                  rest st2 target
+        | .ok _ => .fault .unsupported
+
+/-- Choice-indexed single small-step transition under Tree Borrows
+(`MirProfileV3Tb`). It agrees with deterministic `evalStepTbDet` on every
+state where `evalStepTbDet` does not fail closed with `.fault .unsupported`.
+Where it does, it dispatches a function-pointer `==`/`!=` statement
+(`isFnPtrEqNeStmtV2`) through `evalFnPtrProvCmpStepTb` and a returning
+`CoreCallOp.fnAddrEq` terminator through `evalFnAddrEqStepTb`, both at choice
+`c` (`ValidChoiceTb`). -/
+noncomputable def evalStepTbWith (p : Program) (progMeta : TbProgramMeta)
+    (c : Choice) (s : StateTb) : StepResult StateTb TerminalOut :=
+  match evalStepTbDet p progMeta s with
+  | .fault .unsupported =>
+    match s.frames with
+    | f :: rest =>
+      match activeFrameBody p f.frame with
+      | Option.none => .fault .unsupported
+      | Option.some body =>
+        match getElem? body.basicBlocks f.frame.blockIdx with
+        | Option.none => .fault .unsupported
+        | Option.some bb =>
+          match getElem? bb.statements f.frame.stmtIdx with
+          | Option.some stmt =>
+            if isFnPtrEqNeStmtV2 body.locals stmt then
+              match fnPtrEqNeAssign? stmt with
+              | Option.some (dst, op, lhs, rhs) =>
+                evalFnPtrProvCmpStepTb
+                  (lookupBodyTbMeta f.frame.defId progMeta.bodyMeta) body f rest
+                  s dst op lhs rhs c
+              | Option.none => .fault .unsupported
+            else
+              .fault .unsupported
+          | Option.none =>
+            if Nat.beq f.frame.stmtIdx bb.statements.length then
+              match fnAddrEqTerm? bb.terminator with
+              | Option.some (args, dst, target) =>
+                evalFnAddrEqStepTb body f rest s args dst target c
+              | Option.none => .fault .unsupported
+            else
+              .fault .unsupported
+    | [] => .fault .unsupported
+  | other => other
 
 end Trusted.MirSemantics
 

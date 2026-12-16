@@ -743,6 +743,19 @@ pub(in crate::extract) fn core_call_op<'tcx>(
             }
         }
         "core::str::<impl str>::as_bytes" => Ok(ir::CoreCallOp::StrAsBytes),
+        // `core::ptr::fn_addr_eq::<T: FnPtr, U: FnPtr>(f: T, g: U) -> bool`
+        // (`library/core/src/ptr/mod.rs`). `FnPtr` is implemented only for
+        // function-pointer types; the Lean model resolves the result by a
+        // 2-way demonic choice (`Trusted.MirAst.CoreCallOp.fnAddrEq`).
+        "core::ptr::fn_addr_eq" => {
+            let is_fn_ptr =
+                |i: usize| fn_args.get(i).and_then(|a| a.as_type()).is_some_and(|t| t.is_fn_ptr());
+            if fn_args.len() == 2 && is_fn_ptr(0) && is_fn_ptr(1) {
+                Ok(ir::CoreCallOp::FnAddrEq)
+            } else {
+                Err(format!("unsupported {path} generic arguments {fn_args:?}"))
+            }
+        }
         "core::intrinsics::simd::simd_splat"
         | "core::core_simd::vector::Simd::<T, N>::splat"
         | "core::simd::Simd::<T, N>::splat" => {

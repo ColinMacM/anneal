@@ -481,17 +481,45 @@ theorem ReachesV2.head {p : Program} {s₁ s₂ s₃ : State}
   | refl => exact ReachesV2.tail (ReachesV2.refl s₁) h_first
   | tail _ h_last ih => exact ReachesV2.tail ih h_last
 
+/-- Whether body `b` contains no statement with the static shape of a
+function-pointer `==`/`!=` (`isFnPtrEqNeStmtV2`) and no returning
+`CoreCallOp.fnAddrEq` terminator. -/
+@[expose] noncomputable def bodyHasNoFnPtrChoice (b : Body) : Bool :=
+  b.basicBlocks.all (fun bb =>
+    bb.statements.all (fun stmt => !isFnPtrEqNeStmtV2 b.locals stmt) &&
+      (fnAddrEqTerm? bb.terminator).isNone)
+
+/-- Whether every body of `p` satisfies `bodyHasNoFnPtrChoice`, so that the
+demonic function-pointer choice hooks of `evalStepV2Choice` and
+`evalStepTbWith` never fire. -/
+@[expose] noncomputable def programHasNoFnPtrChoice (p : Program) : Bool :=
+  p.bodies.all bodyHasNoFnPtrChoice
+
 /-- Whether every basic block of every body in `p` contains no returning
-`CoreCallOp.fmtWriteStr` terminator, making `StepV2` everywhere
-deterministic. -/
+`CoreCallOp.fmtWriteStr` terminator and `p` has no demonic function-pointer
+comparison (`programHasNoFnPtrChoice`), making `StepV2` everywhere
+deterministic. The name predates the function-pointer choice; it is kept so
+the many concrete `programHasNoFmtWriteStr p = true := by rfl` discharges stay
+unchanged. -/
 @[expose] noncomputable def programHasNoFmtWriteStr (p : Program) : Bool :=
   p.bodies.all (fun b =>
-    b.basicBlocks.all (fun bb => (fmtWriteStrTerm? bb.terminator).isNone))
+    b.basicBlocks.all (fun bb => (fmtWriteStrTerm? bb.terminator).isNone)) &&
+    programHasNoFnPtrChoice p
 
 /-- Choice `0` is always admissible under `ValidChoiceV2`. -/
 theorem validChoiceV2_zero (p : Program) (s : State) : ValidChoiceV2 p s 0 := by
   unfold ValidChoiceV2
   cases isFmtWriteStrStepV2 p s with
+  | true => exact Or.inl rfl
+  | false =>
+    cases isFnPtrChoiceStepV2 p s with
+    | true => exact Or.inl rfl
+    | false => rfl
+
+/-- Choice `0` is always admissible under `ValidChoiceTb`. -/
+theorem validChoiceTb_zero (p : Program) (s : StateTb) : ValidChoiceTb p s 0 := by
+  unfold ValidChoiceTb
+  cases isFnPtrChoiceStepTb p s with
   | true => exact Or.inl rfl
   | false => rfl
 
@@ -514,6 +542,176 @@ private theorem list_all_getElem {α : Type} {f : α → Bool} :
     | true =>
       rw [hFa] at hAll
       exact list_all_getElem hAll hGet
+
+private theorem bool_and_true_left {a b : Bool} (h : (a && b) = true) :
+    a = true := by
+  cases a with
+  | true => rfl
+  | false => cases h
+
+private theorem bool_and_true_right {a b : Bool} (h : (a && b) = true) :
+    b = true := by
+  cases a with
+  | true => exact h
+  | false => cases h
+
+/-- Sysroot numeric bodies (`sysrootNumBody`) contain only one arithmetic
+assignment and a `.return_`, so they satisfy `bodyHasNoFnPtrChoice`. -/
+theorem sysrootNumBody_noFnPtrChoice (op : SysrootNumOp) :
+    bodyHasNoFnPtrChoice (sysrootNumBody op) = true := by
+  cases op with
+  | mk kind width signed => cases kind <;> rfl
+
+/-- Every body that a frame can execute in a program satisfying
+`programHasNoFnPtrChoice` satisfies `bodyHasNoFnPtrChoice`. -/
+theorem activeFrameBody_noFnPtrChoice {p : Program}
+    (h : programHasNoFnPtrChoice p = true) {frame : FrameState} {body : Body}
+    (hBody : activeFrameBody p frame = some body) :
+    bodyHasNoFnPtrChoice body = true := by
+  unfold activeFrameBody at hBody
+  unfold programHasNoFnPtrChoice at h
+  cases hSys : frame.sysrootOp? with
+  | some op =>
+    rw [hSys] at hBody
+    cases hBody
+    exact sysrootNumBody_noFnPtrChoice op
+  | none =>
+    rw [hSys] at hBody
+    exact list_all_getElem h hBody
+
+/-- No statement of a body satisfying `bodyHasNoFnPtrChoice` has the static
+shape of a function-pointer `==`/`!=`. -/
+theorem isFnPtrEqNeStmtV2_false_of_noFnPtr {body : Body}
+    (h : bodyHasNoFnPtrChoice body = true) {i j : Nat} {bb : BasicBlock}
+    {stmt : StatementKind}
+    (hBb : Trusted.MirSemantics.getElem? body.basicBlocks i = some bb)
+    (hSt : Trusted.MirSemantics.getElem? bb.statements j = some stmt) :
+    isFnPtrEqNeStmtV2 body.locals stmt = false := by
+  unfold bodyHasNoFnPtrChoice at h
+  have hBbOk := list_all_getElem h hBb
+  have hS := list_all_getElem (bool_and_true_left hBbOk) hSt
+  cases hE : isFnPtrEqNeStmtV2 body.locals stmt with
+  | false => rfl
+  | true =>
+    rw [hE] at hS
+    cases hS
+
+/-- No basic block of a body satisfying `bodyHasNoFnPtrChoice` ends in a
+returning `CoreCallOp.fnAddrEq` terminator. -/
+theorem fnAddrEqTerm?_none_of_noFnPtr {body : Body}
+    (h : bodyHasNoFnPtrChoice body = true) {i : Nat} {bb : BasicBlock}
+    (hBb : Trusted.MirSemantics.getElem? body.basicBlocks i = some bb) :
+    fnAddrEqTerm? bb.terminator = none := by
+  unfold bodyHasNoFnPtrChoice at h
+  have hBbOk := list_all_getElem h hBb
+  have hT := bool_and_true_right hBbOk
+  cases hE : fnAddrEqTerm? bb.terminator with
+  | none => rfl
+  | some _ =>
+    rw [hE] at hT
+    cases hT
+
+/-- Under `programHasNoFnPtrChoice`, no Profile v2 state is at a demonic
+function-pointer comparison. -/
+theorem isFnPtrChoiceStepV2_false_of_noFnPtr {p : Program}
+    (h : programHasNoFnPtrChoice p = true) (s : State) :
+    isFnPtrChoiceStepV2 p s = false := by
+  have hProv : isFnPtrProvCmpStepV2 p s = false := by
+    unfold isFnPtrProvCmpStepV2
+    cases hFrames : s.frames with
+    | nil => rfl
+    | cons frame callers =>
+      dsimp only
+      cases hBody : activeFrameBody p frame with
+      | none => rfl
+      | some body =>
+        dsimp only
+        cases hBb : Trusted.MirSemantics.getElem? body.basicBlocks frame.blockIdx with
+        | none => rfl
+        | some bb =>
+          dsimp only
+          cases hSt : Trusted.MirSemantics.getElem? bb.statements frame.stmtIdx with
+          | none => rfl
+          | some stmt =>
+            dsimp only
+            rw [isFnPtrEqNeStmtV2_false_of_noFnPtr
+              (activeFrameBody_noFnPtrChoice h hBody) hBb hSt]
+            rfl
+  have hAddr : isFnAddrEqStepV2 p s = false := by
+    unfold isFnAddrEqStepV2
+    cases hFrames : s.frames with
+    | nil => rfl
+    | cons frame callers =>
+      dsimp only
+      cases hBody : activeFrameBody p frame with
+      | none => rfl
+      | some body =>
+        dsimp only
+        cases hBb : Trusted.MirSemantics.getElem? body.basicBlocks frame.blockIdx with
+        | none => rfl
+        | some bb =>
+          dsimp only
+          rw [fnAddrEqTerm?_none_of_noFnPtr
+            (activeFrameBody_noFnPtrChoice h hBody) hBb]
+          cases Nat.beq frame.stmtIdx bb.statements.length <;> rfl
+  unfold isFnPtrChoiceStepV2
+  rw [hProv, hAddr]
+  rfl
+
+/-- Under `programHasNoFnPtrChoice`, no Tree Borrows state is at a demonic
+function-pointer comparison. -/
+theorem isFnPtrChoiceStepTb_false_of_noFnPtr {p : Program}
+    (h : programHasNoFnPtrChoice p = true) (s : StateTb) :
+    isFnPtrChoiceStepTb p s = false := by
+  have hProv : isFnPtrProvCmpStepTb p s = false := by
+    unfold isFnPtrProvCmpStepTb
+    cases hFrames : s.frames with
+    | nil => rfl
+    | cons f rest =>
+      dsimp only
+      cases hBody : activeFrameBody p f.frame with
+      | none => rfl
+      | some body =>
+        dsimp only
+        cases hBb : Trusted.MirSemantics.getElem? body.basicBlocks f.frame.blockIdx with
+        | none => rfl
+        | some bb =>
+          dsimp only
+          cases hSt : Trusted.MirSemantics.getElem? bb.statements f.frame.stmtIdx with
+          | none => rfl
+          | some stmt =>
+            dsimp only
+            rw [isFnPtrEqNeStmtV2_false_of_noFnPtr
+              (activeFrameBody_noFnPtrChoice h hBody) hBb hSt]
+            rfl
+  have hAddr : isFnAddrEqStepTb p s = false := by
+    unfold isFnAddrEqStepTb
+    cases hFrames : s.frames with
+    | nil => rfl
+    | cons f rest =>
+      dsimp only
+      cases hBody : activeFrameBody p f.frame with
+      | none => rfl
+      | some body =>
+        dsimp only
+        cases hBb : Trusted.MirSemantics.getElem? body.basicBlocks f.frame.blockIdx with
+        | none => rfl
+        | some bb =>
+          dsimp only
+          rw [fnAddrEqTerm?_none_of_noFnPtr
+            (activeFrameBody_noFnPtrChoice h hBody) hBb]
+          cases Nat.beq f.frame.stmtIdx bb.statements.length <;> rfl
+  unfold isFnPtrChoiceStepTb
+  rw [hProv, hAddr]
+  rfl
+
+/-- Under `programHasNoFnPtrChoice`, `ValidChoiceTb` admits only `c = 0`. -/
+theorem validChoiceTb_eq_zero_of_noFnPtr {p : Program}
+    (h : programHasNoFnPtrChoice p = true) {s : StateTb} {c : Choice}
+    (hc : ValidChoiceTb p s c) : c = 0 := by
+  unfold ValidChoiceTb at hc
+  rw [isFnPtrChoiceStepTb_false_of_noFnPtr h s] at hc
+  exact hc
 
 /-- When `programHasNoFmtWriteStr p = true`, `isFmtWriteStrStepV2 p s = false`
 for every state `s`. -/
@@ -553,7 +751,7 @@ theorem isFmtWriteStrStepV2_false_of_noFmt {p : Program}
           | none =>
             unfold activeFrameBody at hBody
             rw [hSys] at hBody
-            have hBAll := list_all_getElem hNoFmt hBody
+            have hBAll := list_all_getElem (bool_and_true_left hNoFmt) hBody
             have hBbOk := list_all_getElem hBAll hBb
             cases hTerm : fmtWriteStrTerm? bb.terminator with
             | none => rfl
@@ -567,6 +765,7 @@ theorem evalStepV2Choice_eq_of_noFmt {p : Program}
     (hNoFmt : programHasNoFmtWriteStr p = true) (c : Choice) (s : State) :
     evalStepV2Choice p c s = evalStepV2 p s := by
   have hFalse := isFmtWriteStrStepV2_false_of_noFmt hNoFmt s
+  have hNoFn := bool_and_true_right hNoFmt
   unfold evalStepV2Choice
   cases hEv : evalStepV2 p s with
   | step _ => rfl
@@ -589,21 +788,30 @@ theorem evalStepV2Choice_eq_of_noFmt {p : Program}
           rw [hBody] at hFalse
           dsimp only at hFalse
           dsimp only
+          have hBodyOk := activeFrameBody_noFnPtrChoice hNoFn hBody
           cases hBb : Trusted.MirSemantics.getElem? body.basicBlocks frame.blockIdx with
           | none => rfl
           | some bb =>
             rw [hBb] at hFalse
             dsimp only at hFalse
             dsimp only
-            cases hIdx : Nat.beq frame.stmtIdx bb.statements.length with
-            | false => rfl
-            | true =>
-              rw [hIdx] at hFalse
-              cases hTerm : fmtWriteStrTerm? bb.terminator with
-              | none => rfl
-              | some _ =>
-                rw [hTerm] at hFalse
-                cases hFalse
+            cases hSt : Trusted.MirSemantics.getElem? bb.statements frame.stmtIdx with
+            | some stmt =>
+              dsimp only
+              rw [isFnPtrEqNeStmtV2_false_of_noFnPtr hBodyOk hBb hSt]
+              rfl
+            | none =>
+              dsimp only
+              rw [fnAddrEqTerm?_none_of_noFnPtr hBodyOk hBb]
+              cases hIdx : Nat.beq frame.stmtIdx bb.statements.length with
+              | false => rfl
+              | true =>
+                rw [hIdx] at hFalse
+                cases hTerm : fmtWriteStrTerm? bb.terminator with
+                | none => rfl
+                | some _ =>
+                  rw [hTerm] at hFalse
+                  cases hFalse
 
 /-- When `evalStepV2 p s ≠ .fault .unsupported`, `evalStepV2Choice p c s` equals
 `evalStepV2 p s` for every choice `c`. -/

@@ -2891,6 +2891,8 @@ impl Body {
                                                 && sty.layout().align_log2() == 0
                                     )
                             }) => {}
+                        (CoreCallOp::FnAddrEq, [Ty::FnPtr { .. }, Ty::FnPtr { .. }])
+                            if dst_ty == Ty::Bool => {}
                         (CoreCallOp::SimdSplat { ty }, [arg_ty])
                             if matches!(
                                 ty,
@@ -4506,6 +4508,7 @@ impl Body {
                         | CoreCallOp::IntFromNeBytes { .. }
                         | CoreCallOp::StrAsBytes
                         | CoreCallOp::FmtWriteStr
+                        | CoreCallOp::FnAddrEq
                         | CoreCallOp::PtrCast { .. }
                         | CoreCallOp::VecLen
                         | CoreCallOp::VecPush

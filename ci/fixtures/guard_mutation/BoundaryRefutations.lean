@@ -1600,7 +1600,11 @@ theorem refute_boundary_tb_unsafe_call_discharges_safety_pre :
           rw [hEq1]
           rfl
         have hSafe := hCall s₀ s₀ s₁ hS0 (ReachesTbWith.refl s₀)
-          ⟨0, rfl, hStep⟩ hLen calleeTb rest hFrames unsafeCalleeSafetyCallee hDef rfl
+          ⟨0, (by
+            unfold ValidChoiceTb
+            cases isFnPtrChoiceStepTb progCallUnsafeSafetyTb s₀ with
+            | true => exact Or.inl rfl
+            | false => rfl), hStep⟩ hLen calleeTb rest hFrames unsafeCalleeSafetyCallee hDef rfl
         have hArgs :
             extractImmediateArgs
               ((calleeTb.frame.locals.drop 1).take unsafeCalleeSafetyCallee.argumentCount) =

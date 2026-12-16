@@ -210,7 +210,10 @@ private theorem local_validChoiceV2_zero (p : Program) (s : State) :
   unfold ValidChoiceV2
   cases isFmtWriteStrStepV2 p s with
   | true => exact Or.inl rfl
-  | false => rfl
+  | false =>
+    cases isFnPtrChoiceStepV2 p s with
+    | true => exact Or.inl rfl
+    | false => rfl
 
 private theorem getElem_statements_length_none {α : Type} :
     ∀ xs : List α, Trusted.MirSemantics.getElem? xs xs.length = none

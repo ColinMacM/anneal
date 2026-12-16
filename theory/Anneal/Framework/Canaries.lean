@@ -2543,7 +2543,11 @@ theorem canary_t205_envelope_v3_refutes_violated_callee_safety
           rw [hEq1]
           rfl
         have hSafe := hCall s₀ s₀ s₁ hS0 (ReachesTbWith.refl s₀)
-          ⟨0, rfl, hStep⟩ hLen calleeTb rest hFrames t205UnsafeCalleeBody hDef rfl
+          ⟨0, (by
+            unfold ValidChoiceTb
+            cases isFnPtrChoiceStepTb (entryProgForBody (t205ProgV3 0) 0) s₀ with
+            | true => exact Or.inl rfl
+            | false => rfl), hStep⟩ hLen calleeTb rest hFrames t205UnsafeCalleeBody hDef rfl
         cases hExt : extractImmediateArgs
             ((calleeTb.frame.locals.drop 1).take t205UnsafeCalleeBody.argumentCount) with
         | none =>

@@ -78,7 +78,8 @@ the operands are evaluated:
   `.ptrSliceFromRawParts`, `.ptrIsAligned`, `.ptrReadUnaligned`,
   `.ptrWriteUnaligned`, `.ptrCopyNonoverlapping`,
   `.ptrCopyFromNonoverlapping`, `.ptrRead`, `.ptrWrite`, `.ptrCopy`,
-  `.ptrCopyFrom`, `.ptrSwap`, `.nonNullNewUnchecked`, `.ptrCast`), which are
+  `.ptrCopyFrom`, `.ptrSwap`, `.nonNullNewUnchecked`, `.ptrCast`) and
+  `.fnAddrEq`, which are
   regular Rust functions
   (`InstanceKind::Item`) where upstream Miri unconditionally writes uninit
   and installs a `Mutable` protector on an `.indirect` destination in
@@ -110,6 +111,10 @@ noncomputable def coreCallOperandsAdmittedV2 (locals : List LocalSlot)
   | .ptrCopyFromNonoverlapping _ | .nonNullNewUnchecked _ | .ptrCast _
   | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _ =>
+    moveDefinitelyDisjoint args dst &&
+      !callInPlaceArgsV2 locals args &&
+      !localIsIndirectV2 locals dst.localId
+  | .fnAddrEq =>
     moveDefinitelyDisjoint args dst &&
       !callInPlaceArgsV2 locals args &&
       !localIsIndirectV2 locals dst.localId
@@ -2030,14 +2035,112 @@ noncomputable def isFmtWriteStrStepV2 (p : Program) (s : State) : Bool :=
           false
   | [] => false
 
+/-- Static type of operand `opnd` in Profile v2: `placeStaticTyV2` of a place
+operand, or the declared type of a constant. -/
+noncomputable def operandStaticTyV2 (bodyLocals : List MirTy) :
+    Operand → Option MirTy
+  | .copy place | .move place => placeStaticTyV2 bodyLocals place
+  | .constant c => some c.ty
+
+/-- Extract `(dst, op, lhs, rhs)` from an assignment `dst = op(lhs, rhs)` whose
+operator is `==` or `!=` (`isFnPtrEqNeOpV2`). Ordering operators never match,
+so ordering comparisons on provenance-bearing function pointers stay
+refused. -/
+noncomputable def fnPtrEqNeAssign? :
+    StatementKind → Option (Place × BinOp × Operand × Operand)
+  | .assign dst (.binaryOp op lhs rhs) =>
+    if isFnPtrEqNeOpV2 op then some (dst, op, lhs, rhs) else none
+  | _ => none
+
+/-- Static shape of a function-pointer `==`/`!=` statement: `fnPtrEqNeAssign?`
+matches and the left operand's static type (`operandStaticTyV2`) is
+`MirTy.fnPtr`. The demonic choice hooks fire only at statements of this shape,
+so a program with none of them (`programHasNoFnPtrChoice` in
+`Anneal.MirWp`) steps deterministically at every statement. -/
+noncomputable def isFnPtrEqNeStmtV2 (bodyLocals : List MirTy)
+    (stmt : StatementKind) : Bool :=
+  match fnPtrEqNeAssign? stmt with
+  | some (_, _, lhs, _) =>
+    match operandStaticTyV2 bodyLocals lhs with
+    | some (.fnPtr _) => true
+    | _ => false
+  | none => false
+
+/-- Whether state `s` is positioned at a function-pointer `==`/`!=` statement
+(`isFnPtrEqNeStmtV2`) whose operands evaluate to equal-typed initialized
+function pointers with provenance on at least one side, i.e., where
+`evalFnPtrProvCmpRvalueV2` succeeds. Profile v2 branches demonically across
+`c ∈ {0, 1}` there (`ValidChoiceV2`). Provenance-free comparisons
+(`Val.scalar` on both sides) are decided by `evalFnPtrScalarCmpV2` and keep
+`c = 0`. -/
+noncomputable def isFnPtrProvCmpStepV2 (p : Program) (s : State) : Bool :=
+  match s.frames with
+  | frame :: _ =>
+    match activeFrameBody p frame with
+    | none => false
+    | some body =>
+      match getElem? body.basicBlocks frame.blockIdx with
+      | none => false
+      | some bb =>
+        match getElem? bb.statements frame.stmtIdx with
+        | none => false
+        | some stmt =>
+          if isFnPtrEqNeStmtV2 body.locals stmt then
+            match fnPtrEqNeAssign? stmt with
+            | some (_, op, lhs, rhs) =>
+              match evalFnPtrProvCmpRvalueV2 body.locals frame.locals s.mem
+                  .bool op lhs rhs 0 with
+              | .ok _ => true
+              | .error _ => false
+            | none => false
+          else
+            false
+  | [] => false
+
+/-- Extract the payload of a returning `CoreCallOp.fnAddrEq` terminator. -/
+noncomputable def fnAddrEqTerm? :
+    TerminatorKind → Option (List Operand × Place × BasicBlockId)
+  | .coreCall .fnAddrEq args dst (some target) _ => some (args, dst, target)
+  | _ => none
+
+/-- Whether state `s` is positioned at a returning `CoreCallOp.fnAddrEq`
+terminator, where Profile v2 branches demonically across `c ∈ {0, 1}`
+(`ValidChoiceV2`). -/
+noncomputable def isFnAddrEqStepV2 (p : Program) (s : State) : Bool :=
+  match s.frames with
+  | frame :: _ =>
+    match activeFrameBody p frame with
+    | none => false
+    | some body =>
+      match getElem? body.basicBlocks frame.blockIdx with
+      | none => false
+      | some bb =>
+        if Nat.beq frame.stmtIdx bb.statements.length then
+          (fnAddrEqTerm? bb.terminator).isSome
+        else
+          false
+  | [] => false
+
+/-- Whether state `s` is positioned at a function-pointer comparison that
+Profile v2 resolves by a 2-way demonic choice (`isFnPtrProvCmpStepV2` or
+`isFnAddrEqStepV2`). -/
+noncomputable def isFnPtrChoiceStepV2 (p : Program) (s : State) : Bool :=
+  isFnPtrProvCmpStepV2 p s || isFnAddrEqStepV2 p s
+
 /-- Admissible demonic choice predicate for Profile v2 small-step transitions
-(`StepV2` / `WellFormedV2`): deterministic (`c = 0`) at every state except a
-returning `CoreCallOp.fmtWriteStr` terminator, where `c ∈ {0, 1, 2}` models
-`Ok(())`, `Err(core::fmt::Error)`, and an underlying `<dyn fmt::Write>` panic
-respectively. Always inhabited by `c = 0`. -/
+(`StepV2` / `WellFormedV2`): deterministic (`c = 0`) at every state except
+- a returning `CoreCallOp.fmtWriteStr` terminator, where `c ∈ {0, 1, 2}`
+  models `Ok(())`, `Err(core::fmt::Error)`, and an underlying
+  `<dyn fmt::Write>` panic respectively; and
+- a provenance-bearing function-pointer `==`/`!=` statement or a returning
+  `CoreCallOp.fnAddrEq` terminator (`isFnPtrChoiceStepV2`), where
+  `c ∈ {0, 1}` models the comparison result `false` or `true`.
+Always inhabited by `c = 0`. -/
 noncomputable def ValidChoiceV2 (p : Program) (s : State) (c : Choice) : Prop :=
   if isFmtWriteStrStepV2 p s = true then
     c = 0 ∨ c = 1 ∨ c = 2
+  else if isFnPtrChoiceStepV2 p s = true then
+    c = 0 ∨ c = 1
   else
     c = 0
 
@@ -2075,10 +2178,93 @@ noncomputable def evalFmtWriteStrStepV2 (p : Program) (body : Body)
               attachCallers callers
                 (jumpToBlock { frame with locals := locals2 } mem3 callerMem target)
 
-/-- Choice-indexed Profile v2 small-step evaluator: dispatches returning
-`CoreCallOp.fmtWriteStr` terminators through `evalFmtWriteStrStepV2` at choice
-`c` (when deterministic `evalStepV2` fails closed with `.fault .unsupported`)
-and agrees with deterministic `evalStepV2` on every other state. -/
+/-- Execute a provenance-bearing function-pointer `==`/`!=` statement
+`dst = op(lhs, rhs)` at demonic choice `c` in the active frame. This is the
+`.assign` arm of `evalStatementV2` with `evalRvalueV2` replaced by
+`evalFnPtrProvCmpRvalueV2`, so destination resolution, the write, the
+copy-hazard check, and the program-counter advance are unchanged. -/
+noncomputable def evalFnPtrProvCmpStepV2 (body : Body) (frame : FrameState)
+    (mem : MemoryState) (callerMem : CallerMemory) (dst : Place) (op : BinOp)
+    (lhs rhs : Operand) (c : Choice) : StepResult State TerminalOut :=
+  match placeStaticTyV2 body.locals dst with
+  | none => .fault .unsupported
+  | some dstTy =>
+    match resolvePlaceDestV2 body.locals frame.locals mem dst dstTy with
+    | .error k => .fault k
+    | .ok dest =>
+      match evalFnPtrProvCmpRvalueV2 body.locals frame.locals mem dstTy op lhs
+          rhs c with
+      | .error k => .fault k
+      | .ok (val, locals1, mem1) =>
+        match writePlaceDestV2 locals1 mem1 dest dstTy val with
+        | .error k => .fault k
+        | .ok (locals2, mem2) =>
+          match checkAssignCopyHazardV2 body.locals frame.locals mem dest
+              dstTy (.binaryOp op lhs rhs) with
+          | .error k => .fault k
+          | .ok () =>
+            .step {
+              frames := [{
+                frame with
+                stmtIdx := frame.stmtIdx + 1
+                locals := locals2
+              }]
+              callerMem
+              mem := mem2
+            }
+
+/-- Whether `v` is a runtime function-pointer value: a provenance-free
+`Val.scalar` or a provenance-bearing `Val.ptr`. -/
+noncomputable def isFnPtrRuntimeValV2 : Val → Bool
+  | .scalar _ | .ptr _ => true
+  | _ => false
+
+/-- Execute a returning `CoreCallOp.fnAddrEq` terminator at demonic choice
+`c`, writing `Val.bool (c == 1)` to the `bool` destination after evaluating
+both initialized function-pointer operands. Operand admission, evaluation, and
+the destination write follow the `.coreCall` arm of `evalTerminatorV2`. -/
+noncomputable def evalFnAddrEqStepV2 (body : Body) (frame : FrameState)
+    (callers : List FrameState) (mem : MemoryState) (callerMem : CallerMemory)
+    (args : List Operand) (dst : Place) (target : BasicBlockId) (c : Choice) :
+    StepResult State TerminalOut :=
+  if !dst.projection.isEmpty ||
+      !coreCallOperandsAdmittedV2 frame.locals .fnAddrEq args dst then
+    .fault .unsupported
+  else
+    match getElem? body.locals dst.localId with
+    | none => .fault .unsupported
+    | some dstTy =>
+      if !MirTy.beq dstTy .bool then
+        .fault .unsupported
+      else
+        match evalArgOperandsV2 body.locals frame.locals mem args with
+        | .error k => .fault k
+        | .ok ([(.fnPtr _, lVal), (.fnPtr _, rVal)], locals1, mem1) =>
+          if !isFnPtrRuntimeValV2 lVal || !isFnPtrRuntimeValV2 rVal then
+            .fault .unsupported
+          else
+            match getElem? locals1 dst.localId with
+            | none => .fault .unsupported
+            | some .dead => .fault .undefined
+            | some _ =>
+              match writePlaceV2 body.locals locals1 mem1 dst dstTy
+                  (.bool (Nat.beq c 1)) with
+              | .error k => .fault k
+              | .ok (locals2, mem2) =>
+                attachCallers callers
+                  (jumpToBlock { frame with locals := locals2 } mem2 callerMem
+                    target)
+        | .ok _ => .fault .unsupported
+
+/-- Choice-indexed Profile v2 small-step evaluator. It agrees with
+deterministic `evalStepV2` on every state where `evalStepV2` does not fail
+closed with `.fault .unsupported`. Where it does, it dispatches:
+- a function-pointer `==`/`!=` statement (`isFnPtrEqNeStmtV2`) through
+  `evalFnPtrProvCmpStepV2` at choice `c`;
+- a returning `CoreCallOp.fmtWriteStr` terminator through
+  `evalFmtWriteStrStepV2` at choice `c`; and
+- a returning `CoreCallOp.fnAddrEq` terminator through `evalFnAddrEqStepV2` at
+  choice `c`. -/
 noncomputable def evalStepV2Choice (p : Program) (c : Choice) (s : State) :
     StepResult State TerminalOut :=
   match evalStepV2 p s with
@@ -2089,14 +2275,31 @@ noncomputable def evalStepV2Choice (p : Program) (c : Choice) (s : State) :
       | some body =>
         match getElem? body.basicBlocks frame.blockIdx with
         | some bb =>
-          if Nat.beq frame.stmtIdx bb.statements.length then
-            match fmtWriteStrTerm? bb.terminator with
-            | some (args, dst, target, unwind) =>
-              evalFmtWriteStrStepV2 p body frame callers s.mem s.callerMem
-                args dst target unwind c
-            | none => .fault .unsupported
-          else
-            .fault .unsupported
+          match getElem? bb.statements frame.stmtIdx with
+          | some stmt =>
+            if isFnPtrEqNeStmtV2 body.locals stmt then
+              match fnPtrEqNeAssign? stmt with
+              | some (dst, op, lhs, rhs) =>
+                attachCallers callers
+                  (evalFnPtrProvCmpStepV2 body frame s.mem s.callerMem dst op
+                    lhs rhs c)
+              | none => .fault .unsupported
+            else
+              .fault .unsupported
+          | none =>
+            if Nat.beq frame.stmtIdx bb.statements.length then
+              match fmtWriteStrTerm? bb.terminator with
+              | some (args, dst, target, unwind) =>
+                evalFmtWriteStrStepV2 p body frame callers s.mem s.callerMem
+                  args dst target unwind c
+              | none =>
+                match fnAddrEqTerm? bb.terminator with
+                | some (args, dst, target) =>
+                  evalFnAddrEqStepV2 body frame callers s.mem s.callerMem args
+                    dst target c
+                | none => .fault .unsupported
+            else
+              .fault .unsupported
         | none => .fault .unsupported
       | none => .fault .unsupported
     | [] => .fault .unsupported

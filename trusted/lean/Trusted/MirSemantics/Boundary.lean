@@ -736,6 +736,7 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .numOverflowingAdd _ _ | .numOverflowingSub _ _ | .numOverflowingMul _ _
   | .nonZeroGet _ _ | .nonZeroNew _ _ | .nonZeroNewUnchecked _ _
   | .cmpMin _ _ | .cmpMax _ _ | .strAsBytes | .ptrCast _ | .cmpClamp _ _ | .fmtWriteStr
+  | .fnAddrEq
   | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _ | .unitPartialEq _
   | .usizeUncheckedSub
   | .intToLeBytes _ _ | .intFromLeBytes _ _ | .intToBeBytes _ _
@@ -1158,10 +1159,17 @@ noncomputable def MirBodyAdmittedTb (p : Program) (body : Body) : Bool :=
   if body.isExternal then StubBodyStaticAdmittedTb p body
   else BodyStaticAdmittedTb p body
 
-/-- Choice admissibility under `StateTb`. -/
-noncomputable def ValidChoiceTb (_p : Program) (_s : StateTb)
+/-- Choice admissibility under `StateTb`: deterministic (`c = 0`) at every
+state except a provenance-bearing function-pointer `==`/`!=` statement or a
+returning `CoreCallOp.fnAddrEq` terminator (`isFnPtrChoiceStepTb`), where
+`c ∈ {0, 1}` models the comparison result `false` or `true`. Always inhabited
+by `c = 0`. -/
+noncomputable def ValidChoiceTb (p : Program) (s : StateTb)
     (c : Choice) : Prop :=
-  c = 0
+  if isFnPtrChoiceStepTb p s = true then
+    c = 0 ∨ c = 1
+  else
+    c = 0
 
 /-- Single-step relation under `StateTb`. -/
 noncomputable def StepTbWith (p : Program) (progMeta : TbProgramMeta)
