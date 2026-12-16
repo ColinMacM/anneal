@@ -1147,6 +1147,11 @@ pub enum CoreCallOp {
         mutability: Mutability,
         elem: Ty,
     },
+    /// `<[T]>::index(RangeTo)`; captured, but not yet evaluated.
+    SliceIndexRangeTo {
+        mutability: Mutability,
+        elem: Ty,
+    },
     /// `<[T]>::is_empty`; captured, but not yet evaluated.
     SliceIsEmpty {
         elem: Ty,

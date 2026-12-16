@@ -379,6 +379,7 @@ matching `projectValFieldV2`. -/
   | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
   | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceIndexRange _ _
   | .sliceIndexRangeFrom _ _ | .sliceIsEmpty _ | .sliceSplitAt _ _
+  | .sliceIndexRangeTo _ _
   | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _
   | .numIsMultipleOf _ _ | .numNextMultipleOf _ _ | .numDivCeil _ _

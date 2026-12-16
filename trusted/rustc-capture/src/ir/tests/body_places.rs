@@ -2355,3 +2355,60 @@ fn subslice_place_validation_and_bounds_refusal() {
     .unwrap_err();
     assert!(bad_ty.contains("Subslice projection requires"), "{bad_ty}");
 }
+
+#[test]
+fn constant_index_after_slice_deref_is_admitted_within_min_length() {
+    let u8_ty = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
+    let slice_ref = Ty::Ref {
+        mutability: Mutability::Shared,
+        pointee: Box::new(Ty::Slice { elem: Box::new(u8_ty.clone()) }),
+    };
+    let body = |locals: Vec<Ty>, projection: Vec<PlaceElem>| {
+        Body::try_new(
+            1,
+            true,
+            locals,
+            vec![Block {
+                statements: vec![Statement::Assign {
+                    local: 0,
+                    value: Rvalue::Use {
+                        operand: Operand::CopyPlace { place: Place { local: 1, projection } },
+                        with_retag: false,
+                    },
+                }],
+                terminator: Terminator::Ret,
+                cleanup: false,
+            }],
+            "rust-path-v1::slice_constant_index".into(),
+        )
+    };
+    let ci = |offset: usize, min_length: usize, from_end: bool| PlaceElem::ConstantIndex {
+        offset,
+        min_length,
+        from_end,
+    };
+    let locals = vec![u8_ty.clone(), slice_ref.clone()];
+    // `(*_1)[2 of 3]` and `(*_1)[-1 of 2]` (`[a, b, c]` and
+    // `[first, .., last]`).
+    body(locals.clone(), vec![PlaceElem::Deref, ci(2, 3, false)]).unwrap();
+    body(locals.clone(), vec![PlaceElem::Deref, ci(1, 2, true)]).unwrap();
+    // After a `Subslice` of the dereferenced slice.
+    body(
+        locals.clone(),
+        vec![PlaceElem::Deref, PlaceElem::Subslice { from: 1, to: 0, from_end: true }, ci(0, 1, false)],
+    )
+    .unwrap();
+    // Offsets outside the guaranteed minimum length are refused.
+    for (offset, min_length, from_end) in [(3, 3, false), (0, 2, true), (3, 2, true)] {
+        let err = body(locals.clone(), vec![PlaceElem::Deref, ci(offset, min_length, from_end)])
+            .unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+    }
+    // The unsized slice itself (without a deref) is never a `ConstantIndex`
+    // base, and the element type must match the destination.
+    let err = body(vec![u8_ty.clone(), Ty::Slice { elem: Box::new(u8_ty.clone()) }], vec![ci(0, 1, false)])
+        .unwrap_err();
+    assert!(!err.is_empty());
+    let u16_ty = Ty::Int(IntTy { width: IntWidth::I16, signed: false });
+    assert!(body(vec![u16_ty, slice_ref], vec![PlaceElem::Deref, ci(0, 1, false)]).is_err());
+}

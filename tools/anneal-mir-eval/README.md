@@ -70,7 +70,8 @@ CI ergonomics:
      aggregates and repeats, `Range` values and `AggregateRange`, non-`Deref`
      `Index`/`ConstantIndex` projections, `Unsize` casts, read-only data
      constants other than `&str`, and the `IntToLeBytes`, `ArrayEq`,
-     `SliceIndexRange`, `SliceIndexRangeFrom`, `SliceIsEmpty`, `SliceSplitAt`,
+     `SliceIndexRange`, `SliceIndexRangeFrom`, `SliceIndexRangeTo`,
+     `SliceIsEmpty`, `SliceSplitAt`,
      `NumIsMultipleOf`, `NumSaturatingAdd`, `NumWrappingShl`,
      `NumWrappingShr`, `NumLeadingZeros`, `NumOverflowing{Add,Sub}`,
      `Cmp{Min,Max}`, `MemReplace`, `OptionIsSome`, `OptionIsNone`, and

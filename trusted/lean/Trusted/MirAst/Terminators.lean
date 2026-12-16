@@ -227,7 +227,8 @@ Every other external `Call` remains `.unsupported`.
   > "Arrays are compared element-wise, and don't add any padding between
   > elements, so when the elements are `BytewiseEq`, we can compare the entire
   > array at once."
-- `.sliceIndexRange`, `.sliceIndexRangeFrom`, `.sliceIsEmpty`, `.sliceSplitAt`,
+- `.sliceIndexRange`, `.sliceIndexRangeFrom`, `.sliceIndexRangeTo`,
+  `.sliceIsEmpty`, `.sliceSplitAt`,
   `.numIsMultipleOf`, `.numNextMultipleOf`, `.numDivCeil`, `.numCheckedAdd`,
   `.numCheckedMul`, `.numCheckedSub`, `.numCheckedShl`, `.numSaturatingAdd`,
   `.numSaturatingSub`, `.numSaturatingMul`, `.numWrappingShl`,
@@ -364,6 +365,7 @@ inductive CoreCallOp where
   | sliceGetUncheckedIndex
   | sliceIndexRange (mutability : Mutability) (elem : MirTy)
   | sliceIndexRangeFrom (mutability : Mutability) (elem : MirTy)
+  | sliceIndexRangeTo (mutability : Mutability) (elem : MirTy)
   | sliceIsEmpty (elem : MirTy)
   | sliceSplitAt (mutability : Mutability) (elem : MirTy)
   | sliceAsPtr (elem : MirTy)

@@ -876,6 +876,11 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             mutability.lean_name(),
             ty_at(tys, elem, indent)
         ),
+        CoreCallOp::SliceIndexRangeTo { mutability, elem } => format!(
+            "(Trusted.MirAst.CoreCallOp.sliceIndexRangeTo Trusted.MirAst.Mutability.{} {})",
+            mutability.lean_name(),
+            ty_at(tys, elem, indent)
+        ),
         CoreCallOp::SliceIsEmpty { elem } => {
             format!("(Trusted.MirAst.CoreCallOp.sliceIsEmpty {})", ty_at(tys, elem, indent))
         }

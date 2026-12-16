@@ -1499,6 +1499,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
     | .ok v => .ok v m
     | .error k => .fault k
   | .sliceIndexRange _ _ | .sliceIndexRangeFrom _ _ | .sliceIsEmpty _
+  | .sliceIndexRangeTo _ _
   | .sliceSplitAt _ _ | .numIsMultipleOf _ _ | .numNextMultipleOf _ _
   | .numDivCeil _ _ | .numCheckedAdd _ _ | .numCheckedMul _ _
   | .numCheckedSub _ _ | .numCheckedShl _ _ | .numSaturatingAdd _ _
@@ -2059,7 +2060,8 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
         | .ok resV => reborrowRes st1 resV st1.mem selfTag
     | _ => (.fault .unsupported, .none, st)
   | .sliceIndexRange reqMut elem, [(.ref inMut (.slice inElem), .slicePtr p len), _], t0 :: _
-  | .sliceIndexRangeFrom reqMut elem, [(.ref inMut (.slice inElem), .slicePtr p len), _], t0 :: _ =>
+  | .sliceIndexRangeFrom reqMut elem, [(.ref inMut (.slice inElem), .slicePtr p len), _], t0 :: _
+  | .sliceIndexRangeTo reqMut elem, [(.ref inMut (.slice inElem), .slicePtr p len), _], t0 :: _ =>
     if !MirTy.beq elem inElem then (.fault .unsupported, .none, st)
     else runSlice reqMut inMut (.slice elem) (.slicePtr p len) t0 fun st1 selfTag =>
       match execCoreCallOpWithMemOutcome st1.mem op args dstTy with

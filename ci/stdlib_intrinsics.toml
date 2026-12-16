@@ -1625,6 +1625,28 @@ params = [
 ]
 
 [[intrinsics]]
+id = "slice_index_range_to"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "slice_intrinsic"
+lean_ctor = "sliceIndexRangeTo"
+rust_variant = "SliceIndexRangeTo"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_slice_ops"
+rust_paths = [
+  "core::ops::index::Index::index",
+  "core::ops::index::IndexMut::index_mut",
+]
+can_panic = true
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Sibling of the legacy sliceIndexRange/sliceIndexRangeFrom subslice contracts (bounds panic + reborrow)."
+params = [
+  { name = "mutability", kind = "mutability" },
+  { name = "elem", kind = "ty" },
+]
+
+[[intrinsics]]
 id = "hint_unreachable_unchecked"
 tier = "tier2_intrinsic"
 status = "planned"

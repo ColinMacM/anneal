@@ -699,6 +699,13 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                     mutability,
                     elem: *elem,
                 }),
+                (
+                    ir::Ty::Slice { elem } | ir::Ty::Array { elem, .. },
+                    ir::Ty::RangeTo { elem: idx_e },
+                ) if *idx_e == usize_ty => Ok(ir::CoreCallOp::SliceIndexRangeTo {
+                    mutability,
+                    elem: *elem,
+                }),
                 (s_ty, i_ty) => Err(format!(
                     "unsupported {path} receiver/index types ({s_ty:?}, {i_ty:?})"
                 )),

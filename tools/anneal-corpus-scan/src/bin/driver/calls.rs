@@ -669,7 +669,10 @@ fn core_non_ptr_call_supported<'tcx>(
                 }
                 _ => false,
             };
-            (self_ok && is_range_usize(tcx, ta(1)?, false)).then_some((SL, false))
+            // `Range`, `RangeFrom`, and `RangeTo`
+            // (`CoreCallOp::{SliceIndexRange, SliceIndexRangeFrom,
+            // SliceIndexRangeTo}`).
+            (self_ok && is_range_usize(tcx, ta(1)?, true)).then_some((SL, false))
         }
         "core::cmp::min"
         | "core::cmp::max"

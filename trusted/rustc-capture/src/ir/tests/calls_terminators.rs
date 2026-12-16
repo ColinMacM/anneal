@@ -848,6 +848,9 @@ fn array_index_range_and_range_from_validators_cover_ok_and_malformed_ir() {
     let range_from_usize = Ty::RangeFrom {
         elem: Box::new(usize_ty.clone()),
     };
+    let range_to_usize = Ty::RangeTo {
+        elem: Box::new(usize_ty.clone()),
+    };
 
     let mk_body = |op: CoreCallOp, in_ty: Ty, idx_ty: Ty, dst_ty: Ty| {
         Body::try_new(
@@ -940,7 +943,7 @@ fn array_index_range_and_range_from_validators_cover_ok_and_malformed_ir() {
                 mutability,
                 elem: u8_ty.clone(),
             },
-            arr_ref,
+            arr_ref.clone(),
             range_from_usize.clone(),
             slice_ref.clone(),
         )
@@ -950,7 +953,7 @@ fn array_index_range_and_range_from_validators_cover_ok_and_malformed_ir() {
                 mutability,
                 elem: u8_ty.clone(),
             },
-            max_arr_ref,
+            max_arr_ref.clone(),
             range_from_usize.clone(),
             slice_ref.clone(),
         )
@@ -962,9 +965,43 @@ fn array_index_range_and_range_from_validators_cover_ok_and_malformed_ir() {
             },
             slice_ref.clone(),
             range_from_usize.clone(),
+            slice_ref.clone(),
+        )
+        .is_ok());
+        // `Index`/`IndexMut<RangeTo<usize>>` on slices and arrays.
+        for in_ty in [arr_ref.clone(), max_arr_ref.clone(), slice_ref.clone()] {
+            assert!(mk_body(
+                CoreCallOp::SliceIndexRangeTo {
+                    mutability,
+                    elem: u8_ty.clone(),
+                },
+                in_ty,
+                range_to_usize.clone(),
+                slice_ref.clone(),
+            )
+            .is_ok());
+        }
+        // A `RangeTo` op does not accept a `RangeFrom` index, or vice versa.
+        assert_invalid(
+            "range_to_with_range_from_idx",
+            CoreCallOp::SliceIndexRangeTo {
+                mutability,
+                elem: u8_ty.clone(),
+            },
+            slice_ref.clone(),
+            range_from_usize.clone(),
+            slice_ref.clone(),
+        );
+        assert_invalid(
+            "range_from_with_range_to_idx",
+            CoreCallOp::SliceIndexRangeFrom {
+                mutability,
+                elem: u8_ty.clone(),
+            },
+            slice_ref.clone(),
+            range_to_usize.clone(),
             slice_ref,
-        )
-        .is_ok());
+        );
     }
 
     // Negative: shared array ref cannot satisfy IndexMut op.
@@ -997,8 +1034,18 @@ fn array_index_range_and_range_from_validators_cover_ok_and_malformed_ir() {
             mutability: Mutability::Mut,
             elem: u8_ty.clone(),
         },
-        shared_u8_arr,
+        shared_u8_arr.clone(),
         range_from_usize.clone(),
+        mut_u8_slice.clone(),
+    );
+    assert_invalid(
+        "range_to_mut_mismatch",
+        CoreCallOp::SliceIndexRangeTo {
+            mutability: Mutability::Mut,
+            elem: u8_ty.clone(),
+        },
+        shared_u8_arr,
+        range_to_usize.clone(),
         mut_u8_slice,
     );
 

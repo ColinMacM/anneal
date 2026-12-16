@@ -1048,15 +1048,18 @@ impl Body {
                                 }
                                 // An unsized slice pointee is admitted only
                                 // as the base of optional `Subslice`
-                                // projections followed by an `Index`
-                                // projection (yielding a sized element place),
-                                // or when `allow_unsized_deref` permits
-                                // borrowing/reborrowing the slice itself.
+                                // projections followed by an `Index` or
+                                // `ConstantIndex` projection (yielding a sized
+                                // element place), or when `allow_unsized_deref`
+                                // permits borrowing/reborrowing the slice
+                                // itself.
                                 let after_subslice = place.projection[step + 1..]
                                     .iter()
                                     .find(|e| !matches!(e, PlaceElem::Subslice { .. }));
-                                let indexed =
-                                    matches!(after_subslice, Some(PlaceElem::Index { .. }));
+                                let indexed = matches!(
+                                    after_subslice,
+                                    Some(PlaceElem::Index { .. } | PlaceElem::ConstantIndex { .. })
+                                );
                                 if !allow_unsized_deref && !indexed && !pointee.is_sized() {
                                     return Err(format!(
                                         "unsized deref of {pointee:?} is unsupported here"
@@ -1225,6 +1228,38 @@ impl Body {
                         cur = expected;
                     }
                     PlaceElem::ConstantIndex { offset, min_length, from_end } => {
+                        // On a dereferenced slice (`match s { [a, b, c] =>
+                        // .. }` with `s: &[T]`), the length is known only at
+                        // run time, and MIR reaches the projection only after
+                        // checking `len >= min_length`. Lean resolves `Index`
+                        // to the same `.constantIndex` projection, and
+                        // `sliceElemAddrV2` re-checks it against the slice
+                        // length (`constantIndexOffset`).
+                        if let Ty::Slice { elem } = &cur {
+                            if downcast_variant.is_some() {
+                                return Err("downcast projection must be followed by field \
+                                            projection"
+                                    .into());
+                            }
+                            if !saw_deref {
+                                return Err("ConstantIndex projection on an unsized slice \
+                                            requires a deref"
+                                    .into());
+                            }
+                            let out_of_bounds = if *from_end {
+                                *offset == 0 || *offset > *min_length
+                            } else {
+                                *offset >= *min_length
+                            };
+                            if out_of_bounds {
+                                return Err(format!(
+                                    "ConstantIndex [{offset} of min {min_length}, from_end={from_end}] \
+                                     out of bounds for its minimum length"
+                                ));
+                            }
+                            cur = (**elem).clone();
+                            continue;
+                        }
                         let Ty::Array { elem, len } = &cur else {
                             return Err(format!(
                                 "ConstantIndex projection requires fixed-size array type, got {cur:?}"
@@ -2721,6 +2756,30 @@ impl Body {
                             [
                                 Ty::Ref { mutability: in_mut, pointee },
                                 Ty::RangeFrom { elem: idx_ty },
+                            ],
+                        ) if **idx_ty == usize_ty
+                            && elem.is_sized_no_ref()
+                            && (matches!(&**pointee, Ty::Slice { elem: e } if **e == *elem)
+                                || matches!(
+                                    &**pointee,
+                                    Ty::Array { elem: e, .. }
+                                        if **e == *elem
+                                            && pointee.is_supported_v2_pointee()
+                                            && pointee
+                                                .v2_layout()
+                                                .is_some_and(|(sz, _)| sz <= isize::MAX as usize)
+                                ))
+                            && *in_mut == *mutability
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: *mutability,
+                                    pointee: Box::new(Ty::Slice { elem: Box::new(elem.clone()) }),
+                                } => {}
+                        (
+                            CoreCallOp::SliceIndexRangeTo { mutability, elem },
+                            [
+                                Ty::Ref { mutability: in_mut, pointee },
+                                Ty::RangeTo { elem: idx_ty },
                             ],
                         ) if **idx_ty == usize_ty
                             && elem.is_sized_no_ref()
@@ -4571,6 +4630,7 @@ impl Body {
                         | CoreCallOp::ArrayEq { elem: ty, .. }
                         | CoreCallOp::SliceIndexRange { elem: ty, .. }
                         | CoreCallOp::SliceIndexRangeFrom { elem: ty, .. }
+                        | CoreCallOp::SliceIndexRangeTo { elem: ty, .. }
                         | CoreCallOp::SliceIsEmpty { elem: ty }
                         | CoreCallOp::SliceSplitAt { elem: ty, .. }
                         | CoreCallOp::SliceAsPtr { elem: ty }

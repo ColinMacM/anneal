@@ -315,10 +315,10 @@ noncomputable def execOverflowingArith (op : BinOp) (w : IntWidth) (s : Bool)
     | .ok (resSv, ovf) =>
       .ok (.tuple [.scalar resSv, .bool ovf], m)
 
-/-- Execute `core::ops::Index<Range<usize>>` or `Index<RangeFrom<usize>>` on
-`&[elem]` / `&mut [elem]` (`index_mut` shares the same bounds and panic
-behavior), returning `CoreCallOutcome` so out-of-bounds ranges return
-`.panicked`
+/-- Execute `core::ops::Index<Range<usize>>`, `Index<RangeFrom<usize>>`, or
+`Index<RangeTo<usize>>` (as `0..end`) on `&[elem]` / `&mut [elem]`
+(`index_mut` shares the same bounds and panic behavior), returning
+`CoreCallOutcome` so out-of-bounds ranges return `.panicked`
 rather than `.fault`, matching `library/core/src/slice/index.rs:435-458,567-588`
 (`rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
 
@@ -348,9 +348,10 @@ noncomputable def execSliceSubsliceOutcome (m : MemoryState)
           | .error k => .fault k
           | .ok p' => .ok (.slicePtr p' (UInt64.ofNat (endOff - startOff))) m
 
-/-- Execute `core::ops::Index<Range<usize>>` or `Index<RangeFrom<usize>>` on
-`&[elem; len]` / `&mut [elem; len]` (`index_mut` shares the same bounds and
-panic behavior), returning `CoreCallOutcome` so out-of-bounds ranges return
+/-- Execute `core::ops::Index<Range<usize>>`, `Index<RangeFrom<usize>>`, or
+`Index<RangeTo<usize>>` (as `0..end`) on `&[elem; len]` /
+`&mut [elem; len]` (`index_mut` shares the same bounds and panic behavior),
+returning `CoreCallOutcome` so out-of-bounds ranges return
 `.panicked`, matching `library/core/src/array/mod.rs:383-405` (`rust-lang/rust`
 `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
 
@@ -1822,6 +1823,7 @@ noncomputable def evalAtomicRmwIntVal (op : AtomicRmwBinOp) (w : IntWidth)
 
 /-- Execute a `CoreContracts` operation returning `CoreCallOutcome`, so the
 safe unconditional panics of `sliceIndexRange`, `sliceIndexRangeFrom`,
+`sliceIndexRangeTo`,
 `sliceSplitAt`, `optionUnwrap` on `None`, and primitive integer `cmpClamp` when
 `min > max` return `.panicked`, while structural and UB errors return `.fault`.
 Every other operation lifts `execCoreContractOpInfallible` via
@@ -1883,6 +1885,32 @@ noncomputable def execCoreContractOpOutcome (m : MemoryState) (op : CoreCallOp)
       else
         execArraySubsliceOutcome m reqMut inMut elem len p startOff.toNat len
     | _ => .fault .unsupported
+  -- `&s[..end]` is `&s[0..end]`: `<RangeTo<usize> as SliceIndex<[T]>>::index`
+  -- is `(0..self.end).index(slice)` (`library/core/src/slice/index.rs`,
+  -- `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), which panics
+  -- when `end > len`.
+  | .sliceIndexRangeTo reqMut elem,
+      [(.ref inMut (.slice inElem), .slicePtr p len),
+       (.rangeTo (.int .isize false), .rangeTo endOff)] =>
+    match dstTy with
+    | .ref outMut (.slice outElem) =>
+      if !MirTy.beq elem inElem || !MirTy.beq elem outElem ||
+          !Mutability.beq reqMut outMut then
+        .fault .unsupported
+      else
+        execSliceSubsliceOutcome m reqMut inMut elem p len 0 endOff.toNat
+    | _ => .fault .unsupported
+  | .sliceIndexRangeTo reqMut elem,
+      [(.ref inMut (.array inElem len), .ptr p),
+       (.rangeTo (.int .isize false), .rangeTo endOff)] =>
+    match dstTy with
+    | .ref outMut (.slice outElem) =>
+      if !MirTy.beq elem inElem || !MirTy.beq elem outElem ||
+          !Mutability.beq reqMut outMut then
+        .fault .unsupported
+      else
+        execArraySubsliceOutcome m reqMut inMut elem len p 0 endOff.toNat
+    | _ => .fault .unsupported
   | .sliceSplitAt reqMut elem, args =>
     execSliceSplitAtCall m reqMut elem args dstTy
   | .optionUnwrap inner, [(.option inInner, .optionVal optV)] =>
@@ -1926,6 +1954,7 @@ noncomputable def execCoreContractOpOutcome (m : MemoryState) (op : CoreCallOp)
     else
       .ok (.scalar vSv) m
   | .sliceIndexRange _ _, _ | .sliceIndexRangeFrom _ _, _
+  | .sliceIndexRangeTo _ _, _
   | .optionUnwrap _, _ | .cmpClamp _ _, _ =>
     .fault .unsupported
   | _, _ =>

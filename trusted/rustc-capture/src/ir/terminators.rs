@@ -194,6 +194,12 @@ pub enum CoreCallOp {
         mutability: Mutability,
         elem: Ty,
     },
+    /// `<[T] as Index<RangeTo<usize>>>::index` and `IndexMut::index_mut`
+    /// (also on `[T; N]` receivers).
+    SliceIndexRangeTo {
+        mutability: Mutability,
+        elem: Ty,
+    },
     SliceIsEmpty {
         elem: Ty,
     },
@@ -1035,6 +1041,7 @@ impl Terminator {
                     | CoreCallOp::BoxNew { pointee } => 1 + pointee.ast_nodes(),
                     CoreCallOp::SliceIndexRange { elem, .. }
                     | CoreCallOp::SliceIndexRangeFrom { elem, .. }
+                    | CoreCallOp::SliceIndexRangeTo { elem, .. }
                     | CoreCallOp::SliceIsEmpty { elem }
                     | CoreCallOp::SliceSplitAt { elem, .. }
                     | CoreCallOp::SliceAsPtr { elem }

@@ -1757,3 +1757,17 @@ fixture_module = "CoreContractsRefutations"
 theorem_name = "refute_core_contract_ptr_write_bytes_guards"
 sanity_module = "CoreContractsSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "core_contract_slice_index_range_to_end"
+target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+target_module = "Trusted/MirSemantics/CoreContracts"
+description = "Index<RangeTo<usize>> on a slice yields the prefix [0, end)"
+anchor = '''
+        execSliceSubsliceOutcome m reqMut inMut elem p len 0 endOff.toNat'''
+replacement = '''
+        execSliceSubsliceOutcome m reqMut inMut elem p len 0 len.toNat'''
+fixture_module = "CoreContractsRefutations"
+theorem_name = "refute_core_contract_slice_index_range_to"
+sanity_module = "CoreContractsSanity"
+needs_wf_helper = false

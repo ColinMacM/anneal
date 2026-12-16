@@ -1299,6 +1299,20 @@ theorem refute_core_contract_ptr_write_bytes_guards :
           nextAllocId := 2 }) :=
   ⟨rfl, rfl, rfl, rfl⟩
 
+/-- Guard `core_contract_slice_index_range_to_end`: `Index<RangeTo<usize>>`
+returns the prefix `[0, end)` of the slice and panics when `end > len`. -/
+theorem refute_core_contract_slice_index_range_to :
+    let u8Ty : MirTy := .int .i8 false
+    let p : PtrVal := ⟨some 1, 0, .isize⟩
+    let call (endOff : UInt64) : CoreCallOutcome :=
+      execCoreContractOpOutcome sharedInit2Mem (.sliceIndexRangeTo .shared u8Ty)
+        [(.ref .shared (.slice u8Ty), .slicePtr p 2),
+         (.rangeTo (.int .isize false), .rangeTo endOff)]
+        (.ref .shared (.slice u8Ty))
+    call 1 = .ok (.slicePtr p 1) sharedInit2Mem ∧
+    call 3 = .panicked :=
+  ⟨rfl, rfl⟩
+
 /-- `Result<(), core::fmt::Error>` payload enum type for `fmtWriteStr`
 refutations. -/
 noncomputable def fmtResTy : MirTy :=

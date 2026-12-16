@@ -1463,6 +1463,7 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
   | .sliceLen, _ | .sliceGetUncheckedRangeTo, _ | .sliceGetUncheckedRangeFrom, _
   | .sliceGetUncheckedRange, _ | .sliceGetUncheckedIndex, _
   | .sliceIndexRange _ _, _ | .sliceIndexRangeFrom _ _, _
+  | .sliceIndexRangeTo _ _, _
   | .sliceIsEmpty _, _ | .sliceSplitAt _ _, _
   | .sliceAsPtr _, _ | .sliceAsMutPtr _, _
   | .refIntPartialEq _ _ _, _ | .refIntOrdCmp _ _, _
@@ -3165,7 +3166,8 @@ noncomputable def nonAtomicCoreOpAccessesTb (vtables : List VTableDesc)
   | .sliceGetUncheckedIndex, [(.ref inMut pt, argVal), _] =>
     .ok ([], sliceRetag inMut pt argVal tmeta.implicitWrites)
   | .sliceIndexRange reqMut elem, [(.ref _ (.slice _), argVal), _]
-  | .sliceIndexRangeFrom reqMut elem, [(.ref _ (.slice _), argVal), _] =>
+  | .sliceIndexRangeFrom reqMut elem, [(.ref _ (.slice _), argVal), _]
+  | .sliceIndexRangeTo reqMut elem, [(.ref _ (.slice _), argVal), _] =>
     .ok ([], sliceRetag reqMut (.slice elem) argVal tmeta.implicitWrites)
   | .sliceFromRawParts _, _ | .sliceFromRawPartsMut _, _
   | .cellNew _, _ | .cellIntoInner _, _ => .ok ([], [])
