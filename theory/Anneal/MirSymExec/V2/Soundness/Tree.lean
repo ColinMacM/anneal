@@ -999,7 +999,7 @@ theorem symExecTreeV2WithTrees_wpUntilOkV2 {p : Program} {body : Body}
                   | bool | unit | never | char | ordering | enum _ | tuple _
                   | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _
                   | box _ | rangeTo _ | rangeFrom _ | range _ | option _
-                  | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | adtEnum _ _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _
+                  | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | adtEnum _ _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _
                   | unsupported => cases hExec
             | assert cond expected msg target unwind =>
               rw [hTerm] at hExec; dsimp only at hExec

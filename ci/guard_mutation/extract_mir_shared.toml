@@ -331,3 +331,5 @@ pub fn selected(p: core::ptr::NonNull<[u8; 2]>) -> core::ptr::NonNull<[u8]> {
 }
 """
 expected_baseline_diagnostic = "only `NonNull::new_unchecked` and `NonNull::cast` may produce a NonNull"
+expected_fallback_diagnostic = "unsupported Unsize cast from NonNull"
+allow_downstream_fallback = true

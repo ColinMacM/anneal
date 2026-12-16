@@ -228,7 +228,7 @@ private theorem layoutOfPtrOrRangeV2_aligned {ty : MirTy} {lay : LayoutData}
     (h : layoutOfPtrOrRangeV2 ty = some lay) :
     Nat.mod lay.size (specAlignOf lay) = 0 := by
   cases ty with
-  | rawPtr _ pt | ref _ pt =>
+  | rawPtr _ pt | ref _ pt | nonNull pt =>
     unfold layoutOfPtrOrRangeV2 at h
     dsimp only at h
     cases hU : isUnsizedTy pt <;>
@@ -339,7 +339,7 @@ theorem layoutOfArrayV2_aligned :
     injection h with hEq; subst hEq; unfold specAlignOf; rfl
   | option inner =>
     cases inner with
-    | box pt =>
+    | box pt | nonNull pt =>
       unfold layoutOfArrayV2 at h
       cases hU : isUnsizedTy pt <;>
         (rw [hU] at h; injection h with hEq; subst hEq; unfold specAlignOf; rfl)
@@ -420,7 +420,7 @@ theorem layoutOfTyV2_aligned {ty : MirTy} {lay : LayoutData}
     | option inner =>
       dsimp only at h
       cases inner with
-      | box pt =>
+      | box pt | nonNull pt =>
         dsimp only at h
         cases hU : isUnsizedTy pt <;>
           (rw [hU] at h; injection h with hEq; subst hEq; unfold specAlignOf; rfl)

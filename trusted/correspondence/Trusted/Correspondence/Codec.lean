@@ -268,6 +268,8 @@ mutual
     -- `UnsafeCell`/`Atomic` are Profile v2 concurrent only, interned alone.
     | .unsafeCell inner => insertTy (.unsafeCell inner) acc
     | .atomic inner => insertTy (.atomic inner) acc
+    -- `NonNull<T>` is Profile v2 only, likewise interned alone.
+    | .nonNull pointee => insertTy (.nonNull pointee) acc
 
   /-- Intern a list of `MirTy` descriptors left-to-right. -/
   noncomputable def collectTyList (acc : List MirTy) : List MirTy → List MirTy

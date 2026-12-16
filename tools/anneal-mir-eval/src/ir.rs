@@ -322,6 +322,11 @@ pub enum Ty {
         mutability: Mutability,
         pointee: Box<Ty>,
     },
+    /// `core::ptr::NonNull<T>` (`Trusted.MirAst.MirTy.nonNull`); captured,
+    /// but not yet evaluated.
+    NonNull {
+        pointee: Box<Ty>,
+    },
     Slice {
         elem: Box<Ty>,
     },
@@ -462,6 +467,7 @@ impl Ty {
             | Self::Enum(_)
             | Self::OverflowPair(_)
             | Self::RawPtr { .. }
+            | Self::NonNull { .. }
             | Self::Slice { .. }
             | Self::Str
             | Self::Vec { .. }
@@ -501,6 +507,7 @@ impl Ty {
             | Self::OverflowPair(_)
             | Self::Ref { .. }
             | Self::RawPtr { .. }
+            | Self::NonNull { .. }
             | Self::Vec { .. }
             | Self::Box { .. }
             | Self::RecAdt { .. }
@@ -539,6 +546,7 @@ impl Ty {
             | Self::Enum(_)
             | Self::OverflowPair(_)
             | Self::RawPtr { .. }
+            | Self::NonNull { .. }
             | Self::Slice { .. }
             | Self::Str
             | Self::RecSelf { .. }
@@ -550,7 +558,7 @@ impl Ty {
     /// `Trusted.MirSemantics.tyHasRawPtrV2`.
     pub fn has_raw_ptr_v2(&self) -> bool {
         match self {
-            Self::RawPtr { .. } => true,
+            Self::RawPtr { .. } | Self::NonNull { .. } => true,
             Self::Array { elem, .. }
             | Self::Option { elem }
             | Self::RangeTo { elem }
@@ -1302,6 +1310,28 @@ pub enum CoreCallOp {
     },
     /// `core::ptr::NonNull::new_unchecked`; captured, but not yet evaluated.
     NonNullNewUnchecked {
+        pointee: Ty,
+    },
+    /// `core::ptr::NonNull::new`; captured, but not yet evaluated.
+    NonNullNew {
+        pointee: Ty,
+    },
+    /// `core::ptr::NonNull::{as_ref, as_mut}`; captured, but not yet
+    /// evaluated.
+    NonNullAsRef {
+        mutability: Mutability,
+        pointee: Ty,
+    },
+    /// `<core::ptr::NonNull<T> as PartialEq>::eq`; captured, but not yet
+    /// evaluated.
+    NonNullEq {
+        pointee: Ty,
+    },
+    /// `<*const T>::as_ref`, `<*mut T>::{as_ref, as_mut}`; captured, but not
+    /// yet evaluated.
+    PtrAsRef {
+        ptr_mutability: Mutability,
+        ref_mutability: Mutability,
         pointee: Ty,
     },
     UsizeUncheckedSub,

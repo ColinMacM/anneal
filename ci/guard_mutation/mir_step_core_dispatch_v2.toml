@@ -1036,3 +1036,34 @@ fixture_module = "StepCoreDispatchRefutations"
 theorem_name = "refute_step_v2_simd_core_call_guards"
 sanity_module = "StepCoreDispatchSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_non_null_new_null_is_none"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "NonNull::new maps a null pointer to None instead of Some"
+anchor = """
+        | .ok true => .ok (.optionVal none)
+        | .ok false => .ok (.optionVal (some argV))"""
+replacement = """
+        | .ok _ => .ok (.optionVal (some argV))"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_non_null_new_and_ptr_as_ref_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_ptr_as_ref_requires_valid_ref"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "<*const T>::as_ref / <*mut T>::{as_ref,as_mut} require a non-null pointer to be a valid reference before returning Some"
+anchor = """
+        match refValidInMem m refMut pointee (.ptr p) with
+        | .error k => .error k
+        | .ok () => .ok (.optionVal (some (.ptr p)))"""
+replacement = """
+        .ok (.optionVal (some (.ptr p)))"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_non_null_new_and_ptr_as_ref_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false

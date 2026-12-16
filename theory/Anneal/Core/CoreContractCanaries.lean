@@ -1655,10 +1655,10 @@ theorem canary_bytes_zeroed_size_of_val_str_and_cast :
       [(.rawPtr .mut .str, .slicePtr pStr 3)] (.rawPtr .mut canaryU8Ty) =
       .ok (.ptr pStr, mem) ∧
     execCoreCallWithMem mem (.nonNullNewUnchecked .str)
-      [(.rawPtr .mut .str, .slicePtr pStr 3)] (.rawPtr .mut .str) =
+      [(.rawPtr .mut .str, .slicePtr pStr 3)] (.nonNull .str) =
       .ok (.slicePtr pStr 3, mem) ∧
     execCoreCallWithMem mem (.nonNullNewUnchecked .str)
-      [(.rawPtr .mut .str, .slicePtr ⟨none, 0, .isize⟩ 3)] (.rawPtr .mut .str) =
+      [(.rawPtr .mut .str, .slicePtr ⟨none, 0, .isize⟩ 3)] (.nonNull .str) =
       .error .undefined ∧
     execCoreCallWithMem mem .sliceLen
       [(.rawPtr .mut u8SliceTy, .slicePtr ⟨none, 0, .isize⟩ 5)] canaryUsizeTy =
@@ -1673,6 +1673,115 @@ theorem canary_bytes_zeroed_size_of_val_str_and_cast :
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
     rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
     rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Canary: first-class `NonNull<T>` (`MirTy.nonNull`). `checkValV2` rejects a
+null `NonNull` and accepts a non-null one; `Option<NonNull<u32>>` has the
+8-byte null-pointer niche (`layoutOfTyV2`, `encodeValV2`, `decodeValV2`), and
+decoding null bytes at `NonNull<u32>` is `.undefined`. `NonNull::new`,
+`NonNull::new_unchecked`, `NonNull::add`, `NonNull::as_ptr`,
+`NonNull::cast`, `NonNull::as_ref`, `<NonNull<T> as PartialEq>::eq`,
+`<*const T>::as_ref`, and `<*mut T>::as_mut` follow their pinned `core`
+bodies, and ill-typed calls fail closed with `.unsupported`. -/
+theorem canary_non_null_first_class :
+    let nnU32 : MirTy := .nonNull canaryU32Ty
+    let dataAlloc : Allocation :=
+      { allocId := 2
+      , alignLog2 := 3
+      , mutability := .mut
+      , bytes := List.replicate 8 (.init 0 none)
+      , live := true }
+    -- An 8-byte slot holding a `NonNull<u32>` to offset 0 of allocation 2.
+    let slotAlloc : Allocation :=
+      { allocId := 3
+      , alignLog2 := 3
+      , mutability := .shared
+      , bytes := List.replicate 8 (.init 0 (some 2))
+      , live := true }
+    let mem : MemoryState :=
+      { allocations := [dataAlloc, slotAlloc], nextAllocId := 4 }
+    let pA : PtrVal := ⟨some 2, 0, .isize⟩
+    let pA4 : PtrVal := ⟨some 2, 4, .isize⟩
+    let pSlot : PtrVal := ⟨some 3, 0, .isize⟩
+    let pNull : PtrVal := ⟨none, 0, .isize⟩
+    let zeros : List AllocByte := List.replicate 8 (.init 0 none)
+    checkValV2 (.ptr pNull) nnU32 = false ∧
+    checkValV2 (.ptr pA) nnU32 = true ∧
+    layoutOfTyV2 (.option nnU32) = some ⟨8, 3⟩ ∧
+    encodeValV2 profileV2TargetEndian (.option nnU32) (.optionVal none) =
+      .ok zeros ∧
+    decodeValV2 profileV2TargetEndian (.option nnU32) zeros =
+      .ok (some (.optionVal none)) ∧
+    decodeValV2 profileV2TargetEndian nnU32 zeros = .error .undefined ∧
+    execCoreCallWithMem mem (.nonNullNew canaryU32Ty)
+      [(.rawPtr .mut canaryU32Ty, .ptr pA)] (.option nnU32) =
+      .ok (.optionVal (some (.ptr pA)), mem) ∧
+    execCoreCallWithMem mem (.nonNullNew canaryU32Ty)
+      [(.rawPtr .mut canaryU32Ty, .ptr pNull)] (.option nnU32) =
+      .ok (.optionVal none, mem) ∧
+    execCoreCallWithMem mem (.nonNullNew canaryU32Ty)
+      [(.rawPtr .mut canaryU32Ty, .ptr pA)] nnU32 = .error .unsupported ∧
+    execCoreCallWithMem mem (.nonNullNewUnchecked canaryU32Ty)
+      [(.rawPtr .mut canaryU32Ty, .ptr pA)] nnU32 = .ok (.ptr pA, mem) ∧
+    execCoreCallWithMem mem (.nonNullNewUnchecked canaryU32Ty)
+      [(.rawPtr .mut canaryU32Ty, .ptr pNull)] nnU32 = .error .undefined ∧
+    execCoreCallWithMem mem (.ptrAdd .mut canaryU32Ty)
+      [(nnU32, .ptr pA), (canaryUsizeTy, canaryUsizeVal 1)] nnU32 =
+      .ok (.ptr pA4, mem) ∧
+    execCoreCallWithMem mem (.ptrCast .mut) [(nnU32, .ptr pA)]
+      (.rawPtr .mut canaryU32Ty) = .ok (.ptr pA, mem) ∧
+    execCoreCallWithMem mem (.ptrCast .mut) [(nnU32, .ptr pA)]
+      (.nonNull canaryU8Ty) = .ok (.ptr pA, mem) ∧
+    execCoreCallWithMem mem (.ptrCast .mut) [(nnU32, .ptr pA)]
+      (.rawPtr .shared canaryU32Ty) = .error .unsupported ∧
+    execCoreCallWithMem mem (.nonNullAsRef .shared canaryU32Ty)
+      [(.ref .shared nnU32, .ptr pSlot)] (.ref .shared canaryU32Ty) =
+      .ok (.ptr pA, mem) ∧
+    execCoreCallWithMem mem (.nonNullEq canaryU32Ty)
+      [(.ref .shared nnU32, .ptr pSlot), (.ref .shared nnU32, .ptr pSlot)]
+      .bool = .ok (.bool true, mem) ∧
+    execCoreCallWithMem mem (.ptrAsRef .shared .shared canaryU32Ty)
+      [(.rawPtr .shared canaryU32Ty, .ptr pNull)]
+      (.option (.ref .shared canaryU32Ty)) = .ok (.optionVal none, mem) ∧
+    execCoreCallWithMem mem (.ptrAsRef .mut .mut canaryU32Ty)
+      [(.rawPtr .mut canaryU32Ty, .ptr pA)]
+      (.option (.ref .mut canaryU32Ty)) =
+      .ok (.optionVal (some (.ptr pA)), mem) ∧
+    execCoreCallWithMem mem (.ptrAsRef .shared .mut canaryU32Ty)
+      [(.rawPtr .shared canaryU32Ty, .ptr pA)]
+      (.option (.ref .mut canaryU32Ty)) = .error .unsupported := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- A null pointer is never a valid `NonNull<T>` value, for any pointee: the
+validity check behind `Option<NonNull<T>>`'s null niche. -/
+theorem checkValV2_nonNull_null (pt : MirTy) :
+    checkValV2 (.ptr ⟨none, 0, .isize⟩) (.nonNull pt) = false := by
+  cases pt <;> rfl
+
+/-- A wide null pointer is never a valid `NonNull<[T]>` value. -/
+theorem checkValV2_nonNull_slice_null (elem : MirTy) (len : UInt64) :
+    checkValV2 (.slicePtr ⟨none, 0, .isize⟩ len) (.nonNull (.slice elem)) =
+      false :=
+  rfl
+
+/-- A pointer with provenance is a valid thin `NonNull<T>` exactly when it is a
+valid thin raw-pointer value. -/
+theorem checkValV2_nonNull_prov (pt : MirTy) (aid : Nat) (off : UInt64) :
+    checkValV2 (.ptr ⟨some aid, off, .isize⟩) (.nonNull pt) =
+      (!MirTy.beq pt .fmtFormatter && !isUnsizedTy pt) := by
+  cases pt <;> rfl
+
+/-- `NonNull::new_unchecked` on a null thin pointer is undefined behavior, for
+every pointee and memory. -/
+theorem execCoreCallOp_nonNullNewUnchecked_null (m : MemoryState) (pt : MirTy)
+    (hSized : isUnsizedTy pt = false)
+    (hSup : isSupportedV2LocalTy (.nonNull pt) = true) :
+    execCoreCallOp m (.nonNullNewUnchecked pt)
+      [(.rawPtr .mut pt, .ptr ⟨none, 0, .isize⟩)] (.nonNull pt) =
+      .error .undefined := by
+  unfold execCoreCallOp
+  simp only [mirTy_beq_refl, hSup, hSized, Bool.not_true, Bool.or_false]
+  rfl
 
 /-- Canary: zero-sized `.struct_` and `.adtEnum` self-overlapping copies pass
 `checkAssignCopyHazardV2` while non-ZST `.struct_` self-overlapping copies

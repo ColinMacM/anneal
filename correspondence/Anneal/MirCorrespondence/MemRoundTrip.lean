@@ -568,6 +568,6 @@ theorem copyReturn_uninit_ub (rp : RefProg) (c : Choice) (retTy : MirTy)
   | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _ | rangeTo _
   | rangeFrom _ | range _ | option _ | unsupported | struct_ _ _
   | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _
-  | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => cases h_supp
+  | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => cases h_supp
 
 end Anneal.MirCorrespondence

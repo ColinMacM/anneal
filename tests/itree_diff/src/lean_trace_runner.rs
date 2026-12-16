@@ -2386,7 +2386,8 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .ptrReadUnaligned _ _ | .ptrWriteUnaligned _
               | .ptrCopyNonoverlapping _ _ | .ptrCopyFromNonoverlapping _
               | .ptrRead _ _ | .ptrWrite _ | .ptrCopy _ _ | .ptrCopyFrom _ | .ptrSwap _
-              | .nonNullNewUnchecked _
+              | .nonNullNewUnchecked _ | .nonNullNew _ | .nonNullAsRef _ _
+              | .nonNullEq _ | .ptrAsRef _ _ _
               | .sliceLen | .arrayEq _ _ | .memSizeOfVal _ | .memAlignOfVal _ | .strAsBytes
               | .vecWithCapacity _ | .vecLen | .vecPush | .vecResize | .vecExtendFromSlice
               | .vecIndex | .vecIndexMut | .vecDeref | .vecDerefMut | .vecReserve

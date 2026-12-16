@@ -520,7 +520,7 @@ theorem symCastIntToInt_sound {v res : SymVal} {castTy : MirTy}
       | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | rangeTo _ | rangeFrom _
       | unsupported | option _ | range _ | box _ | vec _ | struct_ _ _
       | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _
-      | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ =>
+      | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
         cases h
 
 /-- Symbolic local slot (uninitialized/initialized immediate or dead; indirect
@@ -554,7 +554,7 @@ theorem liveSymUninitSlot_eval (env : SymEnv) (ty : MirTy) :
   | rawPtr _ _ | slice _ | str | array _ _ | rangeTo _ | rangeFrom _
   | unsupported | option _ | range _ | box _ | vec _ | struct_ _ _
   | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _
-  | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+  | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
 
 /-- Symbolic single-frame MIR execution state (always at `defId = 0`, `mem =
 entryMemory`, `callerMem = ⟨[]⟩`). -/
@@ -1009,7 +1009,7 @@ theorem symRvalue_sound {tys : List MirTy} {ls ls' : List SymSlot}
                 | unsupported | option _ | range _ | box _ | vec _
                 | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
                 | nonZero _ _ | float _ | dynTrait _ | dynMetadata _
-                | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ =>
+                | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
                   rw [ht, hs] at h; cases h
 
 /-- Symbolic `evalStatement`. -/

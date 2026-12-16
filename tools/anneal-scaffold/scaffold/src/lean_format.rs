@@ -64,6 +64,7 @@ const WRAPPER_TYS: &[(&str, &str, &str)] = &[
     ("option", "elem", "option"),
     ("unsafe_cell", "inner", "unsafeCell"),
     ("atomic", "inner", "atomic"),
+    ("non_null", "pointee", "nonNull"),
 ];
 
 fn lookup(table: &[(&str, &'static str)], kind: &str) -> Option<&'static str> {

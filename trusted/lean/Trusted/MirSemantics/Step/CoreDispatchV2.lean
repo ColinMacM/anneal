@@ -237,6 +237,37 @@ noncomputable def nonNullPtrNullInMem (m : MemoryState) (p : PtrVal) :
         if Nat.ble p.offsetBytes.toNat a.bytes.length then .ok false
         else .error .unsupported
 
+/-- Address equality of two thin pointers, as Miri's `binary_ptr_op` compares
+raw pointers (`src/tools/miri/src/operator.rs:25-28`, `rust-lang/rust`
+`f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+
+> "Eq | Ne | Lt | Le | Gt | Ge => {
+>     assert_eq!(left.layout.backend_repr, right.layout.backend_repr); ...
+>     let size = this.pointer_size();
+>     // Just compare the bits. ScalarPairs are compared lexicographically."
+
+The model does not know the base address of an allocation, so the comparison
+is decided only where the model determines it: two provenance-free pointers
+are the integer addresses `offsetBytes`, and two pointers into the same data
+allocation share its base address, so in both cases the pointers are equal
+iff their offsets are. Every other pair fails closed with `.unsupported`:
+pointers into different allocations (which may be adjacent, zero-sized, or
+dead, and so may share an address), a provenance-free pointer compared with
+one that has provenance, and pointers with the reserved symbolic provenance
+`some 0`, whose offset is not an address. -/
+noncomputable def ptrAddrEqV2 (p q : PtrVal) : Except FaultKind Bool :=
+  if !IntWidth.beq p.width .isize || !IntWidth.beq q.width .isize then
+    .error .unsupported
+  else
+    match p.allocId, q.allocId with
+    | none, none => .ok (Nat.beq p.offsetBytes.toNat q.offsetBytes.toNat)
+    | some a, some b =>
+      if Nat.beq a 0 || !Nat.beq a b then
+        .error .unsupported
+      else
+        .ok (Nat.beq p.offsetBytes.toNat q.offsetBytes.toNat)
+    | _, _ => .error .unsupported
+
 /-- Whether `.struct_ lay fs` is a single-field transparent wrapper around
 `inner` (`fieldOffsets = [0]`, `fs = [inner]`, and its size and alignment agree
 with `layoutOfTyV2 inner`), matching `core::mem::ManuallyDrop<T>`
@@ -477,14 +508,44 @@ signature, and any mismatch is `.unsupported`.
   > "pub const fn cast<U>(self) -> *const U { self as _ }"
   > "pub const fn cast<U>(self) -> *mut U { self as _ }"
 
-  On the `*mut T` model of `NonNull<T>`, `.ptrCast .mut` is also
-  `NonNull::<T>::cast::<U>` and `NonNull::<T>::as_ptr`
-  (`library/core/src/ptr/non_null.rs:398-404,499-502`, same pin):
+  On a `MirTy.nonNull` argument, `.ptrCast .mut` is also
+  `NonNull::<T>::as_ptr(self) -> *mut T` (destination `.rawPtr .mut T`, the
+  same thin or wide pointer) and `NonNull::<T>::cast::<U>(self) -> NonNull<U>`
+  (destination `.nonNull U` for a sized `U`, dropping any slice or `str`
+  metadata) (`library/core/src/ptr/non_null.rs:398-404,499-502`, same pin):
 
   > "unsafe { mem::transmute::<Self, *mut T>(self) }"
   > "unsafe { transmute(self.as_ptr() as *mut U) }"
+
+  Both keep the (non-null) address and provenance.
+- `.ptrAdd .mut` on a `MirTy.nonNull` argument is
+  `NonNull::<T>::add(self, count: usize) -> NonNull<T>`
+  (`library/core/src/ptr/non_null.rs:648-657`, same pin), `ptrAddInMem` on
+  the wrapped pointer:
+
+  > "// SAFETY: the caller must uphold the safety contract for `offset`.
+  > // Additionally safety contract of `offset` guarantees that the resulting
+  > pointer is
+  > // pointing to an allocation, there can't be an allocation at null, thus
+  > it's safe to
+  > // construct `NonNull`.
+  > unsafe { transmute(intrinsics::offset(self.as_ptr(), count)) }"
+
+  (Comment lines rewrapped here.) A result that is not a valid `NonNull`
+  fails closed with `.unsupported`; `ptrAddInMem` never produces one from a
+  valid `NonNull`.
+- `.ptrSliceFromRawParts .mut` on a `MirTy.nonNull` data argument is
+  `NonNull::<[T]>::slice_from_raw_parts(data: NonNull<T>, len: usize)`
+  (`library/core/src/ptr/non_null.rs:1445-1448`, same pin), which attaches
+  `len` to `data`'s non-null address and provenance:
+
+  > "unsafe {
+  >     Self::new_unchecked(super::slice_from_raw_parts_mut(data.as_ptr(), len))
+  > }"
+
+  (Rewrapped here.)
 - `.nonNullNewUnchecked`: `NonNull::<T>::new_unchecked(ptr: *mut T)` returns
-  `ptr` unchanged as the `*mut T` model of `NonNull<T>` when `ptr` is
+  `ptr` unchanged as a `NonNull<T>` (`MirTy.nonNull`) when `ptr` is
   non-null, and faults with `.undefined` when it is null, deciding nullness of
   the (data) pointer as `.ptrIsNull` does (`nonNullPtrNullInMem`, failing
   closed with `.unsupported` when that is unknown;
@@ -501,6 +562,58 @@ signature, and any mismatch is `.unsupported`.
 
   A failed check either aborts (`panic_nounwind`, when UB checks are enabled)
   or produces an invalid `NonNull`; both fault here.
+- `.nonNullNew`: `NonNull::<T>::new(ptr: *mut T) -> Option<NonNull<T>>`
+  (`library/core/src/ptr/non_null.rs:266-273`, same pin):
+
+  > "pub const fn new(ptr: *mut T) -> Option<Self> {
+  >     if !ptr.is_null() {
+  >         // SAFETY: The pointer is already checked and is not null
+  >         Some(unsafe { Self::new_unchecked(ptr) })
+  >     } else {
+  >         None
+  >     }
+  > }"
+
+  Nullness of the (data) pointer is decided as `.ptrIsNull` decides it
+  (`nonNullPtrNullInMem`, failing closed with `.unsupported` when unknown):
+  a null `ptr` yields `None` and any other `ptr` yields `Some` of it.
+- `.nonNullAsRef`: `NonNull::<T>::as_ref(&self) -> &T` (`.shared`) and
+  `NonNull::<T>::as_mut(&mut self) -> &mut T` (`.mut`)
+  (`library/core/src/ptr/non_null.rs:437-442,475-479`, same pin):
+
+  > "unsafe { &*self.as_ptr().cast_const() }"
+  > "unsafe { &mut *self.as_ptr() }"
+
+  The receiver is a reference to the `NonNull`, which is loaded through it
+  (`loadNonNullRefV2`); the loaded pointer must then be a valid `&T` or
+  `&mut T` (`refValidInMem`), which is what the callee's safety contract
+  requires ("the caller must guarantee that `self` meets all the
+  requirements for a reference"). Under Tree Borrows (`execCoreCallTb`), the
+  result is a reborrow of the pointer's stored tag.
+- `.nonNullEq`: `<NonNull<T> as PartialEq>::eq(&self, other: &Self)`
+  (`library/core/src/ptr/non_null.rs:1713-1715`, same pin):
+
+  > "fn eq(&self, other: &Self) -> bool {
+  >     self.as_ptr() == other.as_ptr()
+  > }"
+
+  Both receivers are loaded (`loadNonNullRefV2`) and the thin pointers are
+  compared by address (`ptrAddrEqV2`, which fails closed with `.unsupported`
+  when the model does not determine the comparison). Wide `NonNull<[T]>` and
+  `NonNull<str>` comparisons are `.unsupported`.
+- `.ptrAsRef`: `<*const T>::as_ref(self) -> Option<&T>`,
+  `<*mut T>::as_ref(self) -> Option<&T>`, and
+  `<*mut T>::as_mut(self) -> Option<&mut T>` for a sized `T`
+  (`library/core/src/ptr/const_ptr.rs:266-270`,
+  `library/core/src/ptr/mut_ptr.rs:262-266,583-587`, same pin):
+
+  > "if self.is_null() { None } else { unsafe { Some(&*self) } }"
+  > "if self.is_null() { None } else { unsafe { Some(&mut *self) } }"
+
+  A null pointer (`nonNullPtrNullInMem`) yields `None`; any other pointer
+  must be a valid `&T` or `&mut T` (`refValidInMem`) and yields `Some` of
+  it. Under Tree Borrows (`execCoreCallTb`), the reference is a reborrow of
+  the raw pointer's tag.
 A failed `core` precondition faults with `.undefined` instead of panicking,
 so no call unwinds (see `UnwindAction`). -/
 noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
@@ -642,6 +755,22 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
         match ptrAddInMem m lay.size p countSv.bits.toNat with
         | .error k => .error k
         | .ok p' => .ok (.ptr p')
+  | .ptrAdd .mut pointee,
+      [(.nonNull argPt, .ptr p), (.int .isize false, .scalar countSv)] =>
+    if !MirTy.beq pointee argPt || !MirTy.beq dstTy (.nonNull pointee) ||
+        isUnsizedTy pointee || !isSupportedV2LocalTy (.nonNull pointee) then
+      .error .unsupported
+    else
+      match layoutOfTyV2 pointee with
+      | none => .error .unsupported
+      | some lay =>
+        match ptrAddInMem m lay.size p countSv.bits.toNat with
+        | .error k => .error k
+        | .ok p' =>
+          if !checkValV2 (.ptr p') (.nonNull pointee) then
+            .error .unsupported
+          else
+            .ok (.ptr p')
   | .ptrOffset reqMut pointee, args =>
     execPtrElemArith reqMut pointee true args dstTy (ptrOffsetInMem m)
   | .ptrSub reqMut pointee, args =>
@@ -718,6 +847,17 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
         isUnsizedTy elem || !isSizedNoRefV2Ty elem ||
         !IntWidth.beq p.width .isize ||
         !IntWidth.beq lenSv.width .isize || lenSv.signed || !lenSv.wf then
+      .error .unsupported
+    else
+      .ok (.slicePtr p (UInt64.ofNat lenSv.bits.toNat))
+  | .ptrSliceFromRawParts .mut elem,
+      [(.nonNull argPt, .ptr p), (.int .isize false, .scalar lenSv)] =>
+    if !MirTy.beq elem argPt ||
+        !MirTy.beq dstTy (.nonNull (.slice elem)) ||
+        isUnsizedTy elem || !isSizedNoRefV2Ty elem ||
+        !IntWidth.beq p.width .isize ||
+        !IntWidth.beq lenSv.width .isize || lenSv.signed || !lenSv.wf ||
+        !ptrValNonNullV2 p then
       .error .unsupported
     else
       .ok (.slicePtr p (UInt64.ofNat lenSv.bits.toNat))
@@ -1021,9 +1161,36 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
           if isUnsizedTy argPt || isUnsizedTy dstPt then .error .unsupported else .ok (.ptr p)
         | _, _, _ => .error .unsupported
     | _ => .error .unsupported
+  | .ptrCast .mut, [(.nonNull argPt, argVal)] =>
+    match dstTy with
+    -- `NonNull::<T>::as_ptr`: the same thin or wide pointer.
+    | .rawPtr .mut dstPt =>
+      if !MirTy.beq argPt dstPt then
+        .error .unsupported
+      else
+        match argPt, argVal with
+        | .slice elem, .slicePtr p len =>
+          if isUnsizedTy elem then .error .unsupported else .ok (.slicePtr p len)
+        | .str, .slicePtr p len => .ok (.slicePtr p len)
+        | _, .ptr p =>
+          if isUnsizedTy argPt then .error .unsupported else .ok (.ptr p)
+        | _, _ => .error .unsupported
+    -- `NonNull::<T>::cast::<U>` for a sized `U`: the (data) pointer.
+    | .nonNull dstPt =>
+      if isUnsizedTy dstPt then
+        .error .unsupported
+      else
+        match argPt, argVal with
+        | .slice elem, .slicePtr p _ =>
+          if isUnsizedTy elem then .error .unsupported else .ok (.ptr p)
+        | .str, .slicePtr p _ => .ok (.ptr p)
+        | _, .ptr p =>
+          if isUnsizedTy argPt then .error .unsupported else .ok (.ptr p)
+        | _, _ => .error .unsupported
+    | _ => .error .unsupported
   | .nonNullNewUnchecked pointee, [(.rawPtr .mut argPt, argV)] =>
-    if !MirTy.beq pointee argPt || !MirTy.beq dstTy (.rawPtr .mut pointee) ||
-        !isSupportedV2LocalTy (.rawPtr .mut pointee) then
+    if !MirTy.beq pointee argPt || !MirTy.beq dstTy (.nonNull pointee) ||
+        !isSupportedV2LocalTy (.nonNull pointee) then
       .error .unsupported
     else
       let dataPtr? : Option PtrVal :=
@@ -1039,6 +1206,68 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
         | .error k => .error k
         | .ok true => .error .undefined
         | .ok false => .ok argV
+  | .nonNullNew pointee, [(.rawPtr .mut argPt, argV)] =>
+    if !MirTy.beq pointee argPt ||
+        !MirTy.beq dstTy (.option (.nonNull pointee)) ||
+        !isSupportedV2LocalTy (.nonNull pointee) then
+      .error .unsupported
+    else
+      let dataPtr? : Option PtrVal :=
+        match isUnsizedTy pointee, pointee, argV with
+        | false, _, .ptr p => some p
+        | true, .slice _, .slicePtr p _ => some p
+        | true, .str, .slicePtr p _ => some p
+        | _, _, _ => none
+      match dataPtr? with
+      | none => .error .unsupported
+      | some p =>
+        match nonNullPtrNullInMem m p with
+        | .error k => .error k
+        | .ok true => .ok (.optionVal none)
+        | .ok false => .ok (.optionVal (some argV))
+  | .nonNullAsRef reqMut pointee, [(.ref argMut (.nonNull argPt), .ptr q)] =>
+    if !Mutability.beq reqMut argMut || !MirTy.beq pointee argPt ||
+        !MirTy.beq dstTy (.ref reqMut pointee) ||
+        !isSupportedV2LocalTy (.ref reqMut pointee) then
+      .error .unsupported
+    else
+      match loadNonNullRefV2 m reqMut pointee q with
+      | .error k => .error k
+      | .ok v =>
+        match refValidInMem m reqMut pointee v with
+        | .error k => .error k
+        | .ok () => .ok v
+  | .nonNullEq pointee,
+      [(.ref .shared (.nonNull lPt), .ptr ql),
+       (.ref .shared (.nonNull rPt), .ptr qr)] =>
+    if !MirTy.beq pointee lPt || !MirTy.beq pointee rPt ||
+        !MirTy.beq dstTy .bool || isUnsizedTy pointee then
+      .error .unsupported
+    else
+      match loadNonNullRefV2 m .shared pointee ql,
+          loadNonNullRefV2 m .shared pointee qr with
+      | .error k, _ => .error k
+      | _, .error k => .error k
+      | .ok (.ptr pl), .ok (.ptr pr) =>
+        match ptrAddrEqV2 pl pr with
+        | .error k => .error k
+        | .ok b => .ok (.bool b)
+      | .ok _, .ok _ => .error .unsupported
+  | .ptrAsRef ptrMut refMut pointee, [(.rawPtr argMut argPt, .ptr p)] =>
+    if !Mutability.beq ptrMut argMut || !MirTy.beq pointee argPt ||
+        (Mutability.beq ptrMut .shared && Mutability.beq refMut .mut) ||
+        !MirTy.beq dstTy (.option (.ref refMut pointee)) ||
+        isUnsizedTy pointee ||
+        !isSupportedV2LocalTy (.option (.ref refMut pointee)) then
+      .error .unsupported
+    else
+      match nonNullPtrNullInMem m p with
+      | .error k => .error k
+      | .ok true => .ok (.optionVal none)
+      | .ok false =>
+        match refValidInMem m refMut pointee (.ptr p) with
+        | .error k => .error k
+        | .ok () => .ok (.optionVal (some (.ptr p)))
   -- `core::mem::ManuallyDrop::<T>::new(value: T) -> ManuallyDrop<T>`
   -- (`library/core/src/mem/manually_drop.rs:182-184`, `rust-lang/rust`
   -- `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
@@ -1159,6 +1388,10 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .strAsBytes
   | .ptrCast _
   | .nonNullNewUnchecked _
+  | .nonNullNew _
+  | .nonNullAsRef _ _
+  | .nonNullEq _
+  | .ptrAsRef _ _ _
   | .ptrIsNull _ _
   | .ptrIsAligned _ _
   | .ptrReadUnaligned _ _
@@ -1814,6 +2047,65 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
         match tbCellWriteVal st2 inner p selfTag lay newVal tVal with
         | .error k => (.fault k, .none, st2)
         | .ok st3 => (.ok oldVal st3.mem, oldTv, st3)
+  -- `NonNull::new` returns its argument pointer, with its tag, under `Some`.
+  | .nonNullNew _, _, t0 :: _ =>
+    match execCoreCallOpWithVTablesOutcome vtables st.mem op args dstTy with
+    | .fault k => (.fault k, .none, st)
+    | .panicked => (.panicked, .none, st)
+    | .ok resVal mem2 =>
+      let resTag : TbTagVal :=
+        match resVal with
+        | .optionVal (Option.some _) => .some t0
+        | _ => .none
+      (.ok resVal mem2, resTag, { st with mem := mem2 })
+  -- `NonNull::{as_ref, as_mut}`: the receiver `&NonNull<T>` / `&mut NonNull<T>`
+  -- is retagged for the call (a transient `FnEntry` frame, as for the slice
+  -- calls), the pointer and its stored tag are read through it, and the
+  -- returned reference is a reborrow of that stored tag.
+  | .nonNullAsRef reqMut pointee,
+      [(.ref argMut (.nonNull argPt), .ptr q)], t0 :: _ =>
+    if !Mutability.beq reqMut argMut || !MirTy.beq pointee argPt then
+      (.fault .unsupported, .none, st)
+    else
+      runSlice reqMut argMut (.nonNull pointee) (.ptr q) t0 fun st1 selfTag =>
+        match layoutOfTyV2 (.nonNull pointee) with
+        | Option.none => (.fault .unsupported, .none, st1)
+        | Option.some nnLay =>
+          match tbCellReadVal st1 (.nonNull pointee) q selfTag
+              { id := 0, size := nnLay.size, alignLog2 := nnLay.alignLog2,
+                fieldOffsets := [] } with
+          | .error k => (.fault k, .none, st1)
+          | .ok (_, ptrTv, st2) =>
+            match execCoreCallOp st2.mem op args dstTy with
+            | .error k => (.fault k, .none, st2)
+            | .ok resV => reborrowRes st2 resV st2.mem ptrTv
+  -- `<NonNull<T> as PartialEq>::eq`: each receiver's pointer slot is read
+  -- through that receiver's tag (the read access of its shared `FnEntry`
+  -- retag), and the result carries no tag.
+  | .nonNullEq pointee,
+      [(.ref .shared (.nonNull _), .ptr ql),
+       (.ref .shared (.nonNull _), .ptr qr)], t0 :: t1 :: _ =>
+    match layoutOfTyV2 (.nonNull pointee) with
+    | Option.none => (.fault .unsupported, .none, st)
+    | Option.some nnLay =>
+      let nnSlot : StructLayout :=
+        { id := 0, size := nnLay.size, alignLog2 := nnLay.alignLog2,
+          fieldOffsets := [] }
+      match tbCellReadVal st (.nonNull pointee) ql t0 nnSlot with
+      | .error k => (.fault k, .none, st)
+      | .ok (_, _, st1) =>
+        match tbCellReadVal st1 (.nonNull pointee) qr t1 nnSlot with
+        | .error k => (.fault k, .none, st1)
+        | .ok (_, _, st2) =>
+          match execCoreCallOp st2.mem op args dstTy with
+          | .error k => (.fault k, .none, st2)
+          | .ok resV => (.ok resV st2.mem, .none, st2)
+  -- `<*const T>::as_ref`, `<*mut T>::as_ref`, `<*mut T>::as_mut`: a non-null
+  -- pointer is reborrowed from the raw pointer's tag under `Some`.
+  | .ptrAsRef _ _ _, [(.rawPtr _ _, .ptr _)], t0 :: _ =>
+    match execCoreCallOp st.mem op args dstTy with
+    | .error k => (.fault k, .none, st)
+    | .ok resV => reborrowRes st resV st.mem (.some t0)
   | .ptrAdd _ _, _, t0 :: _
   | .ptrOffset _ _, _, t0 :: _
   | .ptrSub _ _, _, t0 :: _

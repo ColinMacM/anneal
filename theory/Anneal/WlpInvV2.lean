@@ -3545,13 +3545,13 @@ theorem evalRvalueV2_discriminant_proj {bl : List MirTy}
               | ref _ _ | rawPtr _ _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
               | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _ | recSelf _
               | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _
-              | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | unsupported =>
+              | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
                 exact Function.comp False.elim eq_error_not_ok
             | bool | int _ _ | unit | never | char | str | tuple _ | ref _ _
             | rawPtr _ _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
             | rangeFrom _ | range _ | struct_ _ _ | recSelf _ | nonZero _ _ | float _
             | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _
-            | union_ _ _ | unsafeCell _ | atomic _ | unsupported =>
+            | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
               exact Function.comp False.elim eq_error_not_ok
           | none =>
             dsimp only
@@ -3574,13 +3574,13 @@ theorem evalRvalueV2_discriminant_proj {bl : List MirTy}
                   | ref _ _ | rawPtr _ _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
                   | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _ | recSelf _
                   | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _
-                  | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | unsupported =>
+                  | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
                     exact Function.comp False.elim eq_error_not_ok
                 | bool | int _ _ | unit | never | char | str | tuple _ | ref _ _
                 | rawPtr _ _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
                 | rangeFrom _ | range _ | struct_ _ _ | recSelf _ | nonZero _ _ | float _
                 | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _
-                | union_ _ _ | unsafeCell _ | atomic _ | unsupported =>
+                | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
                   exact Function.comp False.elim eq_error_not_ok
 
 /-! ## Projected Copies -/

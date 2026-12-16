@@ -3317,7 +3317,10 @@ pub fn id_generic<T>(x: T) -> T {
         let mono_env = TypingEnv::fully_monomorphized();
 
         // 1. Nested `NonNull<u8>` in a generic tuple `(NonNull<u8>, *const T)`
-        //    must fail closed in both family and concrete extraction.
+        //    fails closed in family extraction, which keeps `NonNull`
+        //    top-level-only, while concrete extraction admits the tuple
+        //    (`MirTy.nonNull` is first-class wherever a raw pointer is), so
+        //    family capture is the stricter of the two.
         let tup_fn = find_local_fn(tcx, "tup_nn");
         let tup_fam_err = lower_family(tcx, tup_fn)
             .expect_err("tup_nn nested NonNull tuple must fail closed in lower_family");
@@ -3333,11 +3336,12 @@ pub fn id_generic<T>(x: T) -> T {
         )
         .unwrap()
         .unwrap();
-        let tup_conc_err = extract_concrete_body(tcx, tup_inst, &|_| None)
-            .expect_err("tup_nn::<u8> must fail closed in extract_concrete_body");
+        let tup_conc = extract_concrete_body(tcx, tup_inst, &|_| None)
+            .expect("tup_nn::<u8> concrete extraction admits a NonNull tuple field");
+        let tup_dbg = format!("{tup_conc:?}");
         assert!(
-            tup_conc_err.contains("NonNull"),
-            "unexpected tup_nn concrete error: {tup_conc_err}"
+            tup_dbg.contains("Tuple { fields: [NonNull { pointee: Int("),
+            "tup_nn::<u8> must hold a (NonNull<u8>, *const u8) local: {tup_dbg}"
         );
 
         // 2. Unsizing cast targeting `NonNull<[u8]>` in a generic body must
@@ -3404,8 +3408,9 @@ pub fn id_generic<T>(x: T) -> T {
         );
 
         // 4. Instantiating a generic struct's nested type parameter with
-        //    `NonNull<u8>` must fail closed in both `extract_closed_gen_args`
-        //    and `extract_concrete_body`.
+        //    `NonNull<u8>` fails closed in `extract_closed_gen_args`, which
+        //    keeps `NonNull` top-level-only, while `extract_concrete_body`
+        //    admits `NonNull` as a struct field.
         let pass_fn = find_local_fn(tcx, "pass_nn_top_level");
         let non_null_u8 = tcx
             .instantiate_bound_regions_with_erased(
@@ -3432,11 +3437,12 @@ pub fn id_generic<T>(x: T) -> T {
             wrap_ga_err.contains("NonNull"),
             "unexpected unwrap_wrap::<NonNull<u8>> gen_args error: {wrap_ga_err}"
         );
-        let wrap_conc_err = extract_concrete_body(tcx, wrap_inst, &|_| None)
-            .expect_err("unwrap_wrap::<NonNull<u8>> must fail closed in extract_concrete_body");
+        let wrap_conc = extract_concrete_body(tcx, wrap_inst, &|_| None)
+            .expect("unwrap_wrap::<NonNull<u8>> concrete extraction admits a NonNull field");
+        let wrap_dbg = format!("{wrap_conc:?}");
         assert!(
-            wrap_conc_err.contains("NonNull"),
-            "unexpected unwrap_wrap::<NonNull<u8>> concrete error: {wrap_conc_err}"
+            wrap_dbg.contains("fields: [NonNull { pointee: Int("),
+            "unwrap_wrap::<NonNull<u8>> must hold a Wrap<NonNull<u8>> local: {wrap_dbg}"
         );
 
         // 5. Positive controls: top-level `NonNull<u8>` locals/args/returns

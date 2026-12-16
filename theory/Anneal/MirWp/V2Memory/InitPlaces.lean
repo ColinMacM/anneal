@@ -224,7 +224,7 @@ mutual
       exact recOwnedWalkV2_allocations_eq hEq isMut hr self vis inner v
     | _, _, .bool, _ | _, _, .int _ _, _ | _, _, .nonZero _ _, _ | _, _, .float _, _ | _, _, .simd _ _ _, _ | _, _, .fnDef _, _ | _, _, .fnPtr _, _ | _, _, .union_ _ _, _ | _, _, .unit, _ | _, _, .never, _
     | _, _, .char, _ | _, _, .ordering, _ | _, _, .enum _, _
-    | _, _, .rawPtr _ _, _ | _, _, .slice _, _ | _, _, .rangeTo _, _
+    | _, _, .rawPtr _ _, _ | _, _, .nonNull _, _ | _, _, .slice _, _ | _, _, .rangeTo _, _
     | _, _, .rangeFrom _, _ | _, _, .range _, _ | _, _, .unsupported, _
     | _, _, .ref _ _, _ | _, _, .recSelf _, _
     | _, _, .dynTrait _, _ | _, _, .dynMetadata _, _
@@ -410,7 +410,7 @@ mutual
         exact refPointeeBytesValidV2_allocations_eq hEq isMut vis defn bs
     | .bool, bs | .int _ _, bs | .unit, bs | .never, bs
     | .char, bs | .ordering, bs | .enum _, bs | .tuple _, bs
-    | .ref _ _, bs | .rawPtr _ _, bs | .slice _, bs | .str, bs
+    | .ref _ _, bs | .rawPtr _ _, bs | .nonNull _, bs | .slice _, bs | .str, bs
     | .vec _, bs | .box _, bs | .rangeTo _, bs | .rangeFrom _, bs
     | .range _, bs | .option _, bs | .union_ _ _, bs
     | .recSelf _, bs | .adtEnum _ _, bs | .nonZero _ _, bs
@@ -1033,7 +1033,7 @@ private theorem refsValidInMem_unsafeCell_eq
       | enum _ | rawPtr _ _ | slice _ | str | rangeTo _
       | rangeFrom _ | range _ | union_ _ _ | recSelf _ | nonZero _ _ | float _
       | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _
-      | fnDef _ | fnPtr _ | unsafeCell _ | atomic _ | unsupported =>
+      | fnDef _ | fnPtr _ | unsafeCell _ | atomic _ | nonNull _ | unsupported =>
         exact hBothTrue _
           (fun _ _ h => by cases h) (fun _ _ h => by cases h)
           (fun _ _ h => by cases h) (fun _ _ h => by cases h)
@@ -1050,7 +1050,7 @@ private theorem refsValidInMem_unsafeCell_eq
     | adtVal _ p => cases p <;> rfl
     | _ => rfl
   | .bool, v | .int _ _, v | .unit, v | .never, v | .char, v | .ordering, v
-  | .enum _, v | .tuple _, v | .ref _ _, v | .rawPtr _ _, v | .slice _, v
+  | .enum _, v | .tuple _, v | .ref _ _, v | .rawPtr _ _, v | .nonNull _, v | .slice _, v
   | .str, v | .array _ _, v | .vec _, v | .box _, v | .rangeTo _, v
   | .rangeFrom _, v | .range _, v | .struct_ _ _, v | .union_ _ _, v
   | .recAdt _ _, v | .recSelf _, v | .nonZero _ _, v | .float _, v
@@ -1125,7 +1125,7 @@ mutual
     | .recAdt id defn, v => by
       cases v <;> (dsimp only [refsValidInMem]; rw [ownedValidInMem_allocations_eq hEq])
     | .bool, v | .int _ _, v | .nonZero _ _, v | .float _, v | .simd _ _ _, v | .unit, v | .never, v | .char, v | .str, v | .fnDef _, v | .fnPtr _, v | .union_ _ _, v
-    | .ordering, v | .enum _, v | .rawPtr _ _, v | .slice _, v
+    | .ordering, v | .enum _, v | .rawPtr _ _, v | .nonNull _, v | .slice _, v
     | .rangeTo _, v | .rangeFrom _, v | .range _, v | .recSelf _, v
     | .dynTrait _, v | .dynMetadata _, v | .fmtFormatter, v
     | .atomic _, v | .unsupported, v => by
@@ -1472,7 +1472,7 @@ mutual
       | _ => rfl
     | _, _, _, .bool, _ | _, _, _, .int _ _, _ | _, _, _, .nonZero _ _, _ | _, _, _, .float _, _ | _, _, _, .simd _ _ _, _ | _, _, _, .fnDef _, _ | _, _, _, .fnPtr _, _ | _, _, _, .union_ _ _, _ | _, _, _, .unsafeCell _, _ | _, _, _, .atomic _, _ | _, _, _, .unit, _
     | _, _, _, .never, _ | _, _, _, .char, _ | _, _, _, .ordering, _
-    | _, _, _, .enum _, _ | _, _, _, .rawPtr _ _, _ | _, _, _, .slice _, _
+    | _, _, _, .enum _, _ | _, _, _, .rawPtr _ _, _ | _, _, _, .nonNull _, _ | _, _, _, .slice _, _
     | _, _, _, .rangeTo _, _ | _, _, _, .rangeFrom _, _ | _, _, _, .range _, _
     | _, _, _, .unsupported, _ | _, _, _, .recSelf _, _
     | _, _, _, .dynTrait _, _ | _, _, _, .dynMetadata _, _
@@ -1710,7 +1710,7 @@ private theorem refsValidInMemWithVTables_unsafeCell_eq
   | .range _, v | .struct_ _ _, v | .union_ _ _, v | .recAdt _ _, v
   | .recSelf _, v | .nonZero _ _, v | .float _, v | .dynTrait _, v
   | .dynMetadata _, v | .fmtFormatter, v | .simd _ _ _, v | .fnDef _, v
-  | .fnPtr _, v | .atomic _, v | .unsupported, v => by
+  | .fnPtr _, v | .atomic _, v | .nonNull _, v | .unsupported, v => by
     cases v <;> rfl
 
 private theorem refsValidInMemWithVTables_nonRec_core {m1 m2 : MemoryState}

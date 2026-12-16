@@ -670,7 +670,7 @@ theorem evalRefConstLit_eq (ty : MirTy) (lit : ConstLit) :
   | unit | never | tuple _ | ref _ _ | rawPtr _ _ | slice _ | str | vec _ | box _
   | array _ _ | rangeTo _ | rangeFrom _ | range _ | option _ | unsupported
   | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _
-  | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ =>
+  | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
     cases lit <;> rfl
   | char =>
     cases lit with
@@ -887,7 +887,7 @@ theorem checkRefVal_eq (v : Val) (ty : MirTy) :
       cases ty with
       | bool | unit | never | char | ordering | enum _ | tuple _ | ref _ _
       | rawPtr _ _ | slice _ | vec _ | box _ | str | array _ _ | rangeTo _
-      | adtEnum _ _ | nonZero _ _ | float _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _
+      | adtEnum _ _ | nonZero _ _ | float _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _
       | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _ | recSelf _
       | dynTrait _ | dynMetadata _ | unsupported =>
         dsimp only [checkRefVal, checkVal, Val.ty?]

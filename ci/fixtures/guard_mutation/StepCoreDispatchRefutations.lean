@@ -385,19 +385,55 @@ theorem refute_step_v2_non_null_new_unchecked_guards :
               bytes := [.init 1, .init 2, .init 3, .init 4], live := true } ],
         nextAllocId := 2 }
     execCoreCallOp mem (.nonNullNewUnchecked u8Ty)
-      [(.rawPtr .mut u8Ty, .ptr ⟨none, 0, .isize⟩)] (.rawPtr .mut u8Ty) =
+      [(.rawPtr .mut u8Ty, .ptr ⟨none, 0, .isize⟩)] (.nonNull u8Ty) =
       .error .undefined ∧
     execCoreCallOp mem (.nonNullNewUnchecked (.slice u8Ty))
       [(.rawPtr .mut (.slice u8Ty), .slicePtr ⟨none, 0, .isize⟩ 3)]
-      (.rawPtr .mut (.slice u8Ty)) =
+      (.nonNull (.slice u8Ty)) =
       .error .undefined ∧
     execCoreCallOp mem (.nonNullNewUnchecked u8Ty)
-      [(.rawPtr .mut u8Ty, .ptr ⟨some 1, 5, .isize⟩)] (.rawPtr .mut u8Ty) =
+      [(.rawPtr .mut u8Ty, .ptr ⟨some 1, 5, .isize⟩)] (.nonNull u8Ty) =
       .error .unsupported ∧
     execCoreCallOp mem (.nonNullNewUnchecked u8Ty)
-      [(.rawPtr .mut u8Ty, .ptr ⟨some 99, 0, .isize⟩)] (.rawPtr .mut u8Ty) =
+      [(.rawPtr .mut u8Ty, .ptr ⟨some 99, 0, .isize⟩)] (.nonNull u8Ty) =
       .error .unsupported :=
   ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Guards `enum_check_val_v2_non_null_rejects_null` and
+`bytes_v2_decode_non_null_null_ub`: a null pointer is not a valid
+`NonNull<T>` (`checkValV2`), so decoding eight zero bytes at `NonNull<u8>`
+faults `.undefined` while decoding them at `Option<NonNull<u8>>` is `None`
+(the null-pointer niche). -/
+theorem refute_non_null_null_value_guards :
+    let u8Ty : MirTy := .int .i8 false
+    let zeros : List AllocByte := List.replicate 8 (.init 0 none)
+    checkValV2 (.ptr ⟨none, 0, .isize⟩) (.nonNull u8Ty) = false ∧
+    decodeValV2 profileV2TargetEndian (.nonNull u8Ty) zeros =
+      .error .undefined ∧
+    decodeValV2 profileV2TargetEndian (.option (.nonNull u8Ty)) zeros =
+      .ok (some (.optionVal none)) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Guards `step_v2_core_call_non_null_new_null_is_none` and
+`step_v2_core_call_ptr_as_ref_requires_valid_ref`: `NonNull::new` maps a null
+pointer to `None`, and `<*mut T>::as_mut` on a non-null but misaligned
+pointer faults `.undefined` (it is not a valid `&mut T`) instead of returning
+`Some`. -/
+theorem refute_non_null_new_and_ptr_as_ref_guards :
+    let u8Ty : MirTy := .int .i8 false
+    let u32Ty : MirTy := .int .i32 false
+    let mem : MemoryState :=
+      { allocations :=
+          [ { allocId := 1, alignLog2 := 3, mutability := .mut,
+              bytes := List.replicate 8 (.init 0 none), live := true } ],
+        nextAllocId := 2 }
+    execCoreCallOp mem (.nonNullNew u8Ty)
+      [(.rawPtr .mut u8Ty, .ptr ⟨none, 0, .isize⟩)] (.option (.nonNull u8Ty)) =
+      .ok (.optionVal none) ∧
+    execCoreCallOp mem (.ptrAsRef .mut .mut u32Ty)
+      [(.rawPtr .mut u32Ty, .ptr ⟨some 1, 1, .isize⟩)]
+      (.option (.ref .mut u32Ty)) = .error .undefined :=
+  ⟨rfl, rfl⟩
 
 /-- Guard `step_v2_core_mem_align_of_val_pointee_eq`:
 `execCoreCallOp .memAlignOfVal` rejects a mismatched argument pointee type even

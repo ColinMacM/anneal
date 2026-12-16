@@ -475,11 +475,11 @@ theorem isOverflowPairTyComp_eq (ty : MirTy) :
       | bool | unit | never | char | ordering | enum _ | tuple _ | ref _ _ | rawPtr _ _
       | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
       | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-      | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+      | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
   | bool | int _ _ | unit | never | char | ordering | enum _ | ref _ _ | rawPtr _ _
   | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
   | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
 
 /-- Computable mirror of `BinOp.isShift`. -/
 @[expose] def binOpIsShiftComp (op : BinOp) : Bool :=
@@ -1099,7 +1099,7 @@ theorem evalIntToIntCastComp_eq (v : Val) (castTy : MirTy) :
     | bool | unit | never | char | ordering | enum _ | tuple _ | ref _ _ | rawPtr _ _
     | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
     | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-    | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+    | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
 
 /-- Computable mirror of `Trusted.MirSemantics.evalUnOp`. -/
 @[expose] def evalUnOpComp (op : UnOp) (v : Val) : Except FaultKind Val :=
@@ -1401,7 +1401,7 @@ theorem isSupportedScalarOrUnitTyComp_eq (ty : MirTy) :
   | bool | int _ _ | char | ordering | unit | never | ref _ _ | rawPtr _ _
   | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
   | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
 
 /-- Computable mirror of `Trusted.MirSemantics.liveUninitSlot`. -/
 @[expose] def liveUninitSlotComp (ty : MirTy) : LocalSlot :=
@@ -1420,7 +1420,7 @@ theorem liveUninitSlotComp_eq (ty : MirTy) : liveUninitSlotComp ty = liveUninitS
   | bool | int _ _ | char | ordering | unit | never | tuple _ | ref _ _ | rawPtr _ _
   | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
   | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
 
 /-- Computable mirror of `Trusted.MirSemantics.isPrimitiveReadableTy`. -/
 @[expose] def isPrimitiveReadableTyComp (ty : MirTy) : Bool :=
@@ -1438,7 +1438,7 @@ theorem isPrimitiveReadableTyComp_eq (ty : MirTy) :
   | bool | int _ _ | char | ordering | unit | never | enum _ | ref _ _ | rawPtr _ _
   | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
   | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
 
 /-- Computable mirror of `Trusted.MirSemantics.isIntLikeTy`. -/
 @[expose] def isIntLikeTyComp (ty : MirTy) : Bool :=
@@ -1518,14 +1518,14 @@ theorem layoutOfTyComp_eq (ty : MirTy) : layoutOfTyComp ty = layoutOfTy ty := by
           | int _ _ | char | ordering | unit | never | enum _ | tuple _ | ref _ _ | rawPtr _ _
           | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _
           | range _ | option _ | unsupported | struct_ _ _
-          | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+          | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
       | bool | char | ordering | unit | never | enum _ | tuple _ | ref _ _ | rawPtr _ _
       | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _ | option _ | unsupported | struct_ _ _
-      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+      | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
   | bool | char | ordering | unit | never | ref _ _ | rawPtr _ _
   | slice _ | vec _ | box _ | str | array _ _ | rangeTo _
   | rangeFrom _ | range _ | option _ | unsupported | struct_ _ _
-  | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+  | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
 
 /-- Computable mirror of `Trusted.MirSemantics.entryMemory`. -/
 @[expose] def entryMemoryComp : MemoryState := { nextAllocId := 2, allocations := [] }
@@ -1770,7 +1770,7 @@ theorem evalConstLitComp_eq (ty : MirTy) (lit : ConstLit) :
           (tagBitsToDiscrBits tagW tagS ety.discrWidth bits) ety.discriminants <;> rfl
   | unit | never | tuple _ | ref _ _ | rawPtr _ _ | slice _ | str | array _ _
   | vec _ | box _ | rangeTo _ | rangeFrom _ | range _ | option _ | unsupported
-  | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ =>
+  | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
     cases lit <;> rfl
 
 /-- Computable mirror of `Trusted.MirSemantics.leBytesOfNat`. -/
@@ -2025,15 +2025,15 @@ theorem decodeValComp_eq (endian : TargetEndian) (ty : MirTy) (bytes : List Allo
           | int _ _ | char | ordering | unit | never | enum _ | tuple _ | ref _ _ | rawPtr _ _
           | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _
           | range _ | option _ | unsupported | struct_ _ _
-          | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+          | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
       | bool | char | ordering | unit | never | enum _ | tuple _ | ref _ _ | rawPtr _ _
       | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
       | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-      | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+      | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
   | bool | int _ _ | char | ordering | unit | enum _ | ref _ _ | rawPtr _ _
   | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
   | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
-  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ =>
+  | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
     exact decodeValComp_generic_eq endian _ bytes rfl rfl
 
 /-- Computable mirror of `Trusted.MirSemantics.loadIndirect`. -/

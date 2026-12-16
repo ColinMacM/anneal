@@ -605,15 +605,17 @@ noncomputable def isNicheFreeOptionPayloadV2 : MirTy → Bool
   | _ => false
 
 /-- Return `true` when `inner` has a verified `rustc` layout inside
-`Option<inner>` (explicit `.unit`/`.bool`/1-level `.ref` niche cases, or
-niche-free `TagEncoding::Direct` payloads). Nested references `&&T` stay
-excluded from `Option`. -/
+`Option<inner>` (explicit `.unit`/`.bool`/1-level `.ref`/`.nonNull` niche
+cases, or niche-free `TagEncoding::Direct` payloads). Nested references `&&T`
+stay excluded from `Option`. `Option<NonNull<T>>` uses the null-pointer niche
+of `NonNull<T>` (`layoutOfTyV2`, `encodeValV2`). -/
 noncomputable def isOptionPayloadSupportedV2 (inner : MirTy) : Bool :=
   match inner with
   | .unit | .bool => true
   | .ref _ (.ref _ _) => false
   | .ref _ .fmtFormatter => false
   | .ref _ _ => true
+  | .nonNull _ => true
   | _ => isNicheFreeOptionPayloadV2 inner
 
 mutual
@@ -683,7 +685,8 @@ noncomputable def isSizedNoRefV2Ty : MirTy → Bool
   | .fmtFormatter
   | .union_ _ _
   | .unsafeCell _
-  | .atomic _ => false
+  | .atomic _
+  | .nonNull _ => false
 
 mutual
   /-- Return `true` when `ty` is structurally inhabited in Rust (has at least
@@ -706,8 +709,9 @@ mutual
     `isInhabitedV2Ty pt`;
   - `.vec _`: always inhabited by an empty `Vec`; `.box (.slice _)` by an
     empty boxed slice, whereas `.box pt` requires `isInhabitedV2Ty pt`;
-  - primitives (`.bool`, `.int`, `.char`, `.ordering`, `.unit`), `.rawPtr`, and
-    `Range`/`RangeTo`/`RangeFrom` over `usize` are inhabited. -/
+  - primitives (`.bool`, `.int`, `.char`, `.ordering`, `.unit`), `.rawPtr`,
+    `.nonNull`, and `Range`/`RangeTo`/`RangeFrom` over `usize` are
+    inhabited. -/
   noncomputable def isInhabitedV2Ty : MirTy → Bool
     | .bool | .int _ _ | .nonZero _ _ | .float _ | .fnDef _ | .fnPtr _
     | .char | .ordering | .unit | .dynMetadata _ => true
@@ -730,6 +734,7 @@ mutual
     | .ref .shared .fmtFormatter => false
     | .ref _ pt => isInhabitedV2Ty pt
     | .rawPtr _ _ => true
+    | .nonNull _ => true
     | .vec _ => true
     | .box (.slice _) => true
     | .box pt => isInhabitedV2Ty pt
@@ -890,7 +895,7 @@ noncomputable def isRefEnumTyV2 : MirTy → Bool
 
 mutual
   noncomputable def tyHasPtrOrRefLeafV2 : MirTy → Bool
-    | .ref _ _ | .rawPtr _ _ | .dynTrait _ | .dynMetadata _ => true
+    | .ref _ _ | .rawPtr _ _ | .nonNull _ | .dynTrait _ | .dynMetadata _ => true
     | .array elem _ => tyHasPtrOrRefLeafV2 elem
     | .option elem | .rangeTo elem | .rangeFrom elem | .range elem =>
       tyHasPtrOrRefLeafV2 elem
@@ -912,7 +917,8 @@ mutual
   - 1-level shared/mutable thin, slice, or `str` references (`&str`,
     `&mut str`), excluding two-level `&&T` / `& &mut T` and `&*const T`;
   - 1-level `*const`/`*mut` raw pointers to `isSupportedV2PointeeTy`,
-    sized-no-ref slices `[T]`, or `str`;
+    sized-no-ref slices `[T]`, or `str`, and `NonNull<T>` and
+    `Option<NonNull<T>>` over the same pointees;
   - nested non-recursive `isPtrOrRefStructTyV2` structs (or fixed-size
     arrays thereof);
   - heap-handle-free owned data
@@ -925,6 +931,12 @@ mutual
     | .rawPtr _ (.slice elemTy) => isSizedNoRefV2Ty elemTy
     | .rawPtr _ .str => true
     | .rawPtr _ pointee => isSupportedV2PointeeTy pointee
+    | .nonNull (.slice elemTy) => isSizedNoRefV2Ty elemTy
+    | .nonNull .str => true
+    | .nonNull pointee => isSupportedV2PointeeTy pointee
+    | .option (.nonNull (.slice elemTy)) => isSizedNoRefV2Ty elemTy
+    | .option (.nonNull .str) => true
+    | .option (.nonNull pointee) => isSupportedV2PointeeTy pointee
     | .struct_ _ fs => isPtrOrRefStructFieldsV2 fs
     | .array (.struct_ _ fs) _ => isPtrOrRefStructFieldsV2 fs
     | .unsafeCell inner => isPtrOrRefStructFieldTyV2 inner
@@ -1054,6 +1066,12 @@ mutual
     -- mutabilities are admitted.
     | .rawPtr _ .str => true
     | .rawPtr _ pt => isSupportedV2PointeeTy pt
+    -- `NonNull<T>` is admitted for the pointees of a thin or wide `*mut T`
+    -- (other than `dyn Trait`); `Option<NonNull<T>>` follows through the
+    -- `.option` arm (`isOptionPayloadSupportedV2`).
+    | .nonNull (.slice elem) => isSupportedV2PointeeTy elem
+    | .nonNull .str => true
+    | .nonNull pt => isSupportedV2PointeeTy pt
     | .rangeTo (.int .isize false) | .rangeFrom (.int .isize false) => true
     | .range (.int .isize false) => true
     | .option inner =>
@@ -1085,6 +1103,7 @@ mutual
     | .tuple fs => .tuple (substRecSelfListV2 id r fs)
     | .ref m p => .ref m (substRecSelfV2 id r p)
     | .rawPtr m p => .rawPtr m (substRecSelfV2 id r p)
+    | .nonNull p => .nonNull (substRecSelfV2 id r p)
     | .slice e => .slice (substRecSelfV2 id r e)
     | .array e n => .array (substRecSelfV2 id r e) n
     | .vec e => .vec (substRecSelfV2 id r e)
@@ -1167,7 +1186,7 @@ mutual
     | .adtEnum _ vs => recTyWfListV2 scope vs
     | .ref _ p | .rawPtr _ p | .slice p | .array p _ | .vec p | .box p
     | .rangeTo p | .rangeFrom p | .range p | .option p
-    | .unsafeCell p | .atomic p => recTyWfV2 scope p
+    | .unsafeCell p | .atomic p | .nonNull p => recTyWfV2 scope p
     | .bool
     | .int _ _
     | .nonZero _ _
@@ -1321,7 +1340,8 @@ mutual
     | .ref _ p, st | .rawPtr _ p, st | .slice p, st | .array p _, st
     | .vec p, st | .box p, st | .rangeTo p, st | .rangeFrom p, st
     | .range p, st | .option p, st
-    | .unsafeCell p, st | .atomic p, st => recAdmitWalkV2 scope p st
+    | .unsafeCell p, st | .atomic p, st
+    | .nonNull p, st => recAdmitWalkV2 scope p st
     | .bool, st
     | .int _ _, st
     | .nonZero _ _, st
@@ -1388,6 +1408,31 @@ noncomputable def checkValUniformV2 (check : Val → Bool) : List Val → Bool
   | [] => true
   | v :: vs => check v && checkValUniformV2 check vs
 
+/-- Whether the pointer value `p` is non-null as far as the value alone
+determines: a provenance-free pointer is the integer address
+`p.offsetBytes`, which is null iff it is `0`, and a pointer with provenance
+is accepted. `checkValV2` uses it for `MirTy.nonNull`, whose validity range
+is `rustc`'s `1..=usize::MAX` pointer niche
+(`library/core/src/ptr/non_null.rs:75`, `rust-lang/rust`
+`f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+
+> "pointer: crate::pattern_type!(*const T is !null),"
+
+This value-only check cannot see the allocation, so it accepts a pointer
+with provenance that is out of bounds of its allocation, whose address may
+wrap to `0`. Every `NonNull` constructor in
+`Trusted.MirSemantics.execCoreCallOp` decides nullness against memory
+(`nonNullPtrNullInMem`) and fails closed with `.unsupported` on such a
+pointer. A `NonNull` entry argument, and a `NonNull` decoded from bytes that
+were written at another pointer type, are not re-checked against memory. This
+is an approximation, not a conservative one: `rustc`'s validity check rejects
+such a pointer exactly when its address is `0`, which the model cannot
+observe. -/
+noncomputable def ptrValNonNullV2 (p : PtrVal) : Bool :=
+  match p.allocId with
+  | none => !Nat.beq p.offsetBytes.toNat 0
+  | some _ => true
+
 /-- Return `true` when every `AllocByte` in a union value carries no
 provenance. -/
 noncomputable def unionBytesNoProv : List AllocByte → Bool
@@ -1433,6 +1478,15 @@ mutual
     | .ptr p, .ref reqMut pt =>
       !(MirTy.beq pt .fmtFormatter && Mutability.beq reqMut .shared) &&
         !isUnsizedTy pt && IntWidth.beq p.width .isize
+    -- A `NonNull<T>` is a `*mut T` whose (data) pointer is not null
+    -- (`ptrValNonNullV2`).
+    | .ptr p, .nonNull pt =>
+      !MirTy.beq pt .fmtFormatter && !isUnsizedTy pt &&
+        IntWidth.beq p.width .isize && ptrValNonNullV2 p
+    | .slicePtr p _, .nonNull (.slice _) =>
+      IntWidth.beq p.width .isize && ptrValNonNullV2 p
+    | .slicePtr p _, .nonNull .str =>
+      IntWidth.beq p.width .isize && ptrValNonNullV2 p
     | .slicePtr p _, .rawPtr _ (.slice _) => IntWidth.beq p.width .isize
     | .slicePtr p _, .rawPtr _ .str => IntWidth.beq p.width .isize
     | .slicePtr p _, .ref _ (.slice _) => IntWidth.beq p.width .isize
@@ -1500,7 +1554,7 @@ mutual
     | .tuple fs | .struct_ _ fs | .union_ _ fs | .adtEnum _ fs => tyListHasDynV2 fs
     | .ref _ p | .rawPtr _ p | .slice p | .array p _ | .vec p | .box p
     | .rangeTo p | .rangeFrom p | .range p | .option p
-    | .unsafeCell p | .atomic p => tyHasDynV2 p
+    | .unsafeCell p | .atomic p | .nonNull p => tyHasDynV2 p
     | .recAdt _ defn => tyHasDynV2 defn
     | .bool
     | .int _ _

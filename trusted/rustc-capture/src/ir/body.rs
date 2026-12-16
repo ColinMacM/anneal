@@ -2574,9 +2574,8 @@ impl Body {
                             && ty.is_sized()
                             && ty.is_supported_v2_pointee()
                             && dst_ty == Ty::Unit => {}
-                        // `NonNull::new_unchecked(ptr: *mut T) -> NonNull<T>`
-                        // on the `*mut T` model of `NonNull<T>`, for the
-                        // pointees `ptrIsNull` admits.
+                        // `NonNull::new_unchecked(ptr: *mut T) -> NonNull<T>`,
+                        // for the pointees `ptrIsNull` admits.
                         (
                             CoreCallOp::NonNullNewUnchecked { pointee },
                             [Ty::RawPtr { mutability: Mutability::Mut, pointee: arg_pt }],
@@ -2587,11 +2586,118 @@ impl Body {
                                     Ty::Slice { elem } if elem.is_sized_no_ref()
                                 )
                                 || matches!(pointee, Ty::Str))
+                            && dst_ty == Ty::NonNull { pointee: Box::new(pointee.clone()) } => {}
+                        // `NonNull::new(ptr: *mut T) -> Option<NonNull<T>>`,
+                        // for the same pointees.
+                        (
+                            CoreCallOp::NonNullNew { pointee },
+                            [Ty::RawPtr { mutability: Mutability::Mut, pointee: arg_pt }],
+                        ) if **arg_pt == *pointee
+                            && (pointee.is_supported_v2_pointee()
+                                || matches!(
+                                    pointee,
+                                    Ty::Slice { elem } if elem.is_sized_no_ref()
+                                )
+                                || matches!(pointee, Ty::Str))
                             && dst_ty
-                                == Ty::RawPtr {
-                                    mutability: Mutability::Mut,
-                                    pointee: Box::new(pointee.clone()),
+                                == Ty::Option {
+                                    elem: Box::new(Ty::NonNull {
+                                        pointee: Box::new(pointee.clone()),
+                                    }),
                                 } => {}
+                        // `NonNull::add(self, count: usize) -> NonNull<T>`.
+                        (
+                            CoreCallOp::PtrAdd { mutability: Mutability::Mut, pointee },
+                            [Ty::NonNull { pointee: arg_pt }, count_ty],
+                        ) if **arg_pt == *pointee
+                            && pointee.is_sized()
+                            && pointee.is_supported_v2_pointee()
+                            && *count_ty == usize_ty
+                            && dst_ty == Ty::NonNull { pointee: Box::new(pointee.clone()) } => {}
+                        // `NonNull::<[T]>::slice_from_raw_parts(data:
+                        // NonNull<T>, len: usize) -> NonNull<[T]>`.
+                        (
+                            CoreCallOp::PtrSliceFromRawParts { mutability: Mutability::Mut, elem },
+                            [Ty::NonNull { pointee: arg_pt }, len_ty],
+                        ) if **arg_pt == *elem
+                            && elem.is_sized_no_ref()
+                            && *len_ty == usize_ty
+                            && dst_ty
+                                == Ty::NonNull {
+                                    pointee: Box::new(Ty::Slice {
+                                        elem: Box::new(elem.clone()),
+                                    }),
+                                } => {}
+                        // `NonNull::as_ptr(self) -> *mut T` (the same thin or
+                        // wide pointee) and `NonNull::cast::<U>(self) ->
+                        // NonNull<U>` (a sized `U`).
+                        (
+                            CoreCallOp::PtrCast { mutability: Mutability::Mut },
+                            [Ty::NonNull { pointee: arg_pt }],
+                        ) if (match &**arg_pt {
+                            Ty::Slice { elem } => elem.is_sized(),
+                            Ty::Str => true,
+                            s => s.is_sized(),
+                        }) && match &dst_ty {
+                            Ty::RawPtr { mutability: Mutability::Mut, pointee: dst_pt } => {
+                                arg_pt == dst_pt
+                            }
+                            Ty::NonNull { pointee: dst_pt } => dst_pt.is_sized(),
+                            _ => false,
+                        } => {}
+                        // `NonNull::as_ref(&self) -> &T` and
+                        // `NonNull::as_mut(&mut self) -> &mut T`. The receiver
+                        // is a reference to a `NonNull`, which only Profile v3
+                        // Tree Borrows admits
+                        // (`Trusted.MirSemantics.isSupportedTbLocalTy`).
+                        (
+                            CoreCallOp::NonNullAsRef { mutability, pointee },
+                            [Ty::Ref { mutability: arg_mut, pointee: recv }],
+                        ) if mode == AliasingMode::TreeBorrowsV3
+                            && arg_mut == mutability
+                            && **recv == Ty::NonNull { pointee: Box::new(pointee.clone()) }
+                            && recv.is_supported_v2_local()
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: *mutability,
+                                    pointee: Box::new(pointee.clone()),
+                                }
+                            && dst_ty.is_supported_v2_local() => {}
+                        // `<NonNull<T> as PartialEq>::eq(&self, &Self) -> bool`
+                        // for a sized `T`.
+                        (
+                            CoreCallOp::NonNullEq { pointee },
+                            [
+                                Ty::Ref { mutability: Mutability::Shared, pointee: lhs },
+                                Ty::Ref { mutability: Mutability::Shared, pointee: rhs },
+                            ],
+                        ) if mode == AliasingMode::TreeBorrowsV3
+                            && pointee.is_sized()
+                            && **lhs == Ty::NonNull { pointee: Box::new(pointee.clone()) }
+                            && lhs == rhs
+                            && lhs.is_supported_v2_local()
+                            && dst_ty == Ty::Bool => {}
+                        // `<*const T>::as_ref`, `<*mut T>::as_ref`, and
+                        // `<*mut T>::as_mut` for a sized `T`. The body holds
+                        // both a raw pointer and a reference, which only
+                        // Profile v3 Tree Borrows admits.
+                        (
+                            CoreCallOp::PtrAsRef { ptr_mutability, ref_mutability, pointee },
+                            [Ty::RawPtr { mutability: arg_mut, pointee: arg_pt }],
+                        ) if mode == AliasingMode::TreeBorrowsV3
+                            && arg_mut == ptr_mutability
+                            && **arg_pt == *pointee
+                            && pointee.is_sized()
+                            && !(*ptr_mutability == Mutability::Shared
+                                && *ref_mutability == Mutability::Mut)
+                            && dst_ty
+                                == Ty::Option {
+                                    elem: Box::new(Ty::Ref {
+                                        mutability: *ref_mutability,
+                                        pointee: Box::new(pointee.clone()),
+                                    }),
+                                }
+                            && dst_ty.is_supported_v2_local() => {}
                         (CoreCallOp::UsizeUncheckedSub, [l_ty, r_ty])
                             if *l_ty == usize_ty && *r_ty == usize_ty && dst_ty == usize_ty => {}
                         (
@@ -3484,6 +3590,10 @@ impl Body {
                         | CoreCallOp::PtrCopyNonoverlapping { .. }
                         | CoreCallOp::PtrCopyFromNonoverlapping { .. }
                         | CoreCallOp::NonNullNewUnchecked { .. }
+                        | CoreCallOp::NonNullNew { .. }
+                        | CoreCallOp::NonNullAsRef { .. }
+                        | CoreCallOp::NonNullEq { .. }
+                        | CoreCallOp::PtrAsRef { .. }
                         | CoreCallOp::PtrCast { .. }
                         | CoreCallOp::SliceAsPtr { .. }
                         | CoreCallOp::SliceAsMutPtr { .. }
@@ -4389,6 +4499,10 @@ impl Body {
                         | CoreCallOp::PtrCopyFrom { elem: ty }
                         | CoreCallOp::PtrSwap { ty }
                         | CoreCallOp::NonNullNewUnchecked { pointee: ty }
+                        | CoreCallOp::NonNullNew { pointee: ty }
+                        | CoreCallOp::NonNullAsRef { pointee: ty, .. }
+                        | CoreCallOp::NonNullEq { pointee: ty }
+                        | CoreCallOp::PtrAsRef { pointee: ty, .. }
                         | CoreCallOp::MemReplace { ty }
                         | CoreCallOp::MemSwap { ty }
                         | CoreCallOp::ManuallyDropNew { ty }

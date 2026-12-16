@@ -78,7 +78,8 @@ the operands are evaluated:
   `.ptrSliceFromRawParts`, `.ptrIsAligned`, `.ptrReadUnaligned`,
   `.ptrWriteUnaligned`, `.ptrCopyNonoverlapping`,
   `.ptrCopyFromNonoverlapping`, `.ptrRead`, `.ptrWrite`, `.ptrCopy`,
-  `.ptrCopyFrom`, `.ptrSwap`, `.nonNullNewUnchecked`, `.ptrCast`), which are
+  `.ptrCopyFrom`, `.ptrSwap`, `.nonNullNewUnchecked`, `.nonNullNew`,
+  `.nonNullAsRef`, `.nonNullEq`, `.ptrAsRef`, `.ptrCast`), which are
   regular Rust functions
   (`InstanceKind::Item`) where upstream Miri unconditionally writes uninit
   and installs a `Mutable` protector on an `.indirect` destination in
@@ -110,6 +111,10 @@ noncomputable def coreCallOperandsAdmittedV2 (locals : List LocalSlot)
   | .ptrCopyFromNonoverlapping _ | .nonNullNewUnchecked _ | .ptrCast _
   | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _ =>
+    moveDefinitelyDisjoint args dst &&
+      !callInPlaceArgsV2 locals args &&
+      !localIsIndirectV2 locals dst.localId
+  | .nonNullNew _ | .nonNullAsRef _ _ | .nonNullEq _ | .ptrAsRef _ _ _ =>
     moveDefinitelyDisjoint args dst &&
       !callInPlaceArgsV2 locals args &&
       !localIsIndirectV2 locals dst.localId

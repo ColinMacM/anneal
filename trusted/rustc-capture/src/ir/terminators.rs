@@ -437,8 +437,8 @@ pub enum CoreCallOp {
     PtrSwap {
         ty: Ty,
     },
-    /// `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T)`, on the `*mut T`
-    /// model of `NonNull<T>` (`extract::non_null_core_call_op`).
+    /// `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T) -> NonNull<T>`
+    /// (`extract::non_null_core_call_op`).
     NonNullNewUnchecked {
         pointee: Ty,
     },
@@ -640,6 +640,28 @@ pub enum CoreCallOp {
     ResultIsErr {
         ok_ty: Ty,
         err_ty: Ty,
+    },
+    /// `core::ptr::NonNull::<T>::new(ptr: *mut T) -> Option<NonNull<T>>`.
+    NonNullNew {
+        pointee: Ty,
+    },
+    /// `core::ptr::NonNull::<T>::as_ref(&self) -> &T` (`Shared`) or
+    /// `NonNull::<T>::as_mut(&mut self) -> &mut T` (`Mut`).
+    NonNullAsRef {
+        mutability: Mutability,
+        pointee: Ty,
+    },
+    /// `<core::ptr::NonNull<T> as PartialEq>::eq(&self, other: &Self) -> bool`.
+    NonNullEq {
+        pointee: Ty,
+    },
+    /// `<*const T>::as_ref(self) -> Option<&T>` (`Shared`, `Shared`),
+    /// `<*mut T>::as_ref(self) -> Option<&T>` (`Mut`, `Shared`), or
+    /// `<*mut T>::as_mut(self) -> Option<&mut T>` (`Mut`, `Mut`).
+    PtrAsRef {
+        ptr_mutability: Mutability,
+        ref_mutability: Mutability,
+        pointee: Ty,
     },
 }
 
@@ -965,6 +987,10 @@ impl Terminator {
                     | CoreCallOp::PtrNull { pointee, .. }
                     | CoreCallOp::PtrIsAligned { pointee, .. }
                     | CoreCallOp::NonNullNewUnchecked { pointee }
+                    | CoreCallOp::NonNullNew { pointee }
+                    | CoreCallOp::NonNullAsRef { pointee, .. }
+                    | CoreCallOp::NonNullEq { pointee }
+                    | CoreCallOp::PtrAsRef { pointee, .. }
                     | CoreCallOp::MemAlignOfVal { pointee }
                     | CoreCallOp::BoxNew { pointee } => 1 + pointee.ast_nodes(),
                     CoreCallOp::SliceIndexRange { elem, .. }
@@ -1267,7 +1293,8 @@ pub(super) fn check_switch_targets(discr_ty: &Ty, targets: &[(u128, u32)]) -> Re
         | Ty::FnPtr { .. }
         | Ty::AdtEnum(_)
         | Ty::UnsafeCell { .. }
-        | Ty::Atomic { .. } => {
+        | Ty::Atomic { .. }
+        | Ty::NonNull { .. } => {
             Err(format!("SwitchInt operand type {discr_ty:?} is not primitive-switchable"))
         }
     }

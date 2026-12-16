@@ -710,8 +710,9 @@ mutual
     | .dynMetadata _ => .scalar 3
     | .range (.int .isize false) => .scalarPair 3
     -- A `Box<T>` handle is a pointer (`Unique<T>`), so `rustc` gives it the
-    -- reference's `Scalar`/`ScalarPair` representation.
-    | .ref _ pt | .rawPtr _ pt | .box pt =>
+    -- reference's `Scalar`/`ScalarPair` representation, as it does the
+    -- `#[repr(transparent)]` `NonNull<T>`.
+    | .ref _ pt | .rawPtr _ pt | .box pt | .nonNull pt =>
       if isUnsizedTy pt then .scalarPair 3 else .scalar 3
     | .array elem len =>
       match copyReprOfTyV2 elem with

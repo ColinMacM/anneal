@@ -334,6 +334,9 @@ fn ty_at(tys: &TyDefs, t: &Ty, indent: usize) -> String {
         Ty::Atomic { inner } => {
             format!("(Trusted.MirAst.MirTy.atomic {})", ty_at(tys, inner, indent))
         }
+        Ty::NonNull { pointee } => {
+            format!("(Trusted.MirAst.MirTy.nonNull {})", ty_at(tys, pointee, indent))
+        }
         Ty::RecAdt { id, defn } => {
             let rhs = format!("(Trusted.MirAst.MirTy.recAdt {id} {})", ty_at(tys, defn, 2));
             tys.intern(rhs)
@@ -1274,6 +1277,23 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             "(Trusted.MirAst.CoreCallOp.resultIsErr {} {})",
             ty_at(tys, ok_ty, indent),
             ty_at(tys, err_ty, indent)
+        ),
+        CoreCallOp::NonNullNew { pointee } => {
+            format!("(Trusted.MirAst.CoreCallOp.nonNullNew {})", ty_at(tys, pointee, indent))
+        }
+        CoreCallOp::NonNullAsRef { mutability, pointee } => format!(
+            "(Trusted.MirAst.CoreCallOp.nonNullAsRef Trusted.MirAst.Mutability.{} {})",
+            mutability.lean_name(),
+            ty_at(tys, pointee, indent)
+        ),
+        CoreCallOp::NonNullEq { pointee } => {
+            format!("(Trusted.MirAst.CoreCallOp.nonNullEq {})", ty_at(tys, pointee, indent))
+        }
+        CoreCallOp::PtrAsRef { ptr_mutability, ref_mutability, pointee } => format!(
+            "(Trusted.MirAst.CoreCallOp.ptrAsRef Trusted.MirAst.Mutability.{} Trusted.MirAst.Mutability.{} {})",
+            ptr_mutability.lean_name(),
+            ref_mutability.lean_name(),
+            ty_at(tys, pointee, indent)
         ),
         CoreCallOp::UsizeUncheckedSub => "Trusted.MirAst.CoreCallOp.usizeUncheckedSub".into(),
         CoreCallOp::IntToLeBytes { int_ty } => format!(

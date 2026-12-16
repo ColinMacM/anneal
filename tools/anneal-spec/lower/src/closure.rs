@@ -1065,6 +1065,11 @@ fn capture_ty_to_lean(v: &Value) -> Result<String, String> {
             let inner = v.get("inner").ok_or_else(|| "atomic type missing `inner`".to_string())?;
             Ok(format!(".atomic ({})", capture_ty_to_lean(inner)?))
         }
+        "non_null" => {
+            let pointee =
+                v.get("pointee").ok_or_else(|| "non_null type missing `pointee`".to_string())?;
+            Ok(format!(".nonNull ({})", capture_ty_to_lean(pointee)?))
+        }
         other => Err(format!("unsupported captured MIR type kind `{other}`")),
     }
 }

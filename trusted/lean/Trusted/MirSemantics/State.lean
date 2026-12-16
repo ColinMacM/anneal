@@ -769,6 +769,7 @@ mutual
     | .ordering
     | .enum _
     | .rawPtr _ _
+    | .nonNull _
     | .slice _
     | .str
     | .recSelf _
@@ -1460,8 +1461,8 @@ noncomputable def tbReborrowVal (st : StateTb) (frameIdOpt : Option Nat)
 
 mutual
   /-- Field type admitted inside a Profile v3 TB struct:
-  - a raw pointer to a heap-handle-free admitted Profile v2 pointee (e.g.
-    `WriteBackOnDrop { copy: T, slf: *mut Unalign<T> }`);
+  - a raw pointer or `NonNull` to a heap-handle-free admitted Profile v2
+    pointee (e.g. `WriteBackOnDrop { copy: T, slf: *mut Unalign<T> }`);
   - heap-handle-free Profile v2 owned data;
   - a nested struct, a fixed-size array of structs, or a payload enum of
     payload structs, provided it contains no `.unsafeCell` or `.atomic` and
@@ -1478,6 +1479,8 @@ mutual
   noncomputable def isSupportedTbStructFieldTy : MirTy → Bool
     | .rawPtr _ (.slice elem) => isSizedNoRefV2Ty elem && !tyHasHeapHandleV2 elem
     | .rawPtr _ pt => isSupportedV2PointeeTy pt && !tyHasHeapHandleV2 pt
+    | .nonNull (.slice elem) => isSizedNoRefV2Ty elem && !tyHasHeapHandleV2 elem
+    | .nonNull pt => isSupportedV2PointeeTy pt && !tyHasHeapHandleV2 pt
     | .struct_ l fs =>
       isOwnedDataTyV2 (.struct_ l fs) && !tyHasHeapHandleV2 (.struct_ l fs) ||
         !tyListContainsUnsafeCellOrAtomic fs && isSupportedTbStructFieldListTy fs
@@ -1519,16 +1522,21 @@ noncomputable def isSupportedTbPointeeTy : MirTy → Bool
   | ty => isSupportedTbStructTy ty
 
 /-- Profile v3 Tree Borrows local type admission: extends
-`isSupportedV2LocalTy` with `isSupportedTbStructTy` structs, and references and
+`isSupportedV2LocalTy` with `isSupportedTbStructTy` structs, references and
 raw pointers to `isSupportedTbPointeeTy` pointees, which must be
-heap-handle-free behind a raw pointer (preserving Profile v2's `Vec`/`Box`
-handle encapsulation invariant). -/
+heap-handle-free behind a raw pointer, `NonNull` pointers to heap-handle-free
+TB structs (preserving Profile v2's `Vec`/`Box` handle encapsulation
+invariant), and references `&NonNull<T>` / `&mut NonNull<T>` to an admitted
+`NonNull` local type, the receivers of `NonNull::{as_ref, as_mut}` and
+`<NonNull<T> as PartialEq>::eq` (`refValidInMemTb`). -/
 noncomputable def isSupportedTbLocalTy (ty : MirTy) : Bool :=
   isSupportedV2LocalTy ty ||
     match ty with
     | .struct_ _ _ => isSupportedTbStructTy ty
+    | .ref _ (.nonNull pt) => isSupportedV2LocalTy (.nonNull pt)
     | .ref _ pt => isSupportedTbPointeeTy pt
     | .rawPtr _ pt => isSupportedTbPointeeTy pt && !tyHasHeapHandleV2 pt
+    | .nonNull pt => isSupportedTbStructTy pt && !tyHasHeapHandleV2 pt
     | _ => false
 
 /-- Check liveness, bounds, optional alignment, and optional mutability of
@@ -1671,8 +1679,9 @@ noncomputable def tbCheckOpaquePtrValid (m : MemoryState)
 pointees to `refValidInMemWithVTables vtables`, accepts synthetic
 `pointeeSizes` when `facts.isDynTrait = true`, treats `.unsafeCell` and
 `.atomic` bytes as opaque, skips byte decoding on `frozen = false` freeze
-spans, accepts `isSupportedTbPointeeTy` structs and raw pointers, and
-delegates all other pointees to `refValidInMem`. -/
+spans, accepts `isSupportedTbPointeeTy` structs and raw pointers, validates
+a `NonNull` pointee as an initialized non-null pointer slot
+(`loadNonNullRefV2`), and delegates all other pointees to `refValidInMem`. -/
 noncomputable def refValidInMemTb (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (v : Val) (facts : MiriTypeFacts)
     (ptSizeOpt : Option Nat) (vtables : List VTableDesc := []) :
@@ -1699,6 +1708,15 @@ noncomputable def refValidInMemTb (m : MemoryState) (reqMut : Mutability)
     match v, layoutOfTyV2 pointee with
     | .ptr p, Option.some lay => tbCheckOpaquePtrValid m reqMut lay p
     | _, _ => .error .unsupported
+  -- A `&NonNull<T>` or `&mut NonNull<T>` points at a slot holding an
+  -- initialized, non-null pointer; the pointer's target is not inspected.
+  | .nonNull inner =>
+    match v with
+    | .ptr p =>
+      match loadNonNullRefV2 m reqMut inner p with
+      | .error k => .error k
+      | .ok _ => .ok ()
+    | _ => .error .unsupported
   | _ =>
     if (!facts.isFreeze || !facts.freezeSpans.isEmpty) &&
         (isSupportedV2PointeeTy pointee || isOwnedDataTyV2 pointee ||
@@ -1897,10 +1915,10 @@ noncomputable def tbRetagParamsLoop (tmeta : TbTypeMeta) (st : StateTb)
   | [], [], [] => .ok (st, []) | _, _, _ => .error .unsupported
 
 /-- `Some` payload byte offset inside `Option<inner>`, matching
-`encodeValV2`/`decodeValV2` (`0` for niche refs/`Box`/`Vec` including ZST
-elements, `2^align` for direct-tag payloads). -/
+`encodeValV2`/`decodeValV2` (`0` for niche refs/`Box`/`Vec`/`NonNull`
+including ZST elements, `2^align` for direct-tag payloads). -/
 noncomputable def tbOptionSomeOffset : MirTy → Option Nat
-  | .ref _ _ | .box _ | .vec _ => Option.some 0
+  | .ref _ _ | .box _ | .vec _ | .nonNull _ => Option.some 0
   | .bool | .unit => Option.none
   | inner =>
     if !isOptionPayloadSupportedV2 inner then Option.none
@@ -1938,7 +1956,8 @@ mutual
       | Option.some t => { allocId := aid, byteOffset := off, tag := t } :: accIn
       | Option.none => accIn
     match val, ty with
-    | .ptr p, .rawPtr _ _ | .slicePtr p _, .rawPtr _ _ | .dynPtr p _, .rawPtr _ _ =>
+    | .ptr p, .rawPtr _ _ | .slicePtr p _, .rawPtr _ _ | .dynPtr p _, .rawPtr _ _
+    | .ptr p, .nonNull _ | .slicePtr p _, .nonNull _ =>
       match p.allocId with
       | Option.some targetAid => stampRoot targetAid baseOff acc
       | Option.none => acc
@@ -2038,7 +2057,7 @@ mutual
         | _, _ => acc
       else acc
     match val, ty with
-    | .ptr p, .ref _ pt | .ptr p, .rawPtr _ pt =>
+    | .ptr p, .ref _ pt | .ptr p, .rawPtr _ pt | .ptr p, .nonNull pt =>
       if tyHasRawPtrTb pt || tyHasHeapHandleV2 pt then
         match p.allocId with | Option.some aid => seedOne aid p.offsetBytes.toNat pt acc | Option.none => acc
       else acc
@@ -2052,6 +2071,7 @@ mutual
         else acc
       | Option.none => acc
     | .slicePtr p len, .ref _ (.slice elem) | .slicePtr p len, .rawPtr _ (.slice elem)
+    | .slicePtr p len, .nonNull (.slice elem)
     | .vec p _ len, .vec elem => seedSlice elem p len
     | .boxPtr p optLen, .box pt =>
       match p.allocId, pt, optLen with
@@ -2177,7 +2197,7 @@ mutual
   noncomputable def tbRecordValTags (aid baseOff : Nat) (ty : MirTy)
       (val : Val) (tval : TbTagVal) (tags : List MemPtrTag) : List MemPtrTag :=
     match val, ty with
-    | _, .ref _ _ | _, .rawPtr _ _ | _, .box _ =>
+    | _, .ref _ _ | _, .rawPtr _ _ | _, .nonNull _ | _, .box _ =>
       match tval with
       | .ptrTag (Option.some t) => { allocId := aid, byteOffset := baseOff, tag := t } :: tags
       | _ => tags
@@ -2238,7 +2258,8 @@ mutual
   noncomputable def tbReadValTags (aid baseOff : Nat) (ty : MirTy) (val : Val)
       (tags : List MemPtrTag) : TbTagVal :=
     match val, ty with
-    | _, .ref _ _ | _, .rawPtr _ _ | _, .box _ => .ptrTag (tbLookupMemTag aid baseOff tags)
+    | _, .ref _ _ | _, .rawPtr _ _ | _, .nonNull _ | _, .box _ =>
+      .ptrTag (tbLookupMemTag aid baseOff tags)
     | _, .vec _ => .ptrTag (tbLookupMemTag aid (baseOff + vecPtrOffsetV2) tags)
     | .tuple vs, .struct_ l fs => .seq (tbReadFieldTags aid baseOff vs fs l.fieldOffsets tags)
     | .tuple vs, .recAdt id defn =>
@@ -2298,12 +2319,14 @@ mutual
     else
       match val, ty with
       | .slicePtr _ _, .ref _ _ | .slicePtr _ _, .rawPtr _ _
+      | .slicePtr _ _, .nonNull _
       | .boxPtr _ (Option.some _), .box _ =>
         tbBytesHaveNoProv ((bytes.drop 8).take 8)
       | .dynPtr _ _, .ref _ (.dynTrait _) | .dynPtr _ _, .rawPtr _ (.dynTrait _)
       | .dynMeta _, .dynMetadata _ =>
         true
       | .ptr _, .ref _ _ | .ptr _, .rawPtr _ _ | .ptr _, .fnPtr _
+      | .ptr _, .nonNull _
       | .boxPtr _ Option.none, .box _ =>
         true
       | .tuple vs, .tuple fs => tbTupleBytesProvOk bytes 0 vs fs
@@ -2320,7 +2343,8 @@ mutual
         | Option.none => false
       | .optionVal Option.none, .option inner =>
         match inner with
-        | .ref _ _ | .box _ | .vec _ => tbBytesHaveNoProv (bytes.take 8)
+        | .ref _ _ | .box _ | .vec _ | .nonNull _ =>
+          tbBytesHaveNoProv (bytes.take 8)
         | _ =>
           match tbOptionSomeOffset inner with
           | Option.some someOff => tbBytesHaveNoProv (bytes.take someOff)

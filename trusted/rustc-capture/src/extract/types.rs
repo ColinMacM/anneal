@@ -30,7 +30,7 @@ use super::{
     atomic::{is_core_atomic, raw_ptr_pointee_ty},
     calls::{
         CoreRange, core_def_path, core_or_alloc_def_path, core_range, is_core_manually_drop_adt,
-        is_core_option, is_global_allocator, top_level_non_null_ty,
+        cell_ref_non_null_field_ty, is_core_option, is_global_allocator, non_null_ty,
     },
     canonical_def_path,
     generics::{
@@ -484,7 +484,8 @@ pub(super) fn enum_tag_repr<'tcx>(
 /// Cross-check `rustc`'s monomorphized layout for an addressable Profile v2
 /// `core::option::Option<T>` (either a supported scalar/unit/int payload where
 /// `elem.is_sized_no_ref() && elem.is_option_payload_supported_v2()` or a
-/// niche-encoded owned handle `Box<T>`, `Box<[T]>`, or `Vec<T>`) against the
+/// niche-encoded owned handle `Box<T>`, `Box<[T]>`, or `Vec<T>`, or a
+/// null-niche `NonNull<T>`) against the
 /// exact size, alignment, tag encoding, tag offset, payload offset, and
 /// variant discriminants assumed by `Trusted.MirSemantics.{Layout,Bytes,Step}`.
 pub(super) fn verify_addressable_option_layout<'tcx>(
@@ -580,9 +581,11 @@ pub(super) fn verify_addressable_option_layout<'tcx>(
                 ));
             }
         }
-        ir::Ty::Box { .. } | ir::Ty::Vec { .. } => {
+        ir::Ty::Box { .. } | ir::Ty::Vec { .. } | ir::Ty::NonNull { .. } => {
             let kind = match elem {
-                ir::Ty::Box { .. } => ir::OptionHandleNicheKind::Box,
+                // `Option<NonNull<T>>` has the null-pointer niche of
+                // `Option<Box<T>>`: tag at offset 0, `None` = 0.
+                ir::Ty::Box { .. } | ir::Ty::NonNull { .. } => ir::OptionHandleNicheKind::Box,
                 ir::Ty::Vec { .. } => ir::OptionHandleNicheKind::Vec,
                 _ => unreachable!(),
             };
@@ -623,18 +626,14 @@ pub(super) fn verify_addressable_option_layout<'tcx>(
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/util.rs#L35-L39
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/syntax.rs#L1433-L1443
 ///
-/// A `core::ptr::NonNull<T>` is admitted only here, at the top level of a
-/// type, never through [`ty_in`] (see [`top_level_non_null_ty`]).
+/// A `core::ptr::NonNull<T>` lowers to [`ir::Ty::NonNull`] in every type
+/// position (see [`non_null_ty`]).
 pub fn ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty> {
-    if let Some(non_null) = top_level_non_null_ty(tcx, t) {
-        return non_null;
-    }
     ty_in(tcx, t, &mut Vec::new())
 }
 
 /// Translate `t` in a nested type position (inside tuples, arrays, slices,
-/// structs, references, raw pointers, `Box`, `Vec`, cast targets, etc.), where
-/// top-level `core::ptr::NonNull<T>` is refused via [`ty_in`].
+/// structs, references, raw pointers, `Box`, `Vec`, cast targets, etc.).
 pub(crate) fn ty_nested<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty> {
     ty_in(tcx, t, &mut Vec::new())
 }
@@ -665,6 +664,12 @@ pub(super) fn ty_in<'tcx>(
     t: ty::Ty<'tcx>,
     visiting: &mut Vec<RecVisit>,
 ) -> Result<ir::Ty> {
+    // `core::ptr::NonNull<T>` is the first-class `MirTy.nonNull` wherever it
+    // occurs; the admission rules of the enclosing type decide whether that
+    // position is supported (`ir::Ty::is_supported_v2_local`).
+    if let Some(non_null) = non_null_ty(tcx, t, visiting) {
+        return non_null;
+    }
     // Every admitted value must fit the owned scalar representation. Rejecting
     // a type is deliberate: replacing a pointer, payload, or unmodeled
     // aggregate with a machine word would assign semantics the proof model does
@@ -1077,7 +1082,7 @@ pub(super) fn ty_in<'tcx>(
             if !elem.is_sized() {
                 return Err(format!("unsized Option payload in {t:?} is unsupported"));
             }
-            if matches!(elem, ir::Ty::Box { .. } | ir::Ty::Vec { .. })
+            if matches!(elem, ir::Ty::Box { .. } | ir::Ty::Vec { .. } | ir::Ty::NonNull { .. })
                 || (elem.is_sized_no_ref() && elem.is_option_payload_supported_v2())
             {
                 verify_addressable_option_layout(tcx, t, adt, &elem)?;
@@ -3008,7 +3013,7 @@ fn sysroot_cell_ref_ty<'tcx>(
             .layout_of(typing_env.as_query_input(field_raw))
             .map_err(|err| format!("failed to compute layout for {field_raw:?}: {err}"))?;
         let field_ty = if !is_borrow_guard
-            && let Some(nn_res) = super::calls::top_level_non_null_ty(tcx, field_raw)
+            && let Some(nn_res) = cell_ref_non_null_field_ty(tcx, field_raw)
         {
             nn_res?
         } else if !is_borrow_guard

@@ -290,7 +290,7 @@ private theorem decodeValV2_ptrLike_of_not_unsized
   | bool | int _ _ | unit | never | char | ordering | enum _ | tuple _
   | ref _ _ | rawPtr _ _ | slice _ | array _ _ | vec _ | box _
   | rangeTo _ | rangeFrom _ | range _ | option _ | struct_ _ _
-  | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | adtEnum _ _ | unsupported | dynMetadata _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ =>
+  | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | adtEnum _ _ | unsupported | dynMetadata _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
     cases isRef <;> cases mutab <;> rfl
 
 /-- `encodeValV2` roundtrips through `decodeValV2` for thin pointers (`.rawPtr`

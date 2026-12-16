@@ -81,22 +81,38 @@ use crate::{
 };
 
 /// `extract::ty` for a closed type in family lowering, refusing atomics (see
-/// [`refuse_atomic`]) once `extract::ty` has admitted the type.
+/// [`refuse_atomic`]) once `extract::ty` has admitted the type, and refusing
+/// any `ir::Ty::NonNull` other than the whole type. Concrete capture admits
+/// `NonNull` as a struct field or `Option` payload too, but family lowering
+/// keeps `NonNull` top-level-only, so its open types (see
+/// [`LoweringCtx::lower_ty`]) and closed types admit the same positions.
 pub(super) fn extract_closed_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     t: ty::Ty<'tcx>,
 ) -> Result<ir::Ty, String> {
     let lowered = extract_any_closed_ty(tcx, t)?;
     refuse_atomic(tcx, t)?;
+    let top_level = usize::from(matches!(lowered, ir::Ty::NonNull { .. }));
+    if lowered.non_null_count() != top_level {
+        return Err(format!(
+            "nested `core::ptr::NonNull` in `{t:?}` is unsupported in family capture"
+        ));
+    }
     Ok(lowered)
 }
 
 /// `extract::ty_nested` for a closed type in family lowering, refusing
 /// atomics (see [`refuse_atomic`]) once `extract::ty_nested` has admitted
-/// the type.
+/// the type, and refusing any `ir::Ty::NonNull` within it (see
+/// [`extract_closed_ty`]).
 fn extract_closed_nested_ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty, String> {
     let lowered = extract_any_closed_nested_ty(tcx, t)?;
     refuse_atomic(tcx, t)?;
+    if lowered.non_null_count() != 0 {
+        return Err(format!(
+            "nested `core::ptr::NonNull` in `{t:?}` is unsupported in family capture"
+        ));
+    }
     Ok(lowered)
 }
 
@@ -329,8 +345,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                     if !adt.repr().transparent() {
                         return Err(format!("NonNull is not #[repr(transparent)]: {t:?}"));
                     }
-                    return Ok(FamilyTy::RawPtr {
-                        mutability: ir::Mutability::Mut,
+                    return Ok(FamilyTy::NonNull {
                         pointee: Box::new(self.lower_nested_ty(pointee)?),
                     });
                 }
@@ -2632,12 +2647,14 @@ fn check_address_of_base_ty(ty: &FamilyTy) -> Result<bool, String> {
             Ok(false)
         }
         FamilyTy::Param(_) => Ok(true),
-        FamilyTy::Ref { .. } | FamilyTy::RawPtr { .. } | FamilyTy::Box(_) | FamilyTy::Vec(_) => {
-            Err(format!(
-                "Rvalue::AddressOf on pointer, reference, or heap-handle type `{ty:?}` is \
-                 unsupported in family capture"
-            ))
-        }
+        FamilyTy::Ref { .. }
+        | FamilyTy::RawPtr { .. }
+        | FamilyTy::NonNull { .. }
+        | FamilyTy::Box(_)
+        | FamilyTy::Vec(_) => Err(format!(
+            "Rvalue::AddressOf on pointer, reference, or heap-handle type `{ty:?}` is \
+             unsupported in family capture"
+        )),
         FamilyTy::Tuple(_) => Err(format!(
             "Rvalue::AddressOf on tuple type `{ty:?}` without a Profile v2 layout is unsupported \
              in family capture"
@@ -2759,6 +2776,10 @@ fn reconstruct_rustc_ty<'tcx>(
             let pt = reconstruct_rustc_ty(tcx, schema, inst_consts, parent_args, pointee)?;
             let mutbl = mutability_to_ast(*mutability)?;
             Ok(ty::Ty::new_ptr(tcx, pt, mutbl))
+        }
+        FamilyTy::NonNull { pointee } => {
+            let pt = reconstruct_rustc_ty(tcx, schema, inst_consts, parent_args, pointee)?;
+            reconstruct_non_null_ty(tcx, pt)
         }
         FamilyTy::Slice(elem) => {
             let el = reconstruct_rustc_ty(tcx, schema, inst_consts, parent_args, elem)?;
@@ -2890,6 +2911,7 @@ pub(super) fn ensure_reconstructible_family_ty<'tcx>(
         FamilyTy::Param(_) => Ok(()),
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
+        | FamilyTy::NonNull { pointee }
         | FamilyTy::Box(pointee) => ensure_reconstructible_family_ty(tcx, pointee),
         FamilyTy::Slice(elem) | FamilyTy::Array { elem, .. } | FamilyTy::Vec(elem) => {
             ensure_reconstructible_family_ty(tcx, elem)
@@ -2931,6 +2953,28 @@ fn int_ty_to_rustc<'tcx>(tcx: TyCtxt<'tcx>, ity: IntTy) -> Result<ty::Ty<'tcx>, 
             return Err(format!("unsupported integer width `{width:?}` in family reconstruction"));
         }
     })
+}
+
+/// The sysroot `core::ptr::NonNull<pointee>` type, reconstructing an
+/// `ir::Ty::NonNull` or `FamilyTy::NonNull`. `NonNull` is declared with
+/// `#[rustc_diagnostic_item = "NonNull"]`
+/// (`library/core/src/ptr/non_null.rs:73`, `rust-lang/rust`
+/// `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), and the item found is pinned
+/// to sysroot `core` as in `mir_shared::is_nonnull_ptr_ty`.
+fn reconstruct_non_null_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    pointee: ty::Ty<'tcx>,
+) -> Result<ty::Ty<'tcx>, String> {
+    let did = tcx
+        .get_diagnostic_item(rustc_span::Symbol::intern("NonNull"))
+        .filter(|&d| {
+            matches!(
+                core_def_path(tcx, d).as_deref(),
+                Some("core::ptr::non_null::NonNull" | "core::ptr::NonNull")
+            )
+        })
+        .ok_or_else(|| "missing `core::ptr::NonNull` item during reconstruction".to_owned())?;
+    Ok(ty::Ty::new_adt(tcx, tcx.adt_def(did), tcx.mk_args(&[pointee.into()])))
 }
 
 fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'tcx>, String> {
@@ -3037,6 +3081,9 @@ fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'
         ir::Ty::RawPtr { mutability, pointee } => {
             let mutbl = mutability_to_ast(*mutability)?;
             ty::Ty::new_ptr(tcx, reconstruct_ir_ty(tcx, pointee)?, mutbl)
+        }
+        ir::Ty::NonNull { pointee } => {
+            reconstruct_non_null_ty(tcx, reconstruct_ir_ty(tcx, pointee)?)?
         }
         ir::Ty::Box { pointee } => {
             let inner = reconstruct_ir_ty(tcx, pointee)?;
@@ -3295,6 +3342,7 @@ fn check_owned_data_family_ty(ty: &FamilyTy, context: &str) -> Result<(), String
         FamilyTy::Param(_) => Ok(()),
         FamilyTy::Ref { .. }
         | FamilyTy::RawPtr { .. }
+        | FamilyTy::NonNull { .. }
         | FamilyTy::Tuple(_)
         | FamilyTy::Slice(_) => Err(format!("{context} type `{ty:?}` is not owned data")),
         FamilyTy::Box(inner) => match inner.as_ref() {
@@ -3363,23 +3411,26 @@ pub(super) fn check_open_size_of_family_ty(ty: &FamilyTy) -> Result<(), String> 
             }
             other => check_owned_data_family_ty(other, "open core::mem::size_of array element"),
         },
-        FamilyTy::RawPtr { pointee, .. } => match pointee.as_ref() {
-            FamilyTy::Slice(elem) => match elem.as_ref() {
-                FamilyTy::Param(_) => Ok(()),
-                FamilyTy::Concrete(inner) if inner.is_sized_no_ref() => Ok(()),
-                other => Err(format!(
-                    "unsupported open core::mem::size_of raw-slice pointee `{other:?}`"
+        // `NonNull<T>` has the layout of `*mut T`.
+        FamilyTy::RawPtr { pointee, .. } | FamilyTy::NonNull { pointee } => {
+            match pointee.as_ref() {
+                FamilyTy::Slice(elem) => match elem.as_ref() {
+                    FamilyTy::Param(_) => Ok(()),
+                    FamilyTy::Concrete(inner) if inner.is_sized_no_ref() => Ok(()),
+                    other => Err(format!(
+                        "unsupported open core::mem::size_of raw-slice pointee `{other:?}`"
+                    )),
+                },
+                FamilyTy::Box(_)
+                | FamilyTy::Vec(_)
+                | FamilyTy::Tuple(_)
+                | FamilyTy::Ref { .. }
+                | FamilyTy::RawPtr { .. } => Err(format!(
+                    "unsupported open core::mem::size_of raw-pointer pointee `{pointee:?}`"
                 )),
-            },
-            FamilyTy::Box(_)
-            | FamilyTy::Vec(_)
-            | FamilyTy::Tuple(_)
-            | FamilyTy::Ref { .. }
-            | FamilyTy::RawPtr { .. } => Err(format!(
-                "unsupported open core::mem::size_of raw-pointer pointee `{pointee:?}`"
-            )),
-            _ => Ok(()),
-        },
+                _ => Ok(()),
+            }
+        }
         FamilyTy::Ref { mutability, pointee } => match pointee.as_ref() {
             FamilyTy::Tuple(_) | FamilyTy::RawPtr { .. } => {
                 Err(format!("unsupported open core::mem::size_of reference pointee `{pointee:?}`"))
@@ -3498,6 +3549,7 @@ fn check_open_data_family_ty(ty: &FamilyTy, context: &str) -> Result<(), String>
         }
         FamilyTy::Ref { .. }
         | FamilyTy::RawPtr { .. }
+        | FamilyTy::NonNull { .. }
         | FamilyTy::Tuple(_)
         | FamilyTy::Slice(_)
         | FamilyTy::Box(_)
@@ -3524,6 +3576,7 @@ fn check_open_pointee_family_ty(ty: &FamilyTy, path: &str) -> Result<(), String>
         }
         FamilyTy::Ref { .. }
         | FamilyTy::RawPtr { .. }
+        | FamilyTy::NonNull { .. }
         | FamilyTy::Tuple(_)
         | FamilyTy::Slice(_)
         | FamilyTy::Box(_)
@@ -3556,7 +3609,12 @@ fn check_open_mem_zeroed_family_ty(ty: &FamilyTy) -> Result<(), String> {
             Ok(())
         }
         FamilyTy::Param(_) => Ok(()),
-        FamilyTy::Tuple(_) | FamilyTy::Slice(_) | FamilyTy::Box(_) | FamilyTy::Vec(_) => {
+        // The all-zero `NonNull<T>` is null, which is not a valid value.
+        FamilyTy::Tuple(_)
+        | FamilyTy::Slice(_)
+        | FamilyTy::Box(_)
+        | FamilyTy::Vec(_)
+        | FamilyTy::NonNull { .. } => {
             Err(format!("unsupported open core::mem::zeroed type `{ty:?}`"))
         }
         FamilyTy::Array { elem, .. } => check_open_data_family_ty(elem, "open core::mem::zeroed"),
@@ -3618,7 +3676,10 @@ fn collect_synthetic_structs_in_ty<'a>(
                 collect_synthetic_structs_in_ty(field, out)?;
             }
         }
-        ir::Ty::Ref { pointee, .. } | ir::Ty::RawPtr { pointee, .. } | ir::Ty::Box { pointee } => {
+        ir::Ty::Ref { pointee, .. }
+        | ir::Ty::RawPtr { pointee, .. }
+        | ir::Ty::Box { pointee }
+        | ir::Ty::NonNull { pointee } => {
             collect_synthetic_structs_in_ty(pointee, out)?;
         }
         ir::Ty::Slice { elem }
@@ -3677,6 +3738,7 @@ fn family_ty_mentions_param(fty: &FamilyTy, slot: usize) -> bool {
         FamilyTy::Param(s) => *s == slot,
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
+        | FamilyTy::NonNull { pointee }
         | FamilyTy::Slice(pointee)
         | FamilyTy::Box(pointee)
         | FamilyTy::Vec(pointee) => family_ty_mentions_param(pointee, slot),
@@ -3922,6 +3984,7 @@ fn visit_concrete_tys_in_family_ty<'a>(
         FamilyTy::Param(_) => {}
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
+        | FamilyTy::NonNull { pointee }
         | FamilyTy::Box(pointee) => visit_concrete_tys_in_family_ty(pointee, f)?,
         FamilyTy::Slice(elem) | FamilyTy::Array { elem, .. } | FamilyTy::Vec(elem) => {
             visit_concrete_tys_in_family_ty(elem, f)?;
@@ -4299,6 +4362,7 @@ fn mentions_rec_binder_id(ty: &FamilyTy, id: u32) -> bool {
         FamilyTy::Param(_) => false,
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
+        | FamilyTy::NonNull { pointee }
         | FamilyTy::Slice(pointee)
         | FamilyTy::Box(pointee)
         | FamilyTy::Vec(pointee) => mentions_rec_binder_id(pointee, id),
@@ -4789,6 +4853,13 @@ pub fn tup_nn<T>(x: NonNull<u8>, y: *const T) -> *const T {
     let _p = (x, y);
     y
 }
+pub struct Holder {
+    pub p: NonNull<u8>,
+}
+pub fn closed_nn<T>(h: Holder, o: Option<NonNull<u8>>, y: *const T) -> *const T {
+    let _ = (h, o);
+    y
+}
 "#;
         run_unit_tcx("nested_non_null_family_test", src, |tcx| {
             let helper = tcx
@@ -4808,6 +4879,29 @@ pub fn tup_nn<T>(x: NonNull<u8>, y: *const T) -> *const T {
                 .lower_ty(tuple_ty)
                 .expect_err("nested NonNull in generic tuple must fail closed");
             assert!(err.contains("NonNull"), "unexpected error: {err}");
+
+            // Concrete capture admits a closed `NonNull` struct field and
+            // `Option<NonNull<T>>`, but family lowering keeps `NonNull`
+            // top-level-only, for closed types too.
+            let closed_fn = tcx
+                .hir_crate_items(())
+                .definitions()
+                .find(|d| tcx.def_path_str(d.to_def_id()) == "closed_nn")
+                .expect("find closed_nn");
+            let mut closed_ctx = LoweringCtx::new(tcx, closed_fn).expect("init LoweringCtx");
+            let closed_body = tcx.mir_drops_elaborated_and_const_checked(closed_fn).borrow();
+            for local in [1, 2] {
+                let t = closed_body.local_decls[mir::Local::from_u32(local)].ty;
+                let concrete = crate::extract::ty(tcx, t);
+                assert!(
+                    concrete.as_ref().is_ok_and(|c| c.non_null_count() == 1),
+                    "concrete capture must admit `{t:?}`: {concrete:?}"
+                );
+                let err = closed_ctx
+                    .lower_ty(t)
+                    .expect_err("closed nested NonNull must fail closed in family capture");
+                assert!(err.contains("nested `core::ptr::NonNull`"), "unexpected error: {err}");
+            }
         });
     }
 
@@ -5040,12 +5134,10 @@ pub fn nested_nn_nn<T>(x: NonNull<NonNull<T>>) -> NonNull<NonNull<T>> {
             let mut ctx = LoweringCtx::new(tcx, helper).expect("init LoweringCtx");
             let mir_body = tcx.mir_drops_elaborated_and_const_checked(helper).borrow();
             let top_nn = mir_body.local_decls[mir::Local::from_u32(1)].ty;
-            assert!(
-                matches!(
-                    ctx.lower_ty(top_nn).expect("top-level open NonNull<T> must lower"),
-                    FamilyTy::RawPtr { mutability: ir::Mutability::Mut, .. }
-                ),
-                "top-level open NonNull<T> must lower to *mut T"
+            assert_eq!(
+                ctx.lower_ty(top_nn).expect("top-level open NonNull<T> must lower"),
+                FamilyTy::NonNull { pointee: Box::new(FamilyTy::Param(0)) },
+                "top-level open NonNull<T> must lower to FamilyTy::NonNull"
             );
             let ref_nn_ty = mir_body.local_decls[mir::Local::from_u32(2)].ty;
             let err = ctx

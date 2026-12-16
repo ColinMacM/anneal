@@ -268,7 +268,7 @@ mutual
     | .tuple fs => mirTyListDepth fs + 1
     | .ref _ p | .rawPtr _ p | .slice p | .array p _ | .vec p | .box p
     | .rangeTo p | .rangeFrom p | .range p | .option p
-    | .recAdt _ p | .unsafeCell p | .atomic p => mirTyDepth p + 1
+    | .recAdt _ p | .unsafeCell p | .atomic p | .nonNull p => mirTyDepth p + 1
     | .struct_ _ fs => mirTyListDepth fs + 1
     | .union_ _ fs => mirTyListDepth fs + 1
     | .adtEnum _ vs => mirTyListDepth vs + 1
@@ -381,7 +381,7 @@ def isFmtFormatter : MirTy → Bool
   | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _
   | .struct_ _ _ | .union_ _ _ | .recAdt _ _ | .recSelf _ | .adtEnum _ _ | .nonZero _ _
   | .float _ | .dynTrait _ | .dynMetadata _ | .simd _ _ _ | .fnDef _ | .fnPtr _
-  | .unsafeCell _ | .atomic _ | .unsupported => false
+  | .unsafeCell _ | .atomic _ | .nonNull _ | .unsupported => false
 
 /-- Single recursive step for `mirTyBeqAt`. -/
 def mirTyBeqStep (ih : MirTy → MirTy → Bool) (a b : MirTy) : Bool :=
@@ -424,6 +424,7 @@ def mirTyBeqStep (ih : MirTy → MirTy → Bool) (a b : MirTy) : Bool :=
   | .fnPtr i₁, .fnPtr i₂ => Nat.beq i₁ i₂
   | .unsafeCell e₁, .unsafeCell e₂ => ih e₁ e₂
   | .atomic e₁, .atomic e₂ => ih e₁ e₂
+  | .nonNull p₁, .nonNull p₂ => ih p₁ p₂
   | .unsupported, .unsupported => true
   | _, _ => false
 
@@ -482,7 +483,8 @@ def mirTyEqExactZero (a b : MirTy) : Option Bool :=
   | .recAdt _ _, .recAdt _ _
   | .adtEnum _ _, .adtEnum _ _
   | .unsafeCell _, .unsafeCell _
-  | .atomic _, .atomic _ => none
+  | .atomic _, .atomic _
+  | .nonNull _, .nonNull _ => none
   | _, _ => some false
 
 /-- Single recursive step for `mirTyEqExact`. -/
@@ -534,6 +536,7 @@ def mirTyEqExactStep (ih : MirTy → MirTy → Option Bool) (a b : MirTy) :
   | .fnPtr i₁, .fnPtr i₂ => some (Nat.beq i₁ i₂)
   | .unsafeCell e₁, .unsafeCell e₂ => ih e₁ e₂
   | .atomic e₁, .atomic e₂ => ih e₁ e₂
+  | .nonNull p₁, .nonNull p₂ => ih p₁ p₂
   | .unsupported, .unsupported => some true
   | _, _ => some false
 
@@ -803,6 +806,7 @@ def sampleTys : List MirTy :=
     .fnPtr 23,
     .unsafeCell (.int .i64 false),
     .atomic .bool,
+    .nonNull (.int .i64 false),
     .unsupported ]
 
 /-- Check pairwise diagonal equality across `tys` under both `mirTyBeqAt` and

@@ -244,6 +244,9 @@ mutual
     | atomic inner =>
       change MirTy.beq inner inner = true
       exact MirTy.beq_refl inner
+    | nonNull pointee =>
+      change MirTy.beq pointee pointee = true
+      exact MirTy.beq_refl pointee
     | unsupported => rfl
 
   theorem MirTy.beqList_refl
@@ -468,6 +471,12 @@ mutual
     | atomic t₁ =>
       cases b with
       | atomic t₂ =>
+        change MirTy.beq t₁ t₂ = true at h
+        rw [MirTy.eq_of_beq h]
+      | _ => cases h
+    | nonNull t₁ =>
+      cases b with
+      | nonNull t₂ =>
         change MirTy.beq t₁ t₂ = true at h
         rw [MirTy.eq_of_beq h]
       | _ => cases h
@@ -976,6 +985,10 @@ mutual
     | atomic inner =>
       dsimp only [collectTy]
       exact ⟨subTable_insertTy (.atomic inner) acc,
+        fun _ h_sub => getElem?_lookupTyId_of_subTable h_sub⟩
+    | nonNull pointee =>
+      dsimp only [collectTy]
+      exact ⟨subTable_insertTy (.nonNull pointee) acc,
         fun _ h_sub => getElem?_lookupTyId_of_subTable h_sub⟩
 
   theorem collectTyList_spec (acc : List MirTy) (tys : List MirTy) :
@@ -1717,6 +1730,9 @@ mutual
     | atomic inner =>
       dsimp only [collectTy]
       exact typesAreCanonical_insertTy (.atomic inner) acc h
+    | nonNull pointee =>
+      dsimp only [collectTy]
+      exact typesAreCanonical_insertTy (.nonNull pointee) acc h
 
   theorem collectTyList_canonical (acc : List MirTy) (tys : List MirTy)
       (h : typesAreCanonical acc = true) :

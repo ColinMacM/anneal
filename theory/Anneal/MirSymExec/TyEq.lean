@@ -153,6 +153,7 @@ match (zero `_sparseCasesOn` helpers). -/
   | .simd _ _ _ => { tag := 31, kind := .opaqueComposite }
   | .unsafeCell _ => { tag := 33, kind := .opaqueComposite }
   | .atomic _ => { tag := 34, kind := .opaqueComposite }
+  | .nonNull _ => { tag := 35, kind := .opaqueComposite }
   | .unsupported => { tag := 32, kind := .leaf }
 
 /-- Kernel-reducible structural equality on `MirTy` via `@Nat.rec` returning
@@ -330,7 +331,8 @@ theorem mirTyEqExact_eq :
         | false => rw [hi] at h; cases h; rfl
         | true => rw [hi] at h; exact mirTyEqExact_eq fuel d1 d2 r h
       | _ => cases h; rfl
-    | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | union_ _ _ | unsafeCell _ | atomic _ =>
+    | adtEnum _ _ | nonZero _ _ | float _ | simd _ _ _ | union_ _ _ | unsafeCell _ | atomic _
+    | nonNull _ =>
       cases b <;> first | (cases h; rfl) | (change none = some r at h; cases h)
     | fmtFormatter =>
       cases b <;> (cases h; rfl)

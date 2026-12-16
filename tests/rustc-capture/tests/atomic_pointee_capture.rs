@@ -184,16 +184,16 @@ fn captures_atomic_raw_pointer_and_non_null_pointees() {
         String::from_utf8_lossy(&out.stderr)
     );
     let manifest = fixture.manifest();
-    for (body, local, operand, size) in [
-        ("::bool_ptr", 0, "bool", 1u32),
-        ("::u64_meta", 1, "u64", 8),
-        ("::i16_ptr", 0, "i16", 2),
-        ("::usize_to_raw", 1, "usize", 8),
-        ("::u64_as", 1, "u64", 8),
-        ("::bool_as_ptr", 0, "bool", 1),
+    for (body, local, operand, size, ptr_kind) in [
+        ("::bool_ptr", 0, "bool", 1u32, "non_null"),
+        ("::u64_meta", 1, "u64", 8, "raw_ptr"),
+        ("::i16_ptr", 0, "i16", 2, "non_null"),
+        ("::usize_to_raw", 1, "usize", 8, "raw_ptr"),
+        ("::u64_as", 1, "u64", 8, "raw_ptr"),
+        ("::bool_as_ptr", 0, "bool", 1, "raw_ptr"),
     ] {
         let ptr = &local_tys(&manifest, body)[local];
-        assert_eq!(ptr["kind"], "raw_ptr", "{body}: {ptr}");
+        assert_eq!(ptr["kind"], ptr_kind, "{body}: {ptr}");
         let pointee = &ptr["pointee"];
         assert_eq!(pointee["kind"], "struct", "{body}: {pointee}");
         let key = format!("anneal:atomic-pointee:v1:core::sync::atomic::Atomic<{operand}>");

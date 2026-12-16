@@ -373,7 +373,7 @@ private theorem refLayoutDataForTy_align (ty : MirTy) :
   | slice _ | str | array _ _ | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
   | option _ | unsupported | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
   | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
-  | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => rfl
+  | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => rfl
   | tuple fs =>
     cases refLayoutDataForTy_tuple fs with
     | inl h => rw [h]; rfl

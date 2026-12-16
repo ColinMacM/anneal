@@ -78,6 +78,7 @@ fn format_ty(ty: &Ty) -> String {
             };
             format!("{prefix}{}", format_ty(pointee))
         }
+        Ty::NonNull { pointee } => format!("NonNull<{}>", format_ty(pointee)),
         Ty::Slice { elem } => format!("[{}]", format_ty(elem)),
         Ty::Str => "str".into(),
         Ty::Vec { elem } => format!("Vec<{}>", format_ty(elem)),

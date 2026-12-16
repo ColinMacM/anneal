@@ -454,7 +454,8 @@ theorem refsValidInMem_array_of_noHeapHandle (m : MemoryState) (elem : MirTy)
   | ref _ _ | rawPtr _ _ | slice _ | str | array _ _ | vec _ | box _
   | rangeTo _ | rangeFrom _ | range _ | option _ | struct_ _ _ | union_ _ _ | recAdt _ _
   | recSelf _ | adtEnum _ _ | nonZero _ _ | float _ | dynTrait _
-  | dynMetadata _ | simd _ _ _ | fnDef _ | fnPtr _ | unsafeCell _ | atomic _ | unsupported =>
+  | dynMetadata _ | simd _ _ _ | fnDef _ | fnPtr _ | unsafeCell _ | atomic _ | nonNull _
+  | unsupported =>
     dsimp only [refAccessSpans]
     cases layoutOfTyV2 _ <;> cases p.allocId <;> rfl
 

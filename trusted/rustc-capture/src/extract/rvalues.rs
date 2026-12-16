@@ -224,7 +224,8 @@ pub(super) fn operand_with_fn_ptrs<'tcx>(
                 | ir::Ty::DynTrait { .. }
                 | ir::Ty::DynMetadata { .. }
                 | ir::Ty::UnsafeCell { .. }
-                | ir::Ty::Atomic { .. } => {
+                | ir::Ty::Atomic { .. }
+                | ir::Ty::NonNull { .. } => {
                     return Err(format!(
                         "constants of compound/pointer type {t:?} are unsupported"
                     ));

@@ -504,6 +504,9 @@ fn rust_ty_str(ty: &Ty) -> String {
             };
             format!("{pfx}{}", rust_ty_str(pointee))
         }
+        Ty::NonNull { pointee } => {
+            format!("core::ptr::NonNull<{}>", rust_ty_str(pointee))
+        }
         Ty::Slice { elem } => format!("[{}]", rust_ty_str(elem)),
         Ty::Str => "str".into(),
         Ty::Vec { elem } => format!("Vec<{}>", rust_ty_str(elem)),

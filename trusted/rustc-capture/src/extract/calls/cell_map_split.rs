@@ -46,7 +46,10 @@ use crate::{
     ctfe,
     extract::{
         RawTerminator, Result,
-        calls::{admit_core_panicking_abort, core_def_path, is_nonnull_ptr_ty, sysroot_core_crate},
+        calls::{
+            admit_core_panicking_abort, cell_ref_non_null_field_ty, core_def_path,
+            is_nonnull_ptr_ty, sysroot_core_crate,
+        },
         closures::{
             ClosureTemps, check_static_closure_def, erase, mentions_closure, plain_closure_def,
         },
@@ -1231,16 +1234,24 @@ pub(in crate::extract) fn lower_cell_map_split_call<'tcx>(
 
     let callback = resolve_map_split_callback(tcx, typing_env, f_ty, val_ref_raw, ab_raw, label)?;
 
+    // The `NonNull` fields of the cell-reference handles keep the raw-pointer
+    // model type that the handle struct lowering gives them
+    // (`cell_ref_non_null_field_ty`), so the locals copied from and moved
+    // into those fields use it too.
+    let nn_field_ty = |t| {
+        cell_ref_non_null_field_ty(tcx, t)
+            .unwrap_or_else(|| Err(format!("{label}: `{t:?}` is not NonNull")))
+    };
     let orig_ir = ty(tcx, orig_raw_ty)?;
-    let val_ptr_ir = ty(tcx, orig_fields.non_null_raw)?;
+    let val_ptr_ir = nn_field_ty(orig_fields.non_null_raw)?;
     let val_ref_ir = ty(tcx, val_ref_raw)?;
     let borrow_ir = ty(tcx, orig_fields.borrow_raw)?;
     let cell_ref_ir = ty(tcx, orig_fields.cell_ref_raw)?;
     let a_ref_ir = ty(tcx, a_ref_raw)?;
     let b_ref_ir = ty(tcx, b_ref_raw)?;
     let ab_ir = ty(tcx, ab_raw)?;
-    let a_nn_ir = ty(tcx, u_fields.non_null_raw)?;
-    let b_nn_ir = ty(tcx, v_fields.non_null_raw)?;
+    let a_nn_ir = nn_field_ty(u_fields.non_null_raw)?;
+    let b_nn_ir = nn_field_ty(v_fields.non_null_raw)?;
     let ref_u_ir = ty(tcx, ref_u_raw)?;
     let ref_v_ir = ty(tcx, ref_v_raw)?;
     let isize_ty = ir::Ty::Int(IntTy { width: IntWidth::Isize, signed: true });

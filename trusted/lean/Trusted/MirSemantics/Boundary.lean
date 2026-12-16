@@ -533,7 +533,7 @@ mutual
       tyListDynTraitIdsAdmittedV2 vtables fs
     | .ref _ p | .rawPtr _ p | .slice p | .array p _ | .vec p | .box p
     | .rangeTo p | .rangeFrom p | .range p | .option p
-    | .unsafeCell p | .atomic p =>
+    | .unsafeCell p | .atomic p | .nonNull p =>
       tyDynTraitIdsAdmittedV2 vtables p
     | .recAdt _ defn => tyDynTraitIdsAdmittedV2 vtables defn
     | .bool
@@ -705,6 +705,7 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .manuallyDropIntoInner ty
   | .manuallyDropDeref _ ty
   | .nonNullNewUnchecked ty
+  | .nonNullNew ty | .nonNullAsRef _ ty | .nonNullEq ty | .ptrAsRef _ _ ty
   | .unsafeCellNew ty | .unsafeCellGet ty | .unsafeCellRawGet ty
   | .unsafeCellGetMut ty | .unsafeCellIntoInner ty
   | .cellNew ty | .cellAsPtr ty | .cellGet ty | .cellSet ty

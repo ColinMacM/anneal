@@ -137,20 +137,20 @@ theorem positive_core_scalar_ops_canaries :
 
 /-- Positive canary for `nonNullNewUnchecked`: a non-null provenance-free
 pointer (such as `NonNull::dangling`'s address) and a pointer in bounds or one
-past the end of a live allocation pass through unchanged as the `*mut T` model
-of `NonNull<T>`. -/
+past the end of a live allocation pass through unchanged as a `NonNull<T>`
+(`MirTy.nonNull`). -/
 theorem sanity_step_v2_non_null_new_unchecked_ok :
     let u8Ty : MirTy := .int .i8 false
     execCoreCallOp (v2MemOf v2MutInit4Alloc) (.nonNullNewUnchecked u8Ty)
-      [(.rawPtr .mut u8Ty, .ptr ⟨none, 8, .isize⟩)] (.rawPtr .mut u8Ty) =
+      [(.rawPtr .mut u8Ty, .ptr ⟨none, 8, .isize⟩)] (.nonNull u8Ty) =
       .ok (.ptr ⟨none, 8, .isize⟩) ∧
     execCoreCallOp (v2MemOf v2MutInit4Alloc) (.nonNullNewUnchecked u8Ty)
-      [(.rawPtr .mut u8Ty, .ptr ⟨some 1, 4, .isize⟩)] (.rawPtr .mut u8Ty) =
+      [(.rawPtr .mut u8Ty, .ptr ⟨some 1, 4, .isize⟩)] (.nonNull u8Ty) =
       .ok (.ptr ⟨some 1, 4, .isize⟩) ∧
     execCoreCallOp (v2MemOf v2MutInit4Alloc)
       (.nonNullNewUnchecked (.slice u8Ty))
       [(.rawPtr .mut (.slice u8Ty), .slicePtr ⟨some 1, 0, .isize⟩ 4)]
-      (.rawPtr .mut (.slice u8Ty)) =
+      (.nonNull (.slice u8Ty)) =
       .ok (.slicePtr ⟨some 1, 0, .isize⟩ 4) :=
   ⟨rfl, rfl, rfl⟩
 

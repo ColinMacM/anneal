@@ -363,12 +363,10 @@ target_file = "trusted/rustc-capture/src/ir/body.rs"
 mode = "unit"
 description = "Body::try_new enforces check_move_definitely_disjoint on CoreCallOp::PtrCast"
 anchor = """
-                        | CoreCallOp::PtrCopyFromNonoverlapping { .. }
-                        | CoreCallOp::NonNullNewUnchecked { .. }
+                        | CoreCallOp::PtrAsRef { .. }
                         | CoreCallOp::PtrCast { .. }"""
 replacement = """
-                        | CoreCallOp::PtrCopyFromNonoverlapping { .. }
-                        | CoreCallOp::NonNullNewUnchecked { .. }"""
+                        | CoreCallOp::PtrAsRef { .. }"""
 unit_test_name = "ir::tests::core_calls::raw_ptr_core_calls_enforce_move_definitely_disjoint"
 
 [[guards]]
@@ -649,3 +647,77 @@ replacement = """
                                 let _ = dst_ty;
                             }"""
 unit_test_name = "ir::tests::body_places::set_discriminant_validates_enum_types_and_variant_bounds"
+
+[[guards]]
+guard_id = "extract_ir_non_null_new_unchecked_non_null_dst"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "Body::try_new requires NonNull::new_unchecked to write a MirTy.nonNull destination, not the *mut T it was once modeled as"
+anchor = """
+                            CoreCallOp::NonNullNewUnchecked { pointee },
+                            [Ty::RawPtr { mutability: Mutability::Mut, pointee: arg_pt }],
+                        ) if **arg_pt == *pointee
+                            && (pointee.is_supported_v2_pointee()
+                                || matches!(
+                                    pointee,
+                                    Ty::Slice { elem } if elem.is_sized_no_ref()
+                                )
+                                || matches!(pointee, Ty::Str))
+                            && dst_ty == Ty::NonNull { pointee: Box::new(pointee.clone()) } => {}"""
+replacement = """
+                            CoreCallOp::NonNullNewUnchecked { pointee },
+                            [Ty::RawPtr { mutability: Mutability::Mut, pointee: arg_pt }],
+                        ) if **arg_pt == *pointee
+                            && (pointee.is_supported_v2_pointee()
+                                || matches!(
+                                    pointee,
+                                    Ty::Slice { elem } if elem.is_sized_no_ref()
+                                )
+                                || matches!(pointee, Ty::Str)) => {}"""
+unit_test_name = "ir::tests::core_scalar_slice_and_size_of_signature_guards"
+
+[[guards]]
+guard_id = "extract_ir_non_null_as_ref_receiver_mutability"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "Body::try_new requires NonNull::as_mut's receiver to be &mut NonNull<T>, so a &mut T is never derived through a shared borrow"
+anchor = """
+                        ) if mode == AliasingMode::TreeBorrowsV3
+                            && arg_mut == mutability
+                            && **recv == Ty::NonNull { pointee: Box::new(pointee.clone()) }"""
+replacement = """
+                        ) if mode == AliasingMode::TreeBorrowsV3
+                            && **recv == Ty::NonNull { pointee: Box::new(pointee.clone()) }"""
+unit_test_name = "ir::tests::core_calls::non_null_and_ptr_as_ref_core_calls_require_tree_borrows"
+
+[[guards]]
+guard_id = "extract_ir_ptr_as_ref_const_to_mut_refused"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "Body::try_new refuses a PtrAsRef that derives Option<&mut T> from a *const T"
+anchor = """
+                            && !(*ptr_mutability == Mutability::Shared
+                                && *ref_mutability == Mutability::Mut)"""
+replacement = ""
+unit_test_name = "ir::tests::core_calls::non_null_and_ptr_as_ref_core_calls_require_tree_borrows"
+
+[[guards]]
+guard_id = "extract_ir_non_null_eq_operand_types"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "Body::try_new requires both <NonNull<T> as PartialEq>::eq operands to be &NonNull<T> of the same pointee"
+anchor = """
+                            && **lhs == Ty::NonNull { pointee: Box::new(pointee.clone()) }
+                            && lhs == rhs"""
+replacement = """
+                            && **lhs == Ty::NonNull { pointee: Box::new(pointee.clone()) }"""
+unit_test_name = "ir::tests::core_calls::non_null_and_ptr_as_ref_core_calls_require_tree_borrows"
+
+[[guards]]
+guard_id = "extract_ir_non_null_cast_sized_dst"
+target_file = "trusted/rustc-capture/src/ir/body.rs"
+mode = "unit"
+description = "Body::try_new requires NonNull::cast to produce a thin NonNull<U> (sized U), never inventing slice or str metadata"
+anchor = "                            Ty::NonNull { pointee: dst_pt } => dst_pt.is_sized(),"
+replacement = "                            Ty::NonNull { pointee: _ } => true,"
+unit_test_name = "ir::tests::core_scalar_slice_and_size_of_signature_guards"

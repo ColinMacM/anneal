@@ -481,7 +481,8 @@ noncomputable def projectMemoryLayoutV2 :
 
 /-- The byte offset of the `Some` payload within an `Option<inner>` in Profile
 v2 memory, following `layoutOfTyV2` and `decodeValV2`: `0` for the niche of
-`&T` and `Box<T>` (a null pointer) and of `Vec<T>` (capacity `2^63`), and the
+`&T`, `Box<T>`, and `NonNull<T>` (a null pointer) and of `Vec<T>` (capacity
+`2^63`), and the
 tag size `2^align` for a direct-tag layout. `Option<bool>`, `Option<()>`, and
 payloads without an `Option` layout have none.
 
@@ -491,7 +492,7 @@ reading `cap`, so in-place payload projection on `Option<Vec<ZST>>` is left
 unsupported. -/
 noncomputable def optionSomeOffsetV2 (inner : MirTy) : Option Nat :=
   match inner with
-  | .ref _ _ | .box _ => some 0
+  | .ref _ _ | .box _ | .nonNull _ => some 0
   | .vec e =>
     match layoutOfTyV2 e with
     | some lay => if Nat.beq lay.size 0 then none else some 0
@@ -2049,7 +2050,7 @@ noncomputable def tbDowncastOptionTag (st : StateTb) (aid base : Nat)
     | .ok allBytes =>
       let (tagRel, tagSz, needNoProv) :=
         match inner with
-        | .ref _ _ | .box _ => (0, 8, false)
+        | .ref _ _ | .box _ | .nonNull _ => (0, 8, false)
         | .vec _ => (vecCapOffsetV2, 8, true)
         | _ => (0, someOff, true)
       match tbAccessMem st (Option.some aid) tagOpt (base + tagRel) tagSz .read with
@@ -2059,7 +2060,8 @@ noncomputable def tbDowncastOptionTag (st : StateTb) (aid base : Nat)
         if needNoProv && !tbBytesHaveNoProv tagBytes then .error .unsupported
         else match inner, initBytes? tagBytes with
           | _, Option.none => .error .undefined
-          | .ref _ _, Option.some raw | .box _, Option.some raw =>
+          | .ref _ _, Option.some raw | .box _, Option.some raw
+          | .nonNull _, Option.some raw =>
             match readPtrProv? tagBytes with
             | Option.some prov =>
               if prov.isNone && Nat.beq (decodeUInt profileV2TargetEndian raw) 0 then .error .undefined

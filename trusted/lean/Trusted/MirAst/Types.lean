@@ -530,6 +530,24 @@ Constructor correspondence:
 
   Profile v2 restricts `T` to primitive integer types (excluding
   `NonZero<char>`).
+- `.nonNull pointee` corresponds to `core::ptr::NonNull<pointee>`
+  (`library/core/src/ptr/non_null.rs:12,71-76`, `rust-lang/rust`
+  `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+
+  > "/// `*mut T` but non-zero and [covariant]."
+  > "#[repr(transparent)]
+  > #[rustc_nonnull_optimization_guaranteed]
+  > #[rustc_diagnostic_item = "NonNull"]
+  > pub struct NonNull<T: PointeeSized> {
+  >     pointer: crate::pattern_type!(*const T is !null),
+  > }"
+
+  It has the layout and value representation of `.rawPtr .mut pointee` (a
+  thin `Val.ptr`, or a wide `Val.slicePtr` for a `[T]` or `str` pointee),
+  except that a null pointer is not a valid value
+  (`Trusted.MirSemantics.checkValV2`, `decodeValV2`), which gives
+  `Option<NonNull<T>>` (`.option (.nonNull pointee)`) the null-pointer niche.
+  Like a raw pointer, it carries no validity invariant on its target.
 - `.float w` corresponds to `TyKind::Float(FloatTy::F32)` (`f32`) or
   `TyKind::Float(FloatTy::F64)` (`f64`) (Profile v2). A float value is
   its raw bit pattern (`Val.scalar` of width `w.bitsWidth`, unsigned), so
@@ -633,6 +651,7 @@ inductive MirTy where
   | fnPtr (id : Nat)
   | unsafeCell (inner : MirTy)
   | atomic (inner : MirTy)
+  | nonNull (pointee : MirTy)
   | unsupported
 
 /-- Atomic memory ordering (`core::sync::atomic::Ordering`), distinct from
@@ -777,6 +796,7 @@ mutual
     | .fnPtr i₁, .fnPtr i₂ => Nat.beq i₁ i₂
     | .unsafeCell i₁, .unsafeCell i₂ => MirTy.beq i₁ i₂
     | .atomic i₁, .atomic i₂ => MirTy.beq i₁ i₂
+    | .nonNull p₁, .nonNull p₂ => MirTy.beq p₁ p₂
     | .unsupported, .unsupported => true
     | _, _ => false
 

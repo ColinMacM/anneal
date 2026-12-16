@@ -102,7 +102,7 @@ effective pointee address `SymValV2` and pointee type, returning
                               | some (.partialTuple _) => none
                           | .i8 | .i16 | .i32 | .i64 | .i128 => none
                         | .bool | .unit | .never | .char | .str | .ordering
-                        | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _
+                        | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .slice _
                         | .array _ _ | .vec _ | .box _ | .rangeTo _ | .rangeFrom _
                         | .range _ | .option _ | .struct_ _ _ | .recAdt _ _
                         | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .adtEnum _ _ | .unsupported | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
@@ -415,7 +415,7 @@ locals and `SymMemV2`. -/
                 appendObs opObs [.reborrowValid mem srcMut .str sv])
             else none
           | .bool | .int _ _ | .unit | .never | .char | .ordering
-          | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .array _ _
+          | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .array _ _
           | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _
           | .option _ | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _
           | .adtEnum _ _ | .unsupported =>
@@ -430,7 +430,7 @@ locals and `SymMemV2`. -/
               some (.sliceLen sv, slots1, appendObs opObs [.checkVal sv srcTy])
             else none
           | .bool | .int _ _ | .unit | .never | .char | .str | .ordering
-          | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .array _ _
+          | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .array _ _
           | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _
           | .option _ | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _
           | .adtEnum _ _ | .unsupported =>
@@ -440,7 +440,7 @@ locals and `SymMemV2`. -/
         | .bool | .int _ _ | .unit | .never | .char | .str
         | .ordering | .enum _ | .tuple _ | .slice _ | .array _ _ | .vec _
         | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _
-        | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .adtEnum _ _ | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _
+        | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .adtEnum _ _ | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ | .nonNull _
         | .unsupported => none
   | .binaryOp op lhs rhs =>
     if isNotOffsetBinOp op then

@@ -940,7 +940,7 @@ private theorem derefOperand_srcPlaceCopySpanV2 {bodyLocals : List MirTy}
             | bool | int _ _ | unit | never | char | str | ordering | enum _
             | tuple _ | slice _ | array _ _ | vec _ | box _ | rangeTo _
             | rangeFrom _ | range _ | option _ | struct_ _ _ | recAdt _ _
-            | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | adtEnum _ _ | unsupported | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => cases hBase
+            | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | adtEnum _ _ | unsupported | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => cases hBase
           cases rest with
           | nil =>
             cases hCond : (!isUnsizedTy ptBase && (layoutOfTyV2 ptBase).isSome) with
@@ -990,7 +990,7 @@ private theorem derefOperand_srcPlaceCopySpanV2 {bodyLocals : List MirTy}
                   | bool | int _ _ | unit | never | char | str | ordering
                   | enum _ | tuple _ | ref _ _ | rawPtr _ _ | array _ _
                   | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
-                  | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _
+                  | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _
                   | adtEnum _ _ | unsupported => cases hSlTy
                 cases hBad : (isUnsizedTy sElem || isRefTy sElem ||
                     (layoutOfTyV2 sElem).isNone) with
@@ -1077,7 +1077,7 @@ private theorem derefOperand_srcPlaceCopySpanV2 {bodyLocals : List MirTy}
                         | bool | unit | never | char | str | ordering | enum _
                         | tuple _ | ref _ _ | rawPtr _ _ | slice _ | array _ _
                         | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
-                        | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _
+                        | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _
                         | adtEnum _ _ | unsupported => cases hRes
                     | deref | field _ _ | subslice _ _ _ | downcast _ | unsupported => cases hRes
 
@@ -1280,7 +1280,7 @@ theorem operandSafeForLocal_props {bodyLocals : List MirTy}
                                         | slice _ | array _ _ | vec _ | box _
                                         | rangeTo _ | rangeFrom _ | range _
                                         | option _ | struct_ _ _ | recAdt _ _
-                                        | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | adtEnum _ _ | unsupported | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => cases hRes
+                                        | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | adtEnum _ _ | unsupported | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => cases hRes
                                     | deref | field _ _ | subslice _ _ _ | downcast _ | unsupported => cases hRes
                     | nil =>
                       cases hAsPR : asPtrOrRefTy? baseTy with
@@ -1395,7 +1395,7 @@ theorem operandSafeForLocal_props {bodyLocals : List MirTy}
                                   | bool | unit | never | char | str | ordering | enum _
                                   | tuple _ | ref _ _ | rawPtr _ _ | slice _ | array _ _
                                   | vec _ | box _ | rangeTo _ | rangeFrom _ | range _
-                                  | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _
+                                  | option _ | struct_ _ _ | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _
                                   | adtEnum _ _ | unsupported => cases hIdxSafe
                               | deref | field _ _ | subslice _ _ _ | downcast _ | unsupported => cases hSafeR
                   exact ⟨hPtrOk, hIdxOk, .inr (.inr ⟨aid, off, sz, hSrcSpan⟩)⟩
@@ -1700,7 +1700,7 @@ theorem checkAggregateCopyHazardLoopV2_of_constOrImm_memRange
           | bool | int _ _ | unit | never | char | str | ordering | enum _
           | ref _ _ | rawPtr _ _ | slice _ | array _ _ | vec _ | box _
           | rangeTo _ | rangeFrom _ | range _ | option _ | struct_ _ _
-          | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | adtEnum _ _ | unsupported | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => cases hSub
+          | recAdt _ _ | recSelf _ | nonZero _ _ | float _ | simd _ _ _ | dynTrait _ | dynMetadata _ | adtEnum _ _ | unsupported | fmtFormatter | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => cases hSub
     cases hSpan with
     | inl hConst =>
       let ⟨c, hOpEq, _⟩ := hConst

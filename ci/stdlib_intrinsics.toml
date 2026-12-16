@@ -1366,6 +1366,92 @@ params = [
   { name = "pointee", kind = "ty" },
 ]
 
+# `NonNull::add` (`PtrAdd`), `NonNull::slice_from_raw_parts`
+# (`PtrSliceFromRawParts`), and `NonNull::{cast, as_ptr}` (`PtrCast`) reuse
+# the raw-pointer ops on a `MirTy.nonNull` argument.
+
+[[intrinsics]]
+id = "non_null_new"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "nonNullNew"
+rust_variant = "NonNullNew"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::ptr::non_null::NonNull::<T>::new"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Builds Option<NonNull<T>> through the null-pointer niche."
+params = [
+  { name = "pointee", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "non_null_as_ref"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "nonNullAsRef"
+rust_variant = "NonNullAsRef"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = [
+  "core::ptr::non_null::NonNull::<T>::as_ref",
+  "core::ptr::non_null::NonNull::<T>::as_mut",
+]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Creates a reference from a raw NonNull pointer (Tree Borrows retag)."
+params = [
+  { name = "mutability", kind = "mutability" },
+  { name = "pointee", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "non_null_eq"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "nonNullEq"
+rust_variant = "NonNullEq"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::ptr::non_null::<impl core::cmp::PartialEq for NonNull<T>>::eq"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Compares raw pointer addresses read through references."
+params = [
+  { name = "pointee", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "ptr_as_ref"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "raw_ptr"
+lean_ctor = "ptrAsRef"
+rust_variant = "PtrAsRef"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = [
+  "core::ptr::const_ptr::<impl *const T>::as_ref",
+  "core::ptr::mut_ptr::<impl *mut T>::as_ref",
+  "core::ptr::mut_ptr::<impl *mut T>::as_mut",
+]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Creates an optional reference from a possibly-null raw pointer."
+params = [
+  { name = "ptr_mutability", kind = "mutability" },
+  { name = "ref_mutability", kind = "mutability" },
+  { name = "pointee", kind = "ty" },
+]
+
 [[intrinsics]]
 id = "hint_unreachable_unchecked"
 tier = "tier2_intrinsic"

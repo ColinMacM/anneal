@@ -407,7 +407,7 @@ private theorem isU32Ty_eq {ty : MirTy} (h : isU32Ty ty = true) :
   | range _ => cases h
   | option _ => cases h
   | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _
-  | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => cases h
+  | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => cases h
   | unsupported => cases h
 
 private noncomputable def isCopy1To0Stmt : StatementKind → Bool

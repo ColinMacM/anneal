@@ -685,6 +685,9 @@ fn render_family_ty(ty: &FamilyTy) -> Result<String, String> {
             mutability_name(*mutability)?,
             render_family_ty(pointee)?
         ),
+        FamilyTy::NonNull { pointee } => {
+            format!("(Trusted.MirAst.MirTy.nonNull {})", render_family_ty(pointee)?)
+        }
         FamilyTy::Slice(elem) => {
             format!("(Trusted.MirAst.MirTy.slice {})", render_family_ty(elem)?)
         }
@@ -794,6 +797,9 @@ fn render_ir_ty(ty: &Ty) -> Result<String, String> {
             format!("(Trusted.MirAst.MirTy.unsafeCell {})", render_ir_ty(inner)?)
         }
         Ty::Atomic { inner } => format!("(Trusted.MirAst.MirTy.atomic {})", render_ir_ty(inner)?),
+        Ty::NonNull { pointee } => {
+            format!("(Trusted.MirAst.MirTy.nonNull {})", render_ir_ty(pointee)?)
+        }
         Ty::RecAdt { id, defn } => {
             format!("(Trusted.MirAst.MirTy.recAdt {id} {})", render_ir_ty(defn)?)
         }

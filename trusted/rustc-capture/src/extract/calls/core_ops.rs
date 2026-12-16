@@ -684,9 +684,9 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing type argument in {path}"))?;
             let ty_ir = ty(tcx, arg_ty)?;
-            // `ty` admits a top-level `NonNull<T>` as `*mut T`, whose
-            // all-zero value (null) the model would accept; `rustc`'s
-            // `assert_zero_valid` aborts instead, so refuse it.
+            // The all-zero value of a `NonNull<T>` is null, which is not a
+            // valid value; `rustc`'s `assert_zero_valid` aborts, so refuse
+            // it here rather than leave it to the model's decode check.
             if is_zeroed && is_nonnull_ptr_ty(tcx, arg_ty) {
                 return Err(format!("unsupported {path} type {arg_ty:?}: null NonNull"));
             }
@@ -1062,6 +1062,37 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::PtrIsNull {
                 mutability,
+                pointee: ty(tcx, pt)?,
+            })
+        }
+        // `<*const T>::as_ref(self) -> Option<&T>`,
+        // `<*mut T>::as_ref(self) -> Option<&T>`, and
+        // `<*mut T>::as_mut(self) -> Option<&mut T>`
+        // (`library/core/src/ptr/const_ptr.rs:266-270`,
+        // `library/core/src/ptr/mut_ptr.rs:262-266,583-587`, `rust-lang/rust`
+        // `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+        // "if self.is_null() { None } else { unsafe { Some(&*self) } }" and
+        // "if self.is_null() { None } else { unsafe { Some(&mut *self) } }".
+        "core::ptr::const_ptr::<impl *const T>::as_ref"
+        | "core::ptr::mut_ptr::<impl *mut T>::as_ref"
+        | "core::ptr::mut_ptr::<impl *mut T>::as_mut" => {
+            let ptr_mutability = if path.contains("mut_ptr") {
+                ir::Mutability::Mut
+            } else {
+                ir::Mutability::Shared
+            };
+            let ref_mutability = if path.ends_with("::as_mut") {
+                ir::Mutability::Mut
+            } else {
+                ir::Mutability::Shared
+            };
+            let pt = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing pointee type in {path}"))?;
+            Ok(ir::CoreCallOp::PtrAsRef {
+                ptr_mutability,
+                ref_mutability,
                 pointee: ty(tcx, pt)?,
             })
         }

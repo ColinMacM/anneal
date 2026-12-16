@@ -384,7 +384,7 @@ theorem ErasureInternal.evalConstLit_checkVal (mty : MirTy) (lit : ConstLit) (v 
   | never | tuple _ | ref _ _ | rawPtr _ _ | slice _ | str | rangeTo _ | rangeFrom _
   | array _ _ | unsupported | option _ | range _ | box _ | vec _
   | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _ | nonZero _ _ | float _
-  | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ =>
+  | dynTrait _ | dynMetadata _ | fmtFormatter | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
       cases lit <;> cases h
 
 theorem ErasureInternal.evalIntToIntCast_checkVal (v : Val) (castTy : MirTy) (res : Val)
@@ -414,7 +414,7 @@ theorem ErasureInternal.evalIntToIntCast_checkVal (v : Val) (castTy : MirTy) (re
       | array _ _ | unsupported | option _ | range _ | box _ | vec _
       | struct_ _ _ | recAdt _ _ | recSelf _ | adtEnum _ _
       | nonZero _ _ | float _ | dynTrait _ | dynMetadata _ | fmtFormatter
-      | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ => cases h
+      | simd _ _ _ | fnDef _ | fnPtr _ | union_ _ _ | unsafeCell _ | atomic _ | nonNull _ => cases h
 
 mutual
 theorem toClosedMirTy?_isClosed :
@@ -1744,7 +1744,7 @@ theorem checkVal_implies_checkValAgainstSpec :
                           | fmtFormatter
                           | fnDef _
                           | fnPtr _
-                          | union_ _ _ | simd _ _ _ | unsafeCell _ | atomic _ =>
+                          | union_ _ _ | simd _ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
                               cases hSupp
                           | int w s =>
                               cases cb with
@@ -1764,7 +1764,7 @@ theorem checkVal_implies_checkValAgainstSpec :
                               | fmtFormatter
                               | fnDef _
                               | fnPtr _
-                              | union_ _ _ | simd _ _ _ | unsafeCell _ | atomic _ =>
+                              | union_ _ _ | simd _ _ _ | unsafeCell _ | atomic _ | nonNull _ =>
                                   cases hSupp
                               | bool =>
                                   have haEq := toClosedMirTy?_eq_int ha

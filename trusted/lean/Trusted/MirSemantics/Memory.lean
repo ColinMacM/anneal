@@ -374,6 +374,9 @@ mutual
   raw-pointer freshness tracking. -/
   noncomputable def tyHasRawPtrV2 : MirTy → Bool
     | .rawPtr _ _ => true
+    -- A `NonNull<T>` is a raw pointer for aliasing purposes: its target has
+    -- no validity invariant and it converts freely to and from `*mut T`.
+    | .nonNull _ => true
     | .array elem _ => tyHasRawPtrV2 elem
     | .option e | .rangeTo e | .rangeFrom e | .range e => tyHasRawPtrV2 e
     | .tuple fs => tyListHasRawPtrV2 fs
@@ -416,6 +419,7 @@ mutual
   Kept exhaustive over `MirTy`. -/
   noncomputable def tyHasRawPtrTb : MirTy → Bool
     | .rawPtr _ _ => true
+    | .nonNull _ => true
     | .ref _ pt => tyHasRawPtrTb pt
     | .slice elem => tyHasRawPtrTb elem
     | .array elem _ => tyHasRawPtrTb elem
@@ -457,7 +461,7 @@ mutual
   sibling-field raw pointers). Kept exhaustive over `MirTy`. -/
   noncomputable def tyHasHeapHandleTb : MirTy → Bool
     | .vec _ | .box _ => true
-    | .ref _ pt | .rawPtr _ pt => tyHasHeapHandleTb pt
+    | .ref _ pt | .rawPtr _ pt | .nonNull pt => tyHasHeapHandleTb pt
     | .slice elem | .array elem _ | .option elem
     | .rangeTo elem | .rangeFrom elem | .range elem => tyHasHeapHandleTb elem
     | .tuple fs | .struct_ _ fs | .union_ _ fs | .adtEnum _ fs => tyListHasHeapHandleTb fs

@@ -1414,6 +1414,7 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
   | .arrayEq _ _, _ | .partialEqNe _, _ | .ptrCast _, _
   | .ptrNull _ _, _ | .ptrIsNull _ _, _ | .ptrIsAligned _ _, _
   | .ptrSliceFromRawParts _ _, _ | .nonNullNewUnchecked _, _
+  | .nonNullNew _, _
   | .manuallyDropNew _, _ | .manuallyDropIntoInner _, _
   | .optionUnwrap _, _ | .tryBranchOption _, _ | .fromResidualOption _, _
   | .tryBranchResult _ _, _ | .fromResidualResult _ _, _

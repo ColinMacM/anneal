@@ -111,11 +111,21 @@ allow_unstable_features = ["register_tool"]
 
 [[guards]]
 guard_id = "extract_non_null_pointee_nested_refused"
-target_file = "trusted/rustc-capture/src/extract/calls/non_null.rs"
+target_file = "trusted/rustc-capture/src/ir/types.rs"
 mode = "capture"
-description = "a top-level NonNull<T> lowers its pointee as a raw-pointer pointee (ty_in unless atomic), so NonNull<NonNull<U>> stays refused"
-anchor = "        raw_ptr_pointee_ty(tcx, pointee, &mut Vec::new())?"
-replacement = "        crate::extract::types::ty(tcx, pointee)?"
+description = "ir::Ty::is_supported_v2_local admits a NonNull<T> only for raw-pointer pointees, so NonNull<NonNull<U>> stays refused"
+anchor = """
+            Self::NonNull { pointee } => match &**pointee {
+                Self::Slice { elem } => elem.is_supported_v2_pointee(),
+                Self::Str => true,
+                other => other.is_supported_v2_pointee(),
+            },"""
+replacement = """
+            Self::NonNull { pointee } => match &**pointee {
+                Self::Slice { elem } => elem.is_supported_v2_pointee(),
+                Self::Str => true,
+                other => other.is_supported_v2_pointee() || matches!(other, Self::NonNull { .. }),
+            },"""
 negative_source = """
 pub fn selected(
     p: core::ptr::NonNull<core::ptr::NonNull<u8>>,
@@ -123,15 +133,13 @@ pub fn selected(
     p
 }
 """
-expected_baseline_diagnostic = "ptr::NonNull<u8>"
-expected_fallback_diagnostic = "outside the Profile v2 type fragment"
-allow_downstream_fallback = true
+expected_baseline_diagnostic = "is outside the Profile v2 type fragment"
 
 [[guards]]
 guard_id = "extract_non_null_mem_zeroed_refused"
 target_file = "trusted/rustc-capture/src/extract/calls/core_ops.rs"
 mode = "capture"
-description = "core_call_op refuses mem::zeroed::<NonNull<T>>(), whose null result the *mut T model would accept"
+description = "core_call_op refuses mem::zeroed::<NonNull<T>>(), whose null result rustc's assert_zero_valid aborts on"
 anchor = "            if is_zeroed && is_nonnull_ptr_ty(tcx, arg_ty) {"
 replacement = "            if false {"
 negative_source = """

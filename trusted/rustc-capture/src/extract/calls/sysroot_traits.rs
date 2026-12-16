@@ -759,6 +759,27 @@ pub(in crate::extract) fn try_verify_sysroot_partial_eq_call<'tcx>(
     }
     let in0 = ty(tcx, sig.inputs()[0])?;
     let in1 = ty(tcx, sig.inputs()[1])?;
+    // `<NonNull<T> as PartialEq>::eq(&self, &Self)`. `ty` lowers only
+    // sysroot `core::ptr::NonNull<T>` to `ir::Ty::NonNull`, and the impl
+    // resolved above is in sysroot `core`; neither the trait nor the type is
+    // local, so it is the sole impl
+    // (`library/core/src/ptr/non_null.rs:1709-1716`, `rust-lang/rust`
+    // `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+    // "impl<T: PointeeSized> PartialEq for NonNull<T> {" ...
+    // "fn eq(&self, other: &Self) -> bool {
+    //     self.as_ptr() == other.as_ptr()
+    // }". The defaulted `ne` stays refused. `ir::Body::try_new` admits the
+    // thin (sized `T`) case under Profile v3 Tree Borrows.
+    if !is_ne
+        && let (
+            ir::Ty::Ref { mutability: ir::Mutability::Shared, pointee: pt0 },
+            ir::Ty::Ref { mutability: ir::Mutability::Shared, pointee: pt1 },
+        ) = (&in0, &in1)
+        && pt0 == pt1
+        && let ir::Ty::NonNull { pointee } = &**pt0
+    {
+        return Ok(Some(ir::CoreCallOp::NonNullEq { pointee: (**pointee).clone() }));
+    }
     match (&in0, &in1) {
         (
             ir::Ty::Ref {

@@ -290,6 +290,12 @@ pub enum FamilyTy {
         mutability: ir::Mutability,
         pointee: Box<FamilyTy>,
     },
+    /// `core::ptr::NonNull<pointee>` (`ir::Ty::NonNull`), admitted only as
+    /// the whole type of a top-level position (see
+    /// `lower::LoweringCtx::lower_ty`).
+    NonNull {
+        pointee: Box<FamilyTy>,
+    },
     Slice(Box<FamilyTy>),
     Array {
         elem: Box<FamilyTy>,
@@ -311,6 +317,7 @@ impl FamilyTy {
             Self::Param(_) => true,
             Self::Ref { pointee, .. }
             | Self::RawPtr { pointee, .. }
+            | Self::NonNull { pointee }
             | Self::Slice(pointee)
             | Self::Box(pointee)
             | Self::Vec(pointee) => pointee.has_param(),
@@ -336,6 +343,9 @@ impl FamilyTy {
                 mutability: *mutability,
                 pointee: Box::new(pointee.instantiate(args)?),
             },
+            Self::NonNull { pointee } => {
+                ir::Ty::NonNull { pointee: Box::new(pointee.instantiate(args)?) }
+            }
             Self::Slice(elem) => ir::Ty::Slice { elem: Box::new(elem.instantiate(args)?) },
             Self::Array { elem, len } => ir::Ty::Array {
                 elem: Box::new(elem.instantiate(args)?),

@@ -129,7 +129,7 @@ open Trusted.MirAst Trusted.MirSemantics Anneal.InitLemmas Anneal.MirWp Anneal.S
   | .enum _ => none
   | .tuple _ => none
   | .ref _ _ => none
-  | .rawPtr _ _ => none
+  | .rawPtr _ _ | .nonNull _ => none
   | .slice _ => none
   | .str => none
   | .array _ _ => none
@@ -158,7 +158,7 @@ open Trusted.MirAst Trusted.MirSemantics Anneal.InitLemmas Anneal.MirWp Anneal.S
   | .enum _ => false
   | .tuple _ => false
   | .ref _ _ => false
-  | .rawPtr _ _ => false
+  | .rawPtr _ _ | .nonNull _ => false
   | .slice _ => false
   | .str => false
   | .array _ _ => false
@@ -187,7 +187,7 @@ open Trusted.MirAst Trusted.MirSemantics Anneal.InitLemmas Anneal.MirWp Anneal.S
   | .enum _ => false
   | .tuple _ => false
   | .ref _ _ => false
-  | .rawPtr _ _ => false
+  | .rawPtr _ _ | .nonNull _ => false
   | .slice _ => false
   | .str => false
   | .array _ _ => false
@@ -216,7 +216,7 @@ open Trusted.MirAst Trusted.MirSemantics Anneal.InitLemmas Anneal.MirWp Anneal.S
   | .ordering => none
   | .enum _ => none
   | .ref _ _ => none
-  | .rawPtr _ _ => none
+  | .rawPtr _ _ | .nonNull _ => none
   | .slice _ => none
   | .str => none
   | .array _ _ => none
@@ -241,11 +241,11 @@ open Trusted.MirAst Trusted.MirSemantics Anneal.InitLemmas Anneal.MirWp Anneal.S
     match unfoldRecV2 id defn with
     | .struct_ _ fs => some fs
     | .bool | .int _ _ | .unit | .never | .char | .ordering | .enum _
-    | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .array _ _
+    | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .slice _ | .str | .array _ _
     | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _
     | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .adtEnum _ _ | .unsupported | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
   | .bool | .int _ _ | .unit | .never | .char | .ordering | .enum _
-  | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .array _ _
+  | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .slice _ | .str | .array _ _
   | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _
   | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .adtEnum _ _ | .unsupported | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
 
@@ -256,7 +256,7 @@ open Trusted.MirAst Trusted.MirSemantics Anneal.InitLemmas Anneal.MirWp Anneal.S
     match unfoldRecV2 id defn with
     | .struct_ _ fs => some fs
     | .bool | .int _ _ | .unit | .never | .char | .ordering | .enum _
-    | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .array _ _
+    | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .slice _ | .str | .array _ _
     | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _
     | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .adtEnum _ _ | .unsupported | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
   | .bool => none
@@ -267,7 +267,7 @@ open Trusted.MirAst Trusted.MirSemantics Anneal.InitLemmas Anneal.MirWp Anneal.S
   | .ordering => none
   | .enum _ => none
   | .ref _ _ => none
-  | .rawPtr _ _ => none
+  | .rawPtr _ _ | .nonNull _ => none
   | .slice _ => none
   | .str => none
   | .array _ _ => none
@@ -302,7 +302,7 @@ definitionally. -/
   | .ordering => none
   | .enum _ => none
   | .tuple _ => none
-  | .rawPtr _ _ => none
+  | .rawPtr _ _ | .nonNull _ => none
   | .slice _ => none
   | .str => none
   | .array _ _ => none
@@ -344,7 +344,7 @@ definitionally. -/
   | .struct_ _ _ => none
   | .recAdt _ _ => none
   | .recSelf _ => none
-  | .nonZero _ _ | .float _ | .simd _ _ _ | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
+  | .nonZero _ _ | .float _ | .simd _ _ _ | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ | .nonNull _ => none
   | .adtEnum _ _ => none
   | .dynTrait _ => none
   | .dynMetadata _ => none
@@ -373,7 +373,7 @@ definitionally. -/
   | .struct_ _ _ => none
   | .recAdt _ _ => none
   | .recSelf _ => none
-  | .nonZero _ _ | .float _ | .simd _ _ _ | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
+  | .nonZero _ _ | .float _ | .simd _ _ _ | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ | .nonNull _ => none
   | .adtEnum _ _ => none
   | .dynTrait _ => none
   | .dynMetadata _ => none
@@ -382,7 +382,7 @@ definitionally. -/
 @[expose] def asSliceTy? : MirTy → Option MirTy
   | .slice elem => some elem
   | .bool | .int _ _ | .unit | .never | .char | .ordering | .enum _
-  | .tuple _ | .ref _ _ | .rawPtr _ _ | .str | .array _ _ | .vec _ | .box _
+  | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .str | .array _ _ | .vec _ | .box _
   | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .struct_ _ _
   | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .adtEnum _ _ | .unsupported | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
 
@@ -396,7 +396,7 @@ definitionally. -/
   | .enum _ => false
   | .tuple _ => false
   | .ref _ _ => false
-  | .rawPtr _ _ => false
+  | .rawPtr _ _ | .nonNull _ => false
   | .slice _ => false
   | .str => false
   | .array _ _ => false
@@ -425,7 +425,7 @@ definitionally. -/
   | .ordering => none
   | .enum _ => none
   | .ref _ _ => none
-  | .rawPtr _ _ => none
+  | .rawPtr _ _ | .nonNull _ => none
   | .slice _ => none
   | .str => none
   | .array _ _ => none
@@ -455,7 +455,7 @@ definitionally. -/
   | .enum _ => none
   | .tuple _ => none
   | .ref _ _ => none
-  | .rawPtr _ _ => none
+  | .rawPtr _ _ | .nonNull _ => none
   | .slice _ => none
   | .str => none
   | .vec _ => none
@@ -483,7 +483,7 @@ definitionally. -/
           truncateBits ety.discrWidth (BitVec.ofNat 128 disc)⟩)
       | .zeroSized, none | .scalar _ _, _ => none
   | .bool | .int _ _ | .unit | .never | .char | .ordering
-  | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _ | .str | .array _ _ | .vec _
+  | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .slice _ | .str | .array _ _ | .vec _
   | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _ | .struct_ _ _
   | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .adtEnum _ _ | .unsupported | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
 
@@ -502,11 +502,11 @@ definitionally. -/
     match inner with
     | .adtEnum l _ => some (.int l.discrWidth l.discrSigned)
     | .bool | .int _ _ | .unit | .never | .char | .str | .ordering
-    | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _ | .array _ _
+    | .enum _ | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .slice _ | .array _ _
     | .vec _ | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .option _
     | .struct_ _ _ | .recAdt _ _ | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .unsupported | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
   | .bool | .int _ _ | .unit | .never | .char | .str
-  | .tuple _ | .ref _ _ | .rawPtr _ _ | .slice _ | .array _ _ | .vec _
+  | .tuple _ | .ref _ _ | .rawPtr _ _ | .nonNull _ | .slice _ | .array _ _ | .vec _
   | .box _ | .rangeTo _ | .rangeFrom _ | .range _ | .struct_ _ _
   | .recSelf _ | .nonZero _ _ | .float _ | .simd _ _ _ | .dynTrait _ | .dynMetadata _ | .unsupported | .fmtFormatter | .fnDef _ | .fnPtr _ | .union_ _ _ | .unsafeCell _ | .atomic _ => none
 

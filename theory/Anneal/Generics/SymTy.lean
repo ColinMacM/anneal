@@ -48,10 +48,11 @@ Zero-TCB (`theory/`) symbolic-type library over closed `Trusted.MirAst` and
 
 mutual
   /-- Zero-TCB `Copy`-compatibility predicate on `MirTy`: `true` for scalars,
-  `char`, `bool`, fieldless enums, shared references, raw pointers, and arrays,
-  tuples, `Option`s, `RangeTo`s, structs, and payload enums whose components
-  satisfy `copyOkV2`; `false` for `&mut`, `Box`, `Vec`, `Range`/`RangeFrom`,
-  `.recAdt`, `.recSelf`, unsized `.slice`/`.str`, and `.unsupported`. -/
+  `char`, `bool`, fieldless enums, shared references, raw pointers, `NonNull`s,
+  and arrays, tuples, `Option`s, `RangeTo`s, structs, and payload enums whose
+  components satisfy `copyOkV2`; `false` for `&mut`, `Box`, `Vec`,
+  `Range`/`RangeFrom`, `.recAdt`, `.recSelf`, unsized `.slice`/`.str`, and
+  `.unsupported`. -/
   noncomputable def copyOkV2 : MirTy → Bool
     | .bool
     | .int _ _
@@ -66,7 +67,7 @@ mutual
     | .dynMetadata _
     | .fnDef _
     | .fnPtr _ => true
-    | .ref .shared _ | .rawPtr _ _ => true
+    | .ref .shared _ | .rawPtr _ _ | .nonNull _ => true
     | .ref .mut _ => false
     | .array elem _ => copyOkV2 elem
     | .tuple fs => copyOkListV2 fs

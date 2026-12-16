@@ -4026,6 +4026,7 @@ fn copy_repr_of_ty_v2(ty: &Ty) -> CopyReprV2 {
         // `copyReprOfTyV2`: a `None` payload is uninit.
         Ty::OverflowPair(_)
         | Ty::NonZero(_)
+        | Ty::NonNull { .. }
         | Ty::Float { .. }
         | Ty::Simd { .. }
         | Ty::Struct(_)
@@ -4186,6 +4187,7 @@ fn overlap_abi_repr_v2(ty: &Ty) -> OverlapAbiReprV2 {
         }
         Ty::Struct(_)
         | Ty::NonZero(_)
+        | Ty::NonNull { .. }
         | Ty::Float { .. }
         | Ty::Simd { .. }
         | Ty::Vec { .. }

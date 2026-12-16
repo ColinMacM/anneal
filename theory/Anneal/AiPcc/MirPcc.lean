@@ -732,7 +732,7 @@ private theorem argTopAbsSlot?_noRelGuard {ty : MirTy} {slot : MirAbsSlot}
   | fnPtr _
   | union_ _ _
   | unsafeCell _
-  | atomic _ =>
+  | atomic _ | nonNull _ =>
     nomatch h
 
 private theorem intWidth_eq_of_beq {w1 w2 : IntWidth}
@@ -900,7 +900,7 @@ private theorem argTopAbsSlot?_sound {ty : MirTy} {slot : MirAbsSlot}
   | fnPtr _
   | union_ _ _
   | unsafeCell _
-  | atomic _ =>
+  | atomic _ | nonNull _ =>
     nomatch hSlot
 
 /-- Builds the abstract entry environment matching `initLocalsLoop` from index
@@ -970,7 +970,7 @@ private theorem liveUninitAbsSlot?_sound {ty : MirTy} {slot : MirAbsSlot}
   | fnPtr _
   | union_ _ _
   | unsafeCell _
-  | atomic _ =>
+  | atomic _ | nonNull _ =>
     nomatch h
 
 private theorem checkArgsMatch_get {args : List Val} {paramTys : List MirTy} :

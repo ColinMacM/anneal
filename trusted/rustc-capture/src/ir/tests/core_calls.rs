@@ -1611,40 +1611,44 @@ pub(super) fn check_core_scalar_slice_and_size_of_signature_guards() {
     assert_invalid_call("slice_len_raw_str_rejected", usize_ty_len.clone(), vec![raw_mut_str.clone()], CoreCallOp::SliceLen);
     assert_invalid_call("slice_len_raw_bad_dst", u32_ty(), vec![raw_mut_u8_slice], CoreCallOp::SliceLen);
 
-    // `NonNull::new_unchecked(ptr: *mut T) -> NonNull<T>`, with `NonNull<T>`
-    // modeled as `*mut T`, for thin, slice, and `str` pointees.
-    let raw_mut = |pointee: Ty| Ty::RawPtr { mutability: Mutability::Mut, pointee: Box::new(pointee) };
-    let raw_const = |pointee: Ty| Ty::RawPtr { mutability: Mutability::Shared, pointee: Box::new(pointee) };
+    // `NonNull::new_unchecked(ptr: *mut T) -> NonNull<T>` for thin, slice,
+    // and `str` pointees.
+    let raw_mut =
+        |pointee: Ty| Ty::RawPtr { mutability: Mutability::Mut, pointee: Box::new(pointee) };
+    let raw_const =
+        |pointee: Ty| Ty::RawPtr { mutability: Mutability::Shared, pointee: Box::new(pointee) };
+    let non_null = |pointee: Ty| Ty::NonNull { pointee: Box::new(pointee) };
+    let opt = |elem: Ty| Ty::Option { elem: Box::new(elem) };
     let u16_slice = Ty::Slice { elem: Box::new(u16_ty.clone()) };
-    assert!(
-        call_body(
-            raw_mut(u32_ty()),
-            vec![raw_mut(u32_ty())],
-            CoreCallOp::NonNullNewUnchecked { pointee: u32_ty() },
-        )
-        .is_ok()
-    );
-    assert!(
-        call_body(
-            raw_mut(u16_slice.clone()),
-            vec![raw_mut(u16_slice.clone())],
-            CoreCallOp::NonNullNewUnchecked { pointee: u16_slice },
-        )
-        .is_ok()
-    );
-    assert!(
-        call_body(
-            raw_mut(Ty::Str),
-            vec![raw_mut(Ty::Str)],
-            CoreCallOp::NonNullNewUnchecked { pointee: Ty::Str },
-        )
-        .is_ok()
-    );
+    for pointee in [u32_ty(), u16_slice.clone(), Ty::Str] {
+        assert!(
+            call_body(
+                non_null(pointee.clone()),
+                vec![raw_mut(pointee.clone())],
+                CoreCallOp::NonNullNewUnchecked { pointee: pointee.clone() },
+            )
+            .is_ok(),
+            "new_unchecked {pointee:?}"
+        );
+        // `NonNull::new(ptr: *mut T) -> Option<NonNull<T>>`.
+        assert!(
+            call_body(
+                opt(non_null(pointee.clone())),
+                vec![raw_mut(pointee.clone())],
+                CoreCallOp::NonNullNew { pointee: pointee.clone() },
+            )
+            .is_ok(),
+            "new {pointee:?}"
+        );
+    }
     for (label, dst_ty, arg_ty, pointee) in [
-        ("non_null_new_unchecked_const_arg", raw_mut(u32_ty()), raw_const(u32_ty()), u32_ty()),
+        ("non_null_new_unchecked_const_arg", non_null(u32_ty()), raw_const(u32_ty()), u32_ty()),
+        // The pre-`MirTy.nonNull` `*mut T` destination is refused.
+        ("non_null_new_unchecked_raw_dst", raw_mut(u32_ty()), raw_mut(u32_ty()), u32_ty()),
         ("non_null_new_unchecked_const_dst", raw_const(u32_ty()), raw_mut(u32_ty()), u32_ty()),
-        ("non_null_new_unchecked_arg_pointee", raw_mut(u32_ty()), raw_mut(u8_ty()), u32_ty()),
-        ("non_null_new_unchecked_dst_pointee", raw_mut(u8_ty()), raw_mut(u32_ty()), u32_ty()),
+        ("non_null_new_unchecked_arg_pointee", non_null(u32_ty()), raw_mut(u8_ty()), u32_ty()),
+        ("non_null_new_unchecked_dst_pointee", non_null(u8_ty()), raw_mut(u32_ty()), u32_ty()),
+        ("non_null_new_unchecked_non_null_arg", non_null(u32_ty()), non_null(u32_ty()), u32_ty()),
     ] {
         assert_invalid_call(
             label,
@@ -1652,6 +1656,146 @@ pub(super) fn check_core_scalar_slice_and_size_of_signature_guards() {
             vec![arg_ty],
             CoreCallOp::NonNullNewUnchecked { pointee },
         );
+    }
+    for (label, dst_ty, arg_ty, pointee) in [
+        ("non_null_new_bare_dst", non_null(u32_ty()), raw_mut(u32_ty()), u32_ty()),
+        ("non_null_new_raw_dst", opt(raw_mut(u32_ty())), raw_mut(u32_ty()), u32_ty()),
+        ("non_null_new_const_arg", opt(non_null(u32_ty())), raw_const(u32_ty()), u32_ty()),
+        ("non_null_new_arg_pointee", opt(non_null(u32_ty())), raw_mut(u8_ty()), u32_ty()),
+        ("non_null_new_dst_pointee", opt(non_null(u8_ty())), raw_mut(u32_ty()), u32_ty()),
+    ] {
+        assert_invalid_call(label, dst_ty, vec![arg_ty], CoreCallOp::NonNullNew { pointee });
+    }
+    // `NonNull<dyn Trait>` is not a Profile v2 local type at all.
+    let dyn_ty = Ty::DynTrait { trait_id: 0 };
+    let err = call_body(
+        opt(non_null(dyn_ty.clone())),
+        vec![raw_mut(dyn_ty.clone())],
+        CoreCallOp::NonNullNew { pointee: dyn_ty },
+    )
+    .expect_err("non_null_new_dyn_pointee: expected rejection");
+    assert!(err.contains("outside the Profile v2 type fragment"), "{err}");
+
+    // `NonNull::add(self, count: usize) -> NonNull<T>`.
+    let nn_add = CoreCallOp::PtrAdd { mutability: Mutability::Mut, pointee: u32_ty() };
+    assert!(
+        call_body(non_null(u32_ty()), vec![non_null(u32_ty()), usize_ty()], nn_add.clone()).is_ok()
+    );
+    for (label, dst_ty, arg_tys, op) in [
+        (
+            "non_null_add_raw_dst",
+            raw_mut(u32_ty()),
+            vec![non_null(u32_ty()), usize_ty()],
+            nn_add.clone(),
+        ),
+        (
+            "non_null_add_count_ty",
+            non_null(u32_ty()),
+            vec![non_null(u32_ty()), u32_ty()],
+            nn_add.clone(),
+        ),
+        (
+            "non_null_add_pointee",
+            non_null(u8_ty()),
+            vec![non_null(u8_ty()), usize_ty()],
+            nn_add.clone(),
+        ),
+        (
+            "non_null_add_shared_op",
+            non_null(u32_ty()),
+            vec![non_null(u32_ty()), usize_ty()],
+            CoreCallOp::PtrAdd { mutability: Mutability::Shared, pointee: u32_ty() },
+        ),
+        (
+            "non_null_add_unsized",
+            non_null(u16_slice.clone()),
+            vec![non_null(u16_slice.clone()), usize_ty()],
+            CoreCallOp::PtrAdd { mutability: Mutability::Mut, pointee: u16_slice.clone() },
+        ),
+    ] {
+        assert_invalid_call(label, dst_ty, arg_tys, op);
+    }
+
+    // `NonNull::<[T]>::slice_from_raw_parts(data: NonNull<T>, len: usize)`.
+    let nn_sfrp =
+        CoreCallOp::PtrSliceFromRawParts { mutability: Mutability::Mut, elem: u16_ty.clone() };
+    assert!(
+        call_body(
+            non_null(u16_slice.clone()),
+            vec![non_null(u16_ty.clone()), usize_ty()],
+            nn_sfrp.clone(),
+        )
+        .is_ok()
+    );
+    for (label, dst_ty, arg_tys, op) in [
+        (
+            "non_null_sfrp_raw_dst",
+            raw_mut(u16_slice.clone()),
+            vec![non_null(u16_ty.clone()), usize_ty()],
+            nn_sfrp.clone(),
+        ),
+        (
+            "non_null_sfrp_elem",
+            non_null(Ty::Slice { elem: Box::new(u8_ty()) }),
+            vec![non_null(u16_ty.clone()), usize_ty()],
+            nn_sfrp.clone(),
+        ),
+        (
+            "non_null_sfrp_len_ty",
+            non_null(u16_slice.clone()),
+            vec![non_null(u16_ty.clone()), u32_ty()],
+            nn_sfrp.clone(),
+        ),
+        (
+            "non_null_sfrp_shared_op",
+            non_null(u16_slice.clone()),
+            vec![non_null(u16_ty.clone()), usize_ty()],
+            CoreCallOp::PtrSliceFromRawParts {
+                mutability: Mutability::Shared,
+                elem: u16_ty.clone(),
+            },
+        ),
+    ] {
+        assert_invalid_call(label, dst_ty, arg_tys, op);
+    }
+
+    // `NonNull::as_ptr(self) -> *mut T` (same thin or wide pointee) and
+    // `NonNull::cast::<U>(self) -> NonNull<U>` (sized `U`, dropping any
+    // metadata), both `PtrCast { mutability: Mut }`.
+    let nn_cast = CoreCallOp::PtrCast { mutability: Mutability::Mut };
+    for (dst_ty, arg_ty) in [
+        (raw_mut(u32_ty()), non_null(u32_ty())),
+        (raw_mut(u16_slice.clone()), non_null(u16_slice.clone())),
+        (raw_mut(Ty::Str), non_null(Ty::Str)),
+        (non_null(u8_ty()), non_null(u32_ty())),
+        (non_null(u8_ty()), non_null(u16_slice.clone())),
+        (non_null(u8_ty()), non_null(Ty::Str)),
+    ] {
+        assert!(
+            call_body(dst_ty.clone(), vec![arg_ty.clone()], nn_cast.clone()).is_ok(),
+            "{arg_ty:?} -> {dst_ty:?}"
+        );
+    }
+    for (label, dst_ty, arg_ty, op) in [
+        ("non_null_as_ptr_pointee", raw_mut(u8_ty()), non_null(u32_ty()), nn_cast.clone()),
+        ("non_null_as_ptr_const_dst", raw_const(u32_ty()), non_null(u32_ty()), nn_cast.clone()),
+        (
+            "non_null_cast_unsized_dst",
+            non_null(u16_slice.clone()),
+            non_null(u16_slice.clone()),
+            nn_cast.clone(),
+        ),
+        (
+            "non_null_cast_shared_op",
+            non_null(u8_ty()),
+            non_null(u32_ty()),
+            CoreCallOp::PtrCast { mutability: Mutability::Shared },
+        ),
+        // A raw pointer cannot be cast into a `NonNull` (that is
+        // `new_unchecked`).
+        ("raw_ptr_cast_to_non_null", non_null(u8_ty()), raw_mut(u32_ty()), nn_cast.clone()),
+    ] {
+        assert_invalid_call(label, dst_ty, vec![arg_ty], op);
     }
 
     let u32_ity = IntTy { width: IntWidth::I32, signed: false };
@@ -2949,4 +3093,223 @@ fn simd_core_call_ops_validate_signatures() {
     ] {
         assert!(mk(dst, args, op).is_err(), "SIMD CoreCallOp must reject {label}");
     }
+}
+
+#[test]
+fn non_null_and_ptr_as_ref_core_calls_require_tree_borrows() {
+    let non_null = |pointee: Ty| Ty::NonNull { pointee: Box::new(pointee) };
+    let rf = |m: Mutability, pointee: Ty| Ty::Ref { mutability: m, pointee: Box::new(pointee) };
+    let raw = |m: Mutability, pointee: Ty| Ty::RawPtr { mutability: m, pointee: Box::new(pointee) };
+    let opt = |elem: Ty| Ty::Option { elem: Box::new(elem) };
+    let call = |mode: AliasingMode, dst_ty: Ty, arg_tys: Vec<Ty>, op: CoreCallOp| {
+        let arg_count = arg_tys.len();
+        let args = (0..arg_count).map(|i| Operand::Copy { local: (i + 1) as u32 }).collect();
+        let mut locals = vec![dst_ty];
+        locals.extend(arg_tys);
+        Body::try_new_with_mode(
+            arg_count,
+            false,
+            locals,
+            vec![
+                Block {
+                    statements: vec![],
+                    terminator: Terminator::CoreCall {
+                        op,
+                        args,
+                        dst: place(0, vec![]),
+                        target: Some(1),
+                        unwind: UnwindAction::Continue,
+                    },
+                    cleanup: false,
+                },
+                Block { statements: vec![], terminator: Terminator::Ret, cleanup: false },
+            ],
+            "rust-path-v1::non_null_tb_sig_guard".into(),
+            BTreeSet::new(),
+            AbiKind::Rust,
+            mode,
+        )
+    };
+    let tb = AliasingMode::TreeBorrowsV3;
+    let (shared, mutable) = (Mutability::Shared, Mutability::Mut);
+
+    // Accepted under Profile v3 Tree Borrows.
+    let accepted = [
+        // `NonNull::as_ref(&self) -> &T` and
+        // `NonNull::as_mut(&mut self) -> &mut T`.
+        (
+            rf(shared, u32_ty()),
+            vec![rf(shared, non_null(u32_ty()))],
+            CoreCallOp::NonNullAsRef { mutability: shared, pointee: u32_ty() },
+        ),
+        (
+            rf(mutable, u32_ty()),
+            vec![rf(mutable, non_null(u32_ty()))],
+            CoreCallOp::NonNullAsRef { mutability: mutable, pointee: u32_ty() },
+        ),
+        // `<NonNull<T> as PartialEq>::eq(&self, &Self) -> bool`.
+        (
+            Ty::Bool,
+            vec![rf(shared, non_null(u32_ty())), rf(shared, non_null(u32_ty()))],
+            CoreCallOp::NonNullEq { pointee: u32_ty() },
+        ),
+        // `<*const T>::as_ref`, `<*mut T>::as_ref`, `<*mut T>::as_mut`.
+        (
+            opt(rf(shared, u32_ty())),
+            vec![raw(shared, u32_ty())],
+            CoreCallOp::PtrAsRef {
+                ptr_mutability: shared,
+                ref_mutability: shared,
+                pointee: u32_ty(),
+            },
+        ),
+        (
+            opt(rf(shared, u32_ty())),
+            vec![raw(mutable, u32_ty())],
+            CoreCallOp::PtrAsRef {
+                ptr_mutability: mutable,
+                ref_mutability: shared,
+                pointee: u32_ty(),
+            },
+        ),
+        (
+            opt(rf(mutable, u32_ty())),
+            vec![raw(mutable, u32_ty())],
+            CoreCallOp::PtrAsRef {
+                ptr_mutability: mutable,
+                ref_mutability: mutable,
+                pointee: u32_ty(),
+            },
+        ),
+    ];
+    for (dst_ty, arg_tys, op) in accepted {
+        assert!(
+            call(tb, dst_ty.clone(), arg_tys.clone(), op.clone()).is_ok(),
+            "TB must accept {op:?}"
+        );
+        // Profile v2 refuses every one: each body mixes a reference with a
+        // raw pointer or `NonNull`.
+        let err = call(AliasingMode::NoAliasingV2, dst_ty, arg_tys, op.clone())
+            .expect_err(&format!("Profile v2 must refuse {op:?}"));
+        assert!(!err.is_empty());
+    }
+
+    // Signature mismatches are refused even under Tree Borrows.
+    let rejected = [
+        (
+            "non_null_as_ref_mutability_mismatch",
+            rf(mutable, u32_ty()),
+            vec![rf(shared, non_null(u32_ty()))],
+            CoreCallOp::NonNullAsRef { mutability: mutable, pointee: u32_ty() },
+        ),
+        (
+            "non_null_as_ref_dst_mutability",
+            rf(mutable, u32_ty()),
+            vec![rf(shared, non_null(u32_ty()))],
+            CoreCallOp::NonNullAsRef { mutability: shared, pointee: u32_ty() },
+        ),
+        (
+            "non_null_as_ref_pointee",
+            rf(shared, u8_ty()),
+            vec![rf(shared, non_null(u32_ty()))],
+            CoreCallOp::NonNullAsRef { mutability: shared, pointee: u32_ty() },
+        ),
+        (
+            "non_null_as_ref_by_value_recv",
+            rf(shared, u32_ty()),
+            vec![non_null(u32_ty())],
+            CoreCallOp::NonNullAsRef { mutability: shared, pointee: u32_ty() },
+        ),
+        (
+            "non_null_eq_dst",
+            u32_ty(),
+            vec![rf(shared, non_null(u32_ty())), rf(shared, non_null(u32_ty()))],
+            CoreCallOp::NonNullEq { pointee: u32_ty() },
+        ),
+        (
+            "non_null_eq_rhs_pointee",
+            Ty::Bool,
+            vec![rf(shared, non_null(u32_ty())), rf(shared, non_null(u8_ty()))],
+            CoreCallOp::NonNullEq { pointee: u32_ty() },
+        ),
+        (
+            "non_null_eq_mut_ref",
+            Ty::Bool,
+            vec![rf(mutable, non_null(u32_ty())), rf(shared, non_null(u32_ty()))],
+            CoreCallOp::NonNullEq { pointee: u32_ty() },
+        ),
+        (
+            "non_null_eq_by_value",
+            Ty::Bool,
+            vec![non_null(u32_ty()), non_null(u32_ty())],
+            CoreCallOp::NonNullEq { pointee: u32_ty() },
+        ),
+        (
+            "ptr_as_ref_const_to_mut",
+            opt(rf(mutable, u32_ty())),
+            vec![raw(shared, u32_ty())],
+            CoreCallOp::PtrAsRef {
+                ptr_mutability: shared,
+                ref_mutability: mutable,
+                pointee: u32_ty(),
+            },
+        ),
+        (
+            "ptr_as_ref_arg_mutability",
+            opt(rf(shared, u32_ty())),
+            vec![raw(shared, u32_ty())],
+            CoreCallOp::PtrAsRef {
+                ptr_mutability: mutable,
+                ref_mutability: shared,
+                pointee: u32_ty(),
+            },
+        ),
+        (
+            "ptr_as_ref_bare_ref_dst",
+            rf(shared, u32_ty()),
+            vec![raw(shared, u32_ty())],
+            CoreCallOp::PtrAsRef {
+                ptr_mutability: shared,
+                ref_mutability: shared,
+                pointee: u32_ty(),
+            },
+        ),
+        (
+            "ptr_as_ref_non_null_arg",
+            opt(rf(shared, u32_ty())),
+            vec![non_null(u32_ty())],
+            CoreCallOp::PtrAsRef {
+                ptr_mutability: mutable,
+                ref_mutability: shared,
+                pointee: u32_ty(),
+            },
+        ),
+        (
+            "ptr_as_ref_unsized",
+            opt(rf(shared, Ty::Str)),
+            vec![raw(shared, Ty::Str)],
+            CoreCallOp::PtrAsRef {
+                ptr_mutability: shared,
+                ref_mutability: shared,
+                pointee: Ty::Str,
+            },
+        ),
+    ];
+    for (label, dst_ty, arg_tys, op) in rejected {
+        let err = call(tb, dst_ty, arg_tys, op)
+            .expect_err(&format!("{label}: expected CoreCall rejection"));
+        assert!(err.contains("invalid CoreCall"), "{label}: unexpected error `{err}`");
+    }
+
+    // `&*mut T` is a Tree Borrows local (`Ty::is_supported_tb_pointee`), so a
+    // raw-pointer receiver for `NonNull::as_ref` reaches, and is refused by,
+    // the signature check.
+    let err = call(
+        tb,
+        rf(shared, u32_ty()),
+        vec![rf(shared, raw(mutable, u32_ty()))],
+        CoreCallOp::NonNullAsRef { mutability: shared, pointee: u32_ty() },
+    )
+    .expect_err("non_null_as_ref_raw_recv: expected rejection");
+    assert!(err.contains("invalid CoreCall"), "{err}");
 }

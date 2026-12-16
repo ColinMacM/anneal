@@ -1182,11 +1182,11 @@ fn profile_v2_admits_nested_wide_refs_and_owned_primitive_tuples_and_fails_close
     }
 }
 
-/// Profile v2 captures `core::ptr::NonNull<T>` as `*mut T` at the top level of
-/// a local, with `NonNull::cast` and `NonNull::as_ptr` lowered to
-/// `CoreCallOp.ptrCast .mut` and `NonNull::new_unchecked` to
-/// `CoreCallOp.nonNullNewUnchecked`. The trait method mirrors zerocopy's
-/// `KnownLayout::raw_from_ptr_len` for sized types.
+/// Profile v2 captures `core::ptr::NonNull<T>` as the first-class
+/// `MirTy.nonNull` type, with `NonNull::cast` and `NonNull::as_ptr` lowered to
+/// `CoreCallOp.ptrCast .mut`, `NonNull::add` to `CoreCallOp.ptrAdd .mut`, and
+/// `NonNull::new_unchecked` to `CoreCallOp.nonNullNewUnchecked`. The trait
+/// method mirrors zerocopy's `KnownLayout::raw_from_ptr_len` for sized types.
 #[test]
 fn profile_v2_captures_non_null_cast_as_ptr_and_new_unchecked() {
     let src = br#"
@@ -1234,6 +1234,10 @@ pub fn slice_from_raw_parts_nn(p: NonNull<u8>, len: usize) -> NonNull<[u8]> {
     NonNull::slice_from_raw_parts(p, len)
 }
 
+pub unsafe fn add_nn(p: NonNull<u32>, count: usize) -> NonNull<u32> {
+    unsafe { p.add(count) }
+}
+
 pub fn size_of_non_null() -> usize {
     core::mem::size_of::<NonNull<u8>>()
 }
@@ -1251,6 +1255,7 @@ pub fn size_of_non_null() -> usize {
             "--select=from_raw_slice",
             "--select=from_raw_str",
             "--select=slice_from_raw_parts_nn",
+            "--select=add_nn",
             "--select=size_of_non_null",
         ])
         .output()
@@ -1262,8 +1267,12 @@ pub fn size_of_non_null() -> usize {
     let lean = std::fs::read_to_string(&lean_path).unwrap();
     for needle in [
         "(Trusted.MirAst.CoreCallOp.ptrCast Trusted.MirAst.Mutability.mut)",
+        "(Trusted.MirAst.CoreCallOp.ptrAdd Trusted.MirAst.Mutability.mut ",
+        "(Trusted.MirAst.CoreCallOp.ptrSliceFromRawParts Trusted.MirAst.Mutability.mut ",
         "Trusted.MirAst.CoreCallOp.nonNullNewUnchecked ",
         "Trusted.MirAst.CoreCallOp.memSizeOf ",
+        "(Trusted.MirAst.MirTy.nonNull (Trusted.MirAst.MirTy.slice ",
+        "(Trusted.MirAst.MirTy.nonNull Trusted.MirAst.MirTy.str)",
         "Trusted.MirAst.MirTy.rawPtr Trusted.MirAst.Mutability.mut",
     ] {
         assert!(lean.contains(needle), "missing {needle} in:\n{lean}");
@@ -1271,25 +1280,182 @@ pub fn size_of_non_null() -> usize {
     compile_captured_lean_if_trusted_sources_present(&lean_path);
 }
 
-/// `NonNull` stays refused everywhere except the top level of a local, and
-/// every producer other than `NonNull::new_unchecked` and `NonNull::cast` is
-/// refused, so no null `NonNull` can reach a captured body.
+/// Profile v2 captures `NonNull<T>` as a struct field and as the payload of
+/// `Option<NonNull<T>>`, whose null-pointer niche `rustc`'s layout must match
+/// (`extract::types::verify_addressable_option_layout`). `NonNull::new`
+/// lowers to `CoreCallOp.nonNullNew`. `zc_new_box_ptr` is the `NonNull::new`
+/// match of zerocopy's `util::new_box` (`zerocopy/src/util/mod.rs`), with its
+/// `return Err(AllocError)` arm replaced by `None`.
+#[test]
+fn profile_v2_captures_non_null_field_option_niche_and_new() {
+    let src = br#"
+use core::ptr::NonNull;
+
+pub struct Holder {
+    pub p: NonNull<u32>,
+    pub n: usize,
+}
+
+pub fn holder_field(h: Holder) -> NonNull<u32> {
+    h.p
+}
+
+pub fn make_holder(p: NonNull<u32>, n: usize) -> Holder {
+    Holder { p, n }
+}
+
+pub fn new_opt(p: *mut u8) -> Option<NonNull<u8>> {
+    NonNull::new(p)
+}
+
+pub fn new_opt_slice(p: *mut [u16]) -> Option<NonNull<[u16]>> {
+    NonNull::new(p)
+}
+
+pub fn zc_new_box_ptr(ptr: *mut u8) -> Option<NonNull<u8>> {
+    let ptr = match NonNull::new(ptr) {
+        Some(ptr) => ptr,
+        None => return None,
+    };
+    Some(ptr)
+}
+
+pub fn size_of_opt_non_null() -> usize {
+    core::mem::size_of::<Option<NonNull<u8>>>()
+}
+"#;
+    let cap = Capture::new(src);
+    let out = cap
+        .command()
+        .args([
+            "--panic=abort",
+            "--select=holder_field",
+            "--select=make_holder",
+            "--select=new_opt",
+            "--select=new_opt_slice",
+            "--select=zc_new_box_ptr",
+            "--select=size_of_opt_non_null",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "capture failed:\n{}\n{}", stdout(&out), stderr(&out));
+    let manifest = cap.manifest();
+    assert_eq!(manifest["program"]["mir_profile_version"], 2, "{manifest}");
+    let lean_path = cap.output.join("Captured.lean");
+    let lean = std::fs::read_to_string(&lean_path).unwrap();
+    for needle in [
+        "Trusted.MirAst.CoreCallOp.nonNullNew ",
+        "(Trusted.MirAst.MirTy.option (Trusted.MirAst.MirTy.nonNull ",
+        "(Trusted.MirAst.MirTy.nonNull (Trusted.MirAst.MirTy.int ",
+    ] {
+        assert!(lean.contains(needle), "missing {needle} in:\n{lean}");
+    }
+    let mut structs = Vec::new();
+    collect_structs(&manifest, &mut structs);
+    assert!(
+        structs.iter().any(|s| s["fields"]
+            .as_array()
+            .is_some_and(|fs| fs.iter().any(|f| f["kind"] == "non_null"))),
+        "missing a struct with a non_null field in {manifest}"
+    );
+    compile_captured_lean_if_trusted_sources_present(&lean_path);
+}
+
+/// Profile v3 Tree Borrows (`--experimental-tree-borrows`) captures
+/// `NonNull::{as_ref, as_mut}` as `CoreCallOp.nonNullAsRef`,
+/// `<NonNull<T> as PartialEq>::eq` as `CoreCallOp.nonNullEq`, and
+/// `<*const T>::as_ref` / `<*mut T>::{as_ref, as_mut}` as
+/// `CoreCallOp.ptrAsRef`. Each body holds both a reference and a raw pointer
+/// or `NonNull`, so default Profile v2 refuses them.
+#[test]
+fn tree_borrows_captures_non_null_as_ref_eq_and_ptr_as_ref() {
+    let src = br#"
+use core::ptr::NonNull;
+
+pub unsafe fn nn_as_ref<'a>(p: NonNull<u32>) -> &'a u32 {
+    unsafe { p.as_ref() }
+}
+
+pub unsafe fn nn_as_mut<'a>(mut p: NonNull<u32>) -> &'a mut u32 {
+    unsafe { p.as_mut() }
+}
+
+pub fn nn_eq(a: NonNull<u8>, b: NonNull<u8>) -> bool {
+    a == b
+}
+
+pub unsafe fn const_ptr_as_ref<'a>(p: *const u32) -> Option<&'a u32> {
+    unsafe { p.as_ref() }
+}
+
+pub unsafe fn mut_ptr_as_ref<'a>(p: *mut u32) -> Option<&'a u32> {
+    unsafe { p.as_ref() }
+}
+
+pub unsafe fn mut_ptr_as_mut<'a>(p: *mut u32) -> Option<&'a mut u32> {
+    unsafe { p.as_mut() }
+}
+"#;
+    let selects = [
+        "--select=nn_as_ref",
+        "--select=nn_as_mut",
+        "--select=nn_eq",
+        "--select=const_ptr_as_ref",
+        "--select=mut_ptr_as_ref",
+        "--select=mut_ptr_as_mut",
+    ];
+    let cap = Capture::new(src);
+    let out = cap
+        .command()
+        .args(["--panic=abort", "--experimental-tree-borrows"])
+        .args(selects)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "capture failed:\n{}\n{}", stdout(&out), stderr(&out));
+    let manifest = cap.manifest();
+    assert_eq!(manifest["program"]["mir_profile_version"], 3, "{manifest}");
+    let lean_path = cap.output.join("Captured.lean");
+    let lean = std::fs::read_to_string(&lean_path).unwrap();
+    for needle in [
+        "(Trusted.MirAst.CoreCallOp.nonNullAsRef Trusted.MirAst.Mutability.shared ",
+        "(Trusted.MirAst.CoreCallOp.nonNullAsRef Trusted.MirAst.Mutability.mut ",
+        "Trusted.MirAst.CoreCallOp.nonNullEq ",
+        "(Trusted.MirAst.CoreCallOp.ptrAsRef Trusted.MirAst.Mutability.shared \
+         Trusted.MirAst.Mutability.shared ",
+        "(Trusted.MirAst.CoreCallOp.ptrAsRef Trusted.MirAst.Mutability.mut \
+         Trusted.MirAst.Mutability.shared ",
+        "(Trusted.MirAst.CoreCallOp.ptrAsRef Trusted.MirAst.Mutability.mut \
+         Trusted.MirAst.Mutability.mut ",
+    ] {
+        assert!(lean.contains(needle), "missing {needle} in:\n{lean}");
+    }
+    compile_captured_lean_if_trusted_sources_present(&lean_path);
+
+    for select in selects {
+        let v2 = Capture::new(src);
+        let v2_out = v2.command().args(["--panic=abort", select]).output().unwrap();
+        assert_eq!(v2_out.status.code(), Some(1), "{select}: {v2_out:?}");
+        let failure = status(&v2_out);
+        assert_eq!(failure["status"], "unsupported", "{select}: {failure}");
+        // A by-value `NonNull`/raw pointer next to a reference is refused as
+        // a mixed body; a `&NonNull<T>` receiver is not a Profile v2 local.
+        let reason = failure.to_string();
+        assert!(
+            reason.contains("mixes reference and raw-pointer locals")
+                || reason.contains("outside the Profile v2 type fragment"),
+            "{select}: {failure}"
+        );
+        v2.assert_no_capture_artifacts();
+    }
+}
+
+/// `NonNull` stays refused as the pointee of a reference or raw pointer, as
+/// an array element, and as its own pointee, and every producer other than
+/// the classified `NonNull` calls is refused, so no null `NonNull` can reach
+/// a captured body.
 #[test]
 fn refuses_nested_and_unmodeled_non_null() {
     for (name, src, needle) in [
-        (
-            "struct-field",
-            "pub struct S { pub p: core::ptr::NonNull<u8> }\n\
-             pub fn selected(s: S) -> *mut u8 { s.p.as_ptr() }\n",
-            "NonNull",
-        ),
-        (
-            "option-niche",
-            "pub fn selected(p: *mut u8) -> Option<core::ptr::NonNull<u8>> {\n\
-                 core::ptr::NonNull::new(p)\n\
-             }\n",
-            "NonNull",
-        ),
         (
             "raw-pointer-pointee",
             "pub unsafe fn selected(p: *const core::ptr::NonNull<u8>) -> *mut u8 {\n\
@@ -1300,11 +1466,6 @@ fn refuses_nested_and_unmodeled_non_null() {
         (
             "array-element",
             "pub fn selected(p: [core::ptr::NonNull<u8>; 1]) -> *mut u8 { p[0].as_ptr() }\n",
-            "NonNull",
-        ),
-        (
-            "tuple-component",
-            "pub fn selected(p: (core::ptr::NonNull<u8>, u8)) -> *mut u8 { p.0.as_ptr() }\n",
             "NonNull",
         ),
         (
@@ -1326,7 +1487,7 @@ fn refuses_nested_and_unmodeled_non_null() {
         (
             "unsize-coercion",
             "pub fn selected(p: core::ptr::NonNull<[u8; 2]>) -> core::ptr::NonNull<[u8]> { p }\n",
-            "only `NonNull::new_unchecked` and `NonNull::cast` may produce a NonNull",
+            "NonNull",
         ),
         (
             "transmute",
@@ -1350,6 +1511,14 @@ fn refuses_nested_and_unmodeled_non_null() {
             "from-ref",
             "pub fn selected(r: &u8) -> core::ptr::NonNull<u8> { core::ptr::NonNull::from(r) }\n",
             "unsupported",
+        ),
+        (
+            "ref-and-non-null-outside-tree-borrows",
+            "pub fn selected(p: core::ptr::NonNull<u8>, r: &u8) -> u8 {\n\
+                 let _ = p;\n\
+                 *r\n\
+             }\n",
+            "mixes reference and raw-pointer locals",
         ),
     ] {
         let bad = Capture::new(src.as_bytes());

@@ -979,3 +979,21 @@ replacement = '''
 fixture_module = "EnumRefutations"
 theorem_name = "refute_enum_v2_check_val_fnptr_nonnull"
 needs_wf_helper = true
+
+[[guards]]
+guard_id = "enum_check_val_v2_non_null_rejects_null"
+target_file = "trusted/lean/Trusted/MirSemantics/Enum.lean"
+target_module = "Trusted/MirSemantics/Enum"
+description = "checkValV2 rejects a null thin pointer at MirTy.nonNull"
+anchor = """
+    | .ptr p, .nonNull pt =>
+      !MirTy.beq pt .fmtFormatter && !isUnsizedTy pt &&
+        IntWidth.beq p.width .isize && ptrValNonNullV2 p"""
+replacement = """
+    | .ptr p, .nonNull pt =>
+      !MirTy.beq pt .fmtFormatter && !isUnsizedTy pt &&
+        IntWidth.beq p.width .isize"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_non_null_null_value_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false

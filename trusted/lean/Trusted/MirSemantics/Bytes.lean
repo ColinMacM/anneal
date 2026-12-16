@@ -819,7 +819,7 @@ mutual
       .error .unsupported
     else
       match ty, v with
-      | .rawPtr _ pt, .ptr p | .ref _ pt, .ptr p =>
+      | .rawPtr _ pt, .ptr p | .ref _ pt, .ptr p | .nonNull pt, .ptr p =>
         if isUnsizedTy pt then
           .error .unsupported
         else
@@ -842,6 +842,8 @@ mutual
             (fun b => AllocByte.init b (some 0)))
       | .rawPtr _ (.slice _), .slicePtr p len
       | .rawPtr _ .str, .slicePtr p len
+      | .nonNull (.slice _), .slicePtr p len
+      | .nonNull .str, .slicePtr p len
       | .ref _ (.slice _), .slicePtr p len
       | .ref _ .str, .slicePtr p len =>
         .ok ((encodeUInt endian 8 p.offsetBytes.toNat).map
@@ -903,6 +905,20 @@ mutual
         | some (.vec p cap len) =>
           encodeValV2 endian (.vec e) (.vec p cap len)
         | some _ => .error .unsupported
+      -- `Option<NonNull<T>>` uses the null niche of the (data) pointer, as
+      -- `Option<Box<T>>` does above: `None` is a provenance-free null data
+      -- pointer (followed by uninitialized metadata for a wide pointer), and
+      -- `Some` is the `NonNull<T>` itself, which `checkValV2` above has
+      -- checked is not a provenance-free null pointer.
+      | .option (.nonNull pt), .optionVal optV =>
+        match optV with
+        | none =>
+          if isUnsizedTy pt then
+            .ok (List.replicate 8 (AllocByte.init 0 none) ++
+              List.replicate 8 .uninit)
+          else
+            .ok (List.replicate 8 (AllocByte.init 0 none))
+        | some innerV => encodeValV2 endian (.nonNull pt) innerV
       | .option .bool, .optionVal optV =>
         match optV with
         | none => .ok [AllocByte.init 2 none]
@@ -1088,6 +1104,33 @@ mutual
       .error .unsupported
     | .rawPtr _ pt, bytes => decodePtrLikeV2 endian pt bytes
     | .ref _ pt, bytes => decodePtrLikeV2 endian pt bytes
+    | .nonNull .fmtFormatter, _ | .nonNull (.dynTrait _), _ =>
+      .error .unsupported
+    -- A `NonNull<T>` decodes as the `*mut T` it wraps. A provenance-free null
+    -- (data) pointer is not a valid `NonNull` (`checkValV2`), so reading one
+    -- faults with `.undefined`, as reading a zero `NonZero` does.
+    | .nonNull pt, bytes =>
+      match decodePtrLikeV2 endian pt bytes with
+      | .ok (some v) =>
+        if checkValV2 v (.nonNull pt) then .ok (some v) else .error .undefined
+      | .ok none => .ok none
+      | .error k => .error k
+    -- `Option<NonNull<T>>` reads its null niche from the 8 data-pointer
+    -- bytes: initialized, provenance-free zero bytes are `None`, and any
+    -- other bytes must decode as a valid `NonNull<T>`. Zero pointer bytes
+    -- with mixed provenance decode to a provenance-free null pointer, which
+    -- the `.nonNull` arm rejects with `.undefined` (conservative: `rustc`
+    -- reads such a tag as the integer `0`, that is, `None`).
+    | .option (.nonNull pt), bytes =>
+      if !Nat.beq bytes.length (if isUnsizedTy pt then 16 else 8) then
+        .error .unsupported
+      else if isAllZeroNoProv (bytes.take 8) then
+        .ok (some (.optionVal none))
+      else
+        match decodeValV2 endian (.nonNull pt) bytes with
+        | .ok (some innerV) => .ok (some (.optionVal (some innerV)))
+        | .ok none => .ok none
+        | .error k => .error k
     | .rangeTo (.int .isize false), bytes =>
       if !Nat.beq bytes.length 8 then
         .error .unsupported
@@ -1404,6 +1447,45 @@ noncomputable def loadIndirectV2 (mem : MemoryState) (ty : MirTy)
     match readBytes mem place layout.size layout.alignLog2 with
     | .error k => .error k
     | .ok bytes => decodeValV2 profileV2TargetEndian ty bytes
+
+/-- Load the `NonNull<inner>` value behind a reference `p` of type
+`&NonNull<inner>` (`reqMut = .shared`) or `&mut NonNull<inner>`
+(`reqMut = .mut`), checking the reference as `ptrValidInMemFromV2` checks a
+thin reference to data: `p` must carry provenance into a live allocation, be
+in bounds and aligned for the pointer slot, and (for `.mut`) point into a
+mutable allocation, and the slot must hold an initialized, valid (non-null)
+`NonNull<inner>` (`decodeValV2`). A provenance-free `p` is `.undefined`: the
+slot is not zero-sized, so such a reference is dangling. The `NonNull`'s own
+target is not inspected: like a raw pointer, it has no validity invariant.
+
+Used by `CoreCallOp.nonNullAsRef` and `CoreCallOp.nonNullEq`, whose receivers
+are references to a `NonNull`, and by `refValidInMemTb`. -/
+noncomputable def loadNonNullRefV2 (m : MemoryState) (reqMut : Mutability)
+    (inner : MirTy) (p : PtrVal) : Except FaultKind Val :=
+  if !isSupportedV2LocalTy (.nonNull inner) || !IntWidth.beq p.width .isize then
+    .error .unsupported
+  else
+    match layoutOfTyV2 (.nonNull inner) with
+    | none => .error .unsupported
+    | some lay =>
+      match p.allocId with
+      | none => .error .undefined
+      | some aid =>
+        match findAllocation aid m.allocations with
+        | none => .error .undefined
+        | some a =>
+          if !a.live || !isInBounds a p.offsetBytes.toNat lay.size ||
+              !isAligned a p.offsetBytes.toNat lay.alignLog2 then
+            .error .undefined
+          else if Mutability.beq reqMut .mut &&
+              !Mutability.beq a.mutability .mut then
+            .error .undefined
+          else
+            match decodeValV2 profileV2TargetEndian (.nonNull inner)
+                ((a.bytes.drop p.offsetBytes.toNat).take lay.size) with
+            | .ok (some v) => .ok v
+            | .ok none => .error .undefined
+            | .error k => .error k
 
 /-- Profile v2 typed store into `place` in `mem` using an explicit access
 alignment `2^alignLog2`. Used for stores through `#[repr(packed)]` struct
@@ -2694,8 +2776,8 @@ end
 
 mutual
   /-- Validate all references and owned heap handles inside `v` (including
-  `Option` and tuple components) against `m`. Raw pointers `.rawPtr` are not
-  constrained by reference validity.
+  `Option` and tuple components) against `m`. Raw pointers `.rawPtr` and
+  `NonNull` pointers `.nonNull` are not constrained by reference validity.
 
   Validity is checked per field and never through a pointer indirection
   (`src/behavior-considered-undefined.md:186-187,176-178`,
@@ -3266,12 +3348,14 @@ mutual
 end
 
 mutual
-  /-- Extract all allocation ids referenced by any `.ref` or `.rawPtr` inside
-  `(ty, v)`. -/
+  /-- Extract all allocation ids referenced by any `.ref`, `.rawPtr`, or
+  `.nonNull` inside `(ty, v)`. -/
   noncomputable def ptrOrRefAllocIds : MirTy → Val → List AllocId
     | .ref _ (.slice _), .slicePtr p _
     | .rawPtr _ (.slice _), .slicePtr p _
     | .rawPtr _ .str, .slicePtr p _
+    | .nonNull (.slice _), .slicePtr p _
+    | .nonNull .str, .slicePtr p _
     | .ref _ .str, .slicePtr p _
     | .ref _ (.dynTrait _), .dynPtr p _
     | .rawPtr _ (.dynTrait _), .dynPtr p _ =>
@@ -3279,7 +3363,8 @@ mutual
       | some aid => [aid]
       | none => []
     | .ref _ _, .ptr p
-    | .rawPtr _ _, .ptr p =>
+    | .rawPtr _ _, .ptr p
+    | .nonNull _, .ptr p =>
       match p.allocId with
       | some aid => [aid]
       | none => []
@@ -3324,8 +3409,8 @@ noncomputable def anyRodataAllocId (cm : CallerMemory) (mem : MemoryState) :
   | [] => false
   | aid :: rest => isRodataAllocId cm mem aid || anyRodataAllocId cm mem rest
 
-/-- Return `true` when any `.ref` or `.rawPtr` inside `(ty, v)` points into a
-callee-allocated immutable `.rodata` allocation. -/
+/-- Return `true` when any `.ref`, `.rawPtr`, or `.nonNull` inside `(ty, v)`
+points into a callee-allocated immutable `.rodata` allocation. -/
 noncomputable def hasEscapingRodataPtr (cm : CallerMemory) (mem : MemoryState)
     (ty : MirTy) (v : Val) : Bool :=
   anyRodataAllocId cm mem (ptrOrRefAllocIds ty v)

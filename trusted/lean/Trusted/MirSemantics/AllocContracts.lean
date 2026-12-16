@@ -918,6 +918,7 @@ mutual
     | .str
     | .ref _ _
     | .rawPtr _ _
+    | .nonNull _
     | .dynTrait _
     | .dynMetadata _
     | .fmtFormatter

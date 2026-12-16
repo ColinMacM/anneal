@@ -201,3 +201,12 @@ replacement = """
         // Mutation: skip CTFE evaluation of instantiated required_consts.
     }"""
 unit_test_name = "family::lower::tests::failing_generic_required_const_at_concrete_instance_fails_gen_args"
+
+[[guards]]
+guard_id = "extract_family_closed_nested_non_null_refused"
+target_file = "trusted/rustc-capture/src/family/lower.rs"
+mode = "unit"
+description = "extract_closed_ty refuses a closed type whose lowering holds an ir::Ty::NonNull other than the whole type, keeping family NonNull top-level-only"
+anchor = "    if lowered.non_null_count() != top_level {"
+replacement = "    if false && lowered.non_null_count() != top_level {"
+unit_test_name = "family::lower::tests::nested_non_null_in_family_ty_fails_closed"

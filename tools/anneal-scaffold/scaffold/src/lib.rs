@@ -854,6 +854,13 @@ mod tests {
                 }),
                 "(MirTy.atomic (MirTy.int IntWidth.i32 false))",
             ),
+            (
+                serde_json::json!({
+                    "kind": "non_null",
+                    "pointee": { "kind": "slice", "elem": { "kind": "bool" } },
+                }),
+                "(MirTy.nonNull (MirTy.slice MirTy.bool))",
+            ),
         ];
         for (ty, expected) in cases.into_iter().chain(more) {
             assert_eq!(lean_ty(&ty).unwrap(), expected);

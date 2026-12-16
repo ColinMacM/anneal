@@ -2178,3 +2178,15 @@ replacement = """
 fixture_module = "BytesRefutations"
 theorem_name = "refute_bytes_v2_fnptr_zero_prov_guards"
 sanity_module = "PositiveSanity"
+
+[[guards]]
+guard_id = "bytes_v2_decode_non_null_null_ub"
+target_file = "trusted/lean/Trusted/MirSemantics/Bytes.lean"
+target_module = "Trusted/MirSemantics/Bytes"
+description = "decodeValV2 faults .undefined on bytes that decode to an invalid (null) NonNull"
+anchor = "        if checkValV2 v (.nonNull pt) then .ok (some v) else .error .undefined"
+replacement = "        .ok (some v)"
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_non_null_null_value_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false

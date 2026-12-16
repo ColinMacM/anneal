@@ -1423,7 +1423,7 @@ noncomputable def readMemDiscriminantV2 (mem : MemoryState)
                 match evalOptionDiscriminantOfVal optV [] mem with
                 | .error k => .error k
                 | .ok (v, _, _) => .ok v
-          | .box _ =>
+          | .box _ | .nonNull _ =>
             match readBytes mem ⟨aid, baseOff⟩ 8 (Nat.min placeAlignLog2 3) with
             | .error k => .error k
             | .ok tagBytes =>
@@ -2819,7 +2819,7 @@ noncomputable def tbReadMemDiscriminant (st : StateTb) (aid base : Nat)
     if !MirTy.beq dstTy (.int .isize true) then .error .unsupported
     else
       let tagSpec : Option (Nat × Nat × Bool) := match inner with
-        | .box _ => Option.some (0, 8, false)
+        | .box _ | .nonNull _ => Option.some (0, 8, false)
         | .vec _ => Option.some (vecCapOffsetV2, 8, true)
         | _ => match optionSomeOffsetV2 inner with
           | Option.some someOff => Option.some (0, someOff, true)
@@ -2832,7 +2832,7 @@ noncomputable def tbReadMemDiscriminant (st : StateTb) (aid base : Nat)
             if needNoProv && !tbBytesHaveNoProv tagBytes then .error .unsupported
             else
               let isSomeRes : Except FaultKind Bool := match inner with
-                | .box _ =>
+                | .box _ | .nonNull _ =>
                   if isAllZeroNoProv tagBytes then .ok false
                   else match initBytes? tagBytes, readPtrProv? tagBytes with
                     | Option.some raw, Option.some prov =>

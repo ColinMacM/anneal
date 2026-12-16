@@ -185,6 +185,12 @@ and `layoutOfTyV2` via `abbrev` so `layoutOfTyV2` stays non-recursive and
 noncomputable abbrev layoutOfPtrOrRangeV2 : MirTy → Option LayoutData
   | .rawPtr _ pt | .ref _ pt =>
     if isUnsizedTy pt then some ⟨16, 3⟩ else some ⟨8, 3⟩
+  -- `NonNull<T>` is `#[repr(transparent)]` over a `*const T`
+  -- (`library/core/src/ptr/non_null.rs:71-76`, `rust-lang/rust`
+  -- `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), so it has the layout of the
+  -- raw pointer; the capture adapter checks it against `tcx.layout_of`.
+  | .nonNull pt =>
+    if isUnsizedTy pt then some ⟨16, 3⟩ else some ⟨8, 3⟩
   | .dynMetadata _ => some ⟨8, 3⟩
   | .rangeTo (.int .isize false) | .rangeFrom (.int .isize false) => some ⟨8, 3⟩
   | .nonZero w _ => some (intLayout w)
@@ -367,6 +373,10 @@ mutual
       else
         none
     | .box pt | .option (.box pt) =>
+      if isUnsizedTy pt then some ⟨16, 3⟩ else some ⟨8, 3⟩
+    -- `Option<NonNull<T>>` has `NonNull<T>`'s layout (its null-pointer
+    -- niche; see `layoutOfTyV2`).
+    | .option (.nonNull pt) =>
       if isUnsizedTy pt then some ⟨16, 3⟩ else some ⟨8, 3⟩
     | .vec _ | .option (.vec _) => some ⟨24, 3⟩
     -- `Option` of plain sized data (owned data by `isOwnedDataTyV2`) has its
@@ -574,7 +584,19 @@ For addressable `Option<T>` (where both `isSizedNoRefV2Ty inner` and
   matches `[I8, I16, I32, I64, I128]` for aligns `1, 2, 4, 8, 16`, so `tagBytes`
   equals `2^lay.alignLog2`, total size is `tagBytes + lay.size`, and alignment
   is `lay.alignLog2`. Non-addressable `Option<&T>` / `Option<*const/*mut T>`
-  locals never enter memory and return `none`. -/
+  locals never enter memory and return `none`.
+- `Option<NonNull<T>>` (`.option (.nonNull pt)`) has the size and alignment of
+  `NonNull<T>`: `None` is the null data pointer
+  (`library/core/src/option.rs:118-119,140`, same pin):
+
+  > "Rust guarantees to optimize the following types `T` such that
+  > [`Option<T>`] has the same size, alignment, and [function call ABI] as
+  > `T`."
+  > "| [`ptr::NonNull<U>`] | when `U: Sized` |"
+
+  (Table row rewrapped here.) For a wide `NonNull<[T]>` or `NonNull<str>` the
+  capture adapter checks the 16-byte layout and its data-pointer niche against
+  `tcx.layout_of`. -/
 noncomputable def layoutOfTyV2 (ty : MirTy) : Option LayoutData :=
   match layoutOfTy ty with
   | some l => some l
@@ -589,6 +611,8 @@ noncomputable def layoutOfTyV2 (ty : MirTy) : Option LayoutData :=
     | .option inner =>
       match inner with
       | .box pt =>
+        if isUnsizedTy pt then some ⟨16, 3⟩ else some ⟨8, 3⟩
+      | .nonNull pt =>
         if isUnsizedTy pt then some ⟨16, 3⟩ else some ⟨8, 3⟩
       | .vec _ => some ⟨24, 3⟩
       | .bool | .unit => some ⟨1, 0⟩

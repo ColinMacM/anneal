@@ -3434,7 +3434,8 @@ mutual
     | .fnPtr _, v
     | .union_ _ _, v
     | .unsafeCell _, v
-    | .atomic _, v => by
+    | .atomic _, v
+    | .nonNull _, v => by
       cases v <;> exact ⟨fun _ => rfl, fun _ => id⟩
 
   /-- Fresh-allocation insert framing and monotonicity for

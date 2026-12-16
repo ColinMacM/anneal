@@ -216,10 +216,12 @@ Every other external `Call` remains `.unsupported`.
 - `.ptrCast mutability` is `core::ptr::const_ptr::<impl *const T>::cast::<U>`
   (`.shared`, `library/core/src/ptr/const_ptr.rs:48-50`, same pin) or
   `core::ptr::mut_ptr::<impl *mut T>::cast::<U>` (`.mut`,
-  `library/core/src/ptr/mut_ptr.rs:31-33`, same pin). With `.mut`, it is also
-  `core::ptr::NonNull::<T>::cast::<U>` and `NonNull::<T>::as_ptr` on the
-  `*mut T` model of `NonNull<T>`, both of which keep the address and
-  provenance (`library/core/src/ptr/non_null.rs:398-404,499-502`, same pin).
+  `library/core/src/ptr/mut_ptr.rs:31-33`, same pin). With `.mut` and a
+  `MirTy.nonNull` argument, it is also
+  `core::ptr::NonNull::<T>::as_ptr(self) -> *mut T` (a `.rawPtr .mut`
+  destination) and `NonNull::<T>::cast::<U>(self) -> NonNull<U>` (a
+  `.nonNull` destination), both of which keep the address and provenance
+  (`library/core/src/ptr/non_null.rs:398-404,499-502`, same pin).
 - `.arrayEq elem len` is structural `<[T; N] as PartialEq>::eq`
   (`library/core/src/array/equality.rs`, `rust-lang/rust`
   `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
@@ -272,7 +274,10 @@ Every other external `Call` remains `.unsupported`.
   (`library/core/src/ptr/mod.rs:1596-1636`, same pin; see `execCoreCallOp`),
   constructing `*const [T]` / `*mut [T]` carrying the data pointer's address
   and provenance plus `len` metadata with no dereference, bounds, null, or
-  alignment checks.
+  alignment checks. With `.mut` and a `MirTy.nonNull` data argument, it is
+  also `NonNull::<[T]>::slice_from_raw_parts(data: NonNull<T>, len: usize)`
+  (`library/core/src/ptr/non_null.rs:1445-1448`, same pin), which returns a
+  `NonNull<[T]>` with `data`'s (non-null) address and provenance.
 - `.ptrIsAligned mutability pointee` models `<*const T>::is_aligned` and
   `<*mut T>::is_aligned` (`library/core/src/ptr/const_ptr.rs:1332`,
   `library/core/src/ptr/mut_ptr.rs:1598`; see `execCoreCallOp`).
@@ -307,8 +312,33 @@ Every other external `Call` remains `.unsupported`.
   (`library/core/src/ptr/mod.rs:1316`, `mut_ptr.rs:1508`; see `execPtrSwap`
   and `execCoreContractOpInfallible`).
 - `.nonNullNewUnchecked pointee` models
-  `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T)` on the `*mut T` model
-  of `NonNull<T>` (`library/core/src/ptr/non_null.rs:230-239`, same pin; see
+  `core::ptr::NonNull::<T>::new_unchecked(ptr: *mut T) -> NonNull<T>`
+  (`library/core/src/ptr/non_null.rs:230-239`, same pin; see
+  `execCoreCallOp`).
+- `.nonNullNew pointee` models
+  `core::ptr::NonNull::<T>::new(ptr: *mut T) -> Option<NonNull<T>>`
+  (`library/core/src/ptr/non_null.rs:266-273`, same pin; see
+  `execCoreCallOp`).
+- `.nonNullAsRef mutability pointee` models
+  `core::ptr::NonNull::<T>::as_ref(&self) -> &T` (`.shared`,
+  `library/core/src/ptr/non_null.rs:437-442`, same pin) and
+  `NonNull::<T>::as_mut(&mut self) -> &mut T` (`.mut`,
+  `library/core/src/ptr/non_null.rs:475-479`, same pin; see `execCoreCallOp`).
+- `.nonNullEq pointee` models `<NonNull<T> as PartialEq>::eq(&self, &Self)`
+  (`library/core/src/ptr/non_null.rs:1710-1716`, same pin; see
+  `execCoreCallOp`).
+- `.ptrAsRef ptrMutability refMutability pointee` models
+  `<*const T>::as_ref(self) -> Option<&T>` (`.shared`, `.shared`;
+  `library/core/src/ptr/const_ptr.rs:266-270`, same pin),
+  `<*mut T>::as_ref(self) -> Option<&T>` (`.mut`, `.shared`;
+  `library/core/src/ptr/mut_ptr.rs:262-266`, same pin), and
+  `<*mut T>::as_mut(self) -> Option<&mut T>` (`.mut`, `.mut`;
+  `library/core/src/ptr/mut_ptr.rs:583-587`, same pin; see `execCoreCallOp`).
+- `.ptrAdd mutability pointee` models `<*const T>::add` and `<*mut T>::add`
+  (see `Trusted.MirSemantics.ptrAddInMem`). With `.mut` and a `MirTy.nonNull`
+  argument and destination, it is also
+  `core::ptr::NonNull::<T>::add(self, count: usize) -> NonNull<T>`
+  (`library/core/src/ptr/non_null.rs:648-657`, same pin; see
   `execCoreCallOp`).
 - `.panicAbort` is a diverging call (`target = none`) to
   `core::panicking::{panic, panic_nounwind}` taking its evaluated shared
@@ -493,6 +523,11 @@ inductive CoreCallOp where
   | spinLoop
   | resultIsOk (okTy errTy : MirTy)
   | resultIsErr (okTy errTy : MirTy)
+  | nonNullNew (pointee : MirTy)
+  | nonNullAsRef (mutability : Mutability) (pointee : MirTy)
+  | nonNullEq (pointee : MirTy)
+  | ptrAsRef (ptrMutability : Mutability) (refMutability : Mutability)
+      (pointee : MirTy)
 
 /-- Closed set of `core::num` primitive arithmetic operations supported via
 pinned sysroot-body lowering (verified at capture time against `core`'s
