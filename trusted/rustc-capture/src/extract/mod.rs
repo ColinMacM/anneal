@@ -14,6 +14,7 @@
 //! simplification.
 
 mod atomic;
+mod c_void;
 mod calls;
 mod closures;
 mod drops;
@@ -46,6 +47,7 @@ pub(crate) use types::{BodyDynInfo, check_trait_def_flags};
 pub use crate::mir_shared::{enum_id, struct_id};
 
 pub(crate) use atomic::mentions_core_atomic;
+pub(crate) use c_void::mentions_core_c_void;
 pub(crate) use closures::check_static_closure_def;
 pub(crate) use generics::{
     alpha_callable_owner_tag, alpha_normalized_def_paths, shadowed_external_crate_prefix,
@@ -777,6 +779,7 @@ fn body_inner_in_mode<'tcx>(
     if aliasing_mode != ir::AliasingMode::ConcurrentV2 {
         atomic::check_body(tcx, body)?;
     }
+    c_void::check_body(tcx, body)?;
     // Codegen attributes can make calls execute another definition or add
     // entry and link-time obligations that the signature does not record.
     // Foreign-ABI export definitions additionally admit `#[no_mangle]` and

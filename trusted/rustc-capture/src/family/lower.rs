@@ -66,7 +66,8 @@ use crate::{
     capture::{finalize_session_ctfe_audit, verify_session_crate_admission},
     ctfe,
     extract::{
-        compute_panic_format_erasure, mentions_core_atomic, ty as extract_any_closed_ty,
+        compute_panic_format_erasure, mentions_core_atomic, mentions_core_c_void,
+        ty as extract_any_closed_ty,
         ty_nested as extract_any_closed_nested_ty, validate_dead_cleanup_blocks,
     },
     ir::{self, ConstLit, IntTy, IntWidth, StructTy},
@@ -80,23 +81,26 @@ use crate::{
     tripwires,
 };
 
-/// `extract::ty` for a closed type in family lowering, refusing atomics (see
-/// [`refuse_atomic`]) once `extract::ty` has admitted the type.
+/// `extract::ty` for a closed type in family lowering, refusing atomics and
+/// `c_void` (see [`refuse_atomic`] and [`refuse_c_void`]) once `extract::ty`
+/// has admitted the type.
 pub(super) fn extract_closed_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     t: ty::Ty<'tcx>,
 ) -> Result<ir::Ty, String> {
     let lowered = extract_any_closed_ty(tcx, t)?;
     refuse_atomic(tcx, t)?;
+    refuse_c_void(tcx, t)?;
     Ok(lowered)
 }
 
 /// `extract::ty_nested` for a closed type in family lowering, refusing
-/// atomics (see [`refuse_atomic`]) once `extract::ty_nested` has admitted
-/// the type.
+/// atomics and `c_void` (see [`refuse_atomic`] and [`refuse_c_void`]) once
+/// `extract::ty_nested` has admitted the type.
 fn extract_closed_nested_ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty, String> {
     let lowered = extract_any_closed_nested_ty(tcx, t)?;
     refuse_atomic(tcx, t)?;
+    refuse_c_void(tcx, t)?;
     Ok(lowered)
 }
 
@@ -109,6 +113,18 @@ fn extract_closed_nested_ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<
 fn refuse_atomic<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<(), String> {
     if mentions_core_atomic(tcx, t) {
         return Err(format!("atomic types are unsupported in generic family capture: {t:?}"));
+    }
+    Ok(())
+}
+
+/// Refuse a closed type that mentions `core::ffi::c_void`, even in a field of
+/// a struct or enum. Concrete capture admits `c_void` as a raw-pointer
+/// pointee only together with its refusal of every deref of such a pointer
+/// and of value-reading `core` calls on it (`extract::c_void`). Family
+/// lowering does not repeat those checks, so it admits no `c_void` at all.
+fn refuse_c_void<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<(), String> {
+    if mentions_core_c_void(tcx, t) {
+        return Err(format!("`c_void` is unsupported in generic family capture: {t:?}"));
     }
     Ok(())
 }
@@ -4987,6 +5003,53 @@ pub fn atomic_ptr<T>(p: *mut AtomicU8, h: Holder, y: *const T) -> *const T {
                 ctx.lower_ty(holder_ty).expect_err("a struct-wrapped atomic must fail closed");
             assert!(
                 err.contains("atomic types are unsupported in generic family capture"),
+                "unexpected error: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn c_void_pointee_in_family_ty_fails_closed() {
+        let src = r#"
+use std::ffi::c_void;
+pub struct Holder { pub p: *mut c_void }
+pub fn void_ptr<T>(p: *mut c_void, h: Holder, y: *const T) -> *const T {
+    let _p = p;
+    let _h = h;
+    y
+}
+"#;
+        run_unit_tcx("c_void_pointee_family_test", src, |tcx| {
+            let helper = tcx
+                .hir_crate_items(())
+                .definitions()
+                .find(|d| tcx.def_path_str(d.to_def_id()) == "void_ptr")
+                .expect("find void_ptr");
+            let mut ctx = LoweringCtx::new(tcx, helper).expect("init LoweringCtx");
+            let mir_body = tcx.mir_drops_elaborated_and_const_checked(helper).borrow();
+            let ptr_ty = mir_body
+                .local_decls
+                .iter()
+                .map(|decl| decl.ty)
+                .find(|t| matches!(t.kind(), ty::RawPtr(pointee, _) if pointee.is_adt()))
+                .expect("find *mut c_void local");
+            // Concrete capture admits `*mut c_void` (`extract::c_void`).
+            assert!(extract_any_closed_ty(tcx, ptr_ty).is_ok());
+            let err = ctx.lower_ty(ptr_ty).expect_err("a c_void pointee must fail closed");
+            assert!(
+                err.contains("`c_void` is unsupported in generic family capture"),
+                "unexpected error: {err}"
+            );
+            let holder_ty = mir_body
+                .local_decls
+                .iter()
+                .map(|decl| decl.ty)
+                .find(|t| t.is_adt())
+                .expect("find Holder local");
+            let err =
+                ctx.lower_ty(holder_ty).expect_err("a struct-wrapped c_void must fail closed");
+            assert!(
+                err.contains("`c_void` is unsupported in generic family capture"),
                 "unexpected error: {err}"
             );
         });

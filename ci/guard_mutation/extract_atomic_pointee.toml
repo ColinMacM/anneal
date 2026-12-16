@@ -12,6 +12,11 @@
 # The layout check in `atomic_pointee_ty` has no negative witness on the
 # x86-64 target, where every admitted atomic has its operand's size and is
 # aligned to it.
+#
+# The same file guards `core::ffi::c_void`, admitted only as an unaccessed
+# raw-pointer pointee of address-only and untyped-copy operations
+# (`extract::c_void`). Its layout, tag, and discriminant checks in
+# `c_void_pointee_ty` have no negative witness against the pinned sysroot.
 
 [[guards]]
 guard_id = "extract_atomic_pointee_deref_refused"
@@ -85,3 +90,40 @@ pub fn selected() -> usize {
 }
 """
 expected_baseline_diagnostic = "only pointer casts may mention an atomic type"
+
+[[guards]]
+guard_id = "extract_c_void_pointee_deref_refused"
+target_file = "trusted/rustc-capture/src/extract/c_void.rs"
+mode = "capture"
+description = "check_body refuses every Deref through a pointer to c_void, so no c_void place is read, written, or borrowed"
+anchor = "                    && is_core_c_void(self.tcx, pointee)"
+replacement = "                    && false"
+negative_source = """
+pub unsafe fn selected(p: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+    unsafe { &raw mut *p }
+}
+"""
+expected_baseline_diagnostic = "is admitted only as a raw-pointer pointee that is never accessed"
+
+[[guards]]
+guard_id = "extract_c_void_pointee_value_read_refused"
+target_file = "trusted/rustc-capture/src/extract/calls/core_ops.rs"
+mode = "capture"
+description = "pointer operations on a typed value (ptr::read, write, their unaligned forms, and swap) translate their pointee by value, which refuses the opaque c_void pointee; swap returns no c_void local that would be refused anyway"
+anchor = "    verify_pointee_v2_layout_of(tcx, typing_env, raw_ty, path, ty(tcx, raw_ty)?)"
+replacement = "    verify_pointee_v2_layout_of(tcx, typing_env, raw_ty, path, address_pointee_ty(tcx, raw_ty)?)"
+negative_source = """
+pub unsafe fn selected(p: *mut core::ffi::c_void, q: *mut core::ffi::c_void) {
+    unsafe { core::ptr::swap(p, q) }
+}
+"""
+expected_baseline_diagnostic = "is admitted only as the pointee of a raw pointer or `NonNull`"
+
+[[guards]]
+guard_id = "extract_c_void_pointee_family_refused"
+target_file = "trusted/rustc-capture/src/family/lower.rs"
+mode = "unit"
+description = "family lowering refuses every closed type that mentions c_void, since it does not repeat concrete capture's deref and value-read refusals"
+anchor = "    if mentions_core_c_void(tcx, t) {"
+replacement = "    if false {"
+unit_test_name = "family::lower::tests::c_void_pointee_in_family_ty_fails_closed"

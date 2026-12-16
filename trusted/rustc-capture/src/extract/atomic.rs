@@ -61,6 +61,7 @@ use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::def_id::DefId;
 
 use super::Result;
+use super::c_void::{c_void_pointee_ty, is_core_c_void};
 use super::calls::core_def_path;
 use super::types::{RecVisit, ty_in};
 use crate::ir::{self, IntTy, IntWidth};
@@ -88,6 +89,16 @@ const MAX_ADT_EXPANSIONS: usize = 1024;
 /// that cannot be normalized, an alias that survives normalization, or a walk
 /// that exceeds [`MAX_ADT_EXPANSIONS`] counts as mentioning an atomic.
 pub(crate) fn mentions_core_atomic<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
+    mentions_ty_where(tcx, t, is_core_atomic)
+}
+
+/// Whether `t` mentions a type satisfying `is_target` anywhere, with the walk
+/// and fail-closed answers of [`mentions_core_atomic`].
+pub(super) fn mentions_ty_where<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+    is_target: fn(TyCtxt<'_>, ty::Ty<'_>) -> bool,
+) -> bool {
     let typing_env = TypingEnv::fully_monomorphized();
     let Ok(t) = tcx.try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(t)) else {
         return true;
@@ -96,7 +107,7 @@ pub(crate) fn mentions_core_atomic<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> 
     let mut pending = vec![t];
     while let Some(t) = pending.pop() {
         for inner in t.walk().filter_map(|arg| arg.as_type()) {
-            if is_core_atomic(tcx, inner) || matches!(inner.kind(), ty::Alias(..)) {
+            if is_target(tcx, inner) || matches!(inner.kind(), ty::Alias(..)) {
                 return true;
             }
             let ty::Adt(adt, args) = *inner.kind() else { continue };
@@ -119,7 +130,9 @@ pub(crate) fn mentions_core_atomic<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> 
 
 /// Translate the pointee of a raw pointer (or of a `NonNull`). An
 /// `Atomic<T>` pointee lowers to the opaque struct described in the module
-/// documentation; every other pointee goes through `types::ty_in`.
+/// documentation, and a `core::ffi::c_void` pointee to the one-byte enum
+/// described in `extract::c_void`; every other pointee goes through
+/// `types::ty_in`.
 pub(super) fn raw_ptr_pointee_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
     pointee: ty::Ty<'tcx>,
@@ -127,6 +140,8 @@ pub(super) fn raw_ptr_pointee_ty<'tcx>(
 ) -> Result<ir::Ty> {
     if is_core_atomic(tcx, pointee) {
         atomic_pointee_ty(tcx, pointee)
+    } else if is_core_c_void(tcx, pointee) {
+        c_void_pointee_ty(tcx, pointee)
     } else {
         ty_in(tcx, pointee, visiting)
     }

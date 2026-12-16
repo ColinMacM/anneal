@@ -14,6 +14,7 @@ use rustc_span::def_id::DefId;
 
 use crate::extract::Result;
 use crate::extract::atomic::raw_ptr_pointee_ty;
+use crate::extract::c_void::{address_pointee_ty, address_pointee_ty_nested};
 use crate::extract::types::{current_aliasing_mode, ty, ty_in, ty_nested};
 use crate::ir::{self, IntTy, IntWidth};
 
@@ -50,13 +51,39 @@ fn verify_v2_layout_matches<'tcx>(
 
 /// Translate `raw_ty` as a sized Profile v2 pointee type and verify that its
 /// modeled Profile v2 size and alignment agree with `rustc`'s `layout_of`.
+/// `raw_ty` is translated by value, so `core::ffi::c_void` is refused; this
+/// is the check for operations that read or write a typed value.
 pub(in crate::extract) fn verify_pointee_v2_layout<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     raw_ty: ty::Ty<'tcx>,
     path: &str,
 ) -> Result<ir::Ty> {
-    let ty_ir = ty(tcx, raw_ty)?;
+    verify_pointee_v2_layout_of(tcx, typing_env, raw_ty, path, ty(tcx, raw_ty)?)
+}
+
+/// [`verify_pointee_v2_layout`] for operations that only compute addresses
+/// or copy untyped bytes, which also admit the opaque one-byte
+/// `core::ffi::c_void` pointee (`extract::c_void`).
+fn verify_address_pointee_v2_layout<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    raw_ty: ty::Ty<'tcx>,
+    path: &str,
+) -> Result<ir::Ty> {
+    verify_pointee_v2_layout_of(tcx, typing_env, raw_ty, path, address_pointee_ty(tcx, raw_ty)?)
+}
+
+/// Verify that `ty_ir`, the translation of `raw_ty`, is a sized Profile v2
+/// pointee type whose modeled size and alignment agree with `rustc`'s
+/// `layout_of`.
+fn verify_pointee_v2_layout_of<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    raw_ty: ty::Ty<'tcx>,
+    path: &str,
+    ty_ir: ir::Ty,
+) -> Result<ir::Ty> {
     if !ty_ir.is_sized() || !ty_ir.is_supported_v2_pointee() {
         return Err(format!("unsupported {path} pointee type {ty_ir:?}"));
     }
@@ -1043,7 +1070,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::PtrAdd {
                 mutability: ir::Mutability::Shared,
-                pointee: ty(tcx, pt)?,
+                pointee: address_pointee_ty(tcx, pt)?,
             })
         }
         "core::ptr::mut_ptr::<impl *mut T>::add" => {
@@ -1053,7 +1080,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::PtrAdd {
                 mutability: ir::Mutability::Mut,
-                pointee: ty(tcx, pt)?,
+                pointee: address_pointee_ty(tcx, pt)?,
             })
         }
         "core::ptr::const_ptr::<impl *const T>::offset"
@@ -1075,7 +1102,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .first()
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
-            let pointee = ty(tcx, pt)?;
+            let pointee = address_pointee_ty(tcx, pt)?;
             verify_v2_layout_matches(tcx, typing_env, &path, pt, &pointee, "pointee")?;
             let method = path.rsplit("::").next().unwrap_or("");
             match method {
@@ -1110,7 +1137,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .first()
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
-            let pointee = ty(tcx, pt)?;
+            let pointee = address_pointee_ty(tcx, pt)?;
             let method = path.rsplit("::").next().unwrap_or("");
             match method {
                 "byte_offset" => Ok(ir::CoreCallOp::PtrByteOffset { mutability, pointee }),
@@ -1141,7 +1168,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::PtrIsNull {
                 mutability,
-                pointee: ty(tcx, pt)?,
+                pointee: address_pointee_ty(tcx, pt)?,
             })
         }
         "core::ptr::null" | "core::ptr::null_mut" => {
@@ -1154,7 +1181,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
             else {
                 return Err(format!("unexpected type arguments in {path}"));
             };
-            let pointee = ty_in(tcx, pt, &mut Vec::new())?;
+            let pointee = address_pointee_ty_nested(tcx, pt)?;
             if !pointee.is_sized() || !pointee.is_supported_v2_pointee() {
                 return Err(format!("unsupported {path} pointee type {pointee:?}"));
             }
@@ -1190,7 +1217,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::PtrIsAligned {
                 mutability,
-                pointee: verify_pointee_v2_layout(tcx, typing_env, pt, &path)?,
+                pointee: verify_address_pointee_v2_layout(tcx, typing_env, pt, &path)?,
             })
         }
         "core::ptr::read_unaligned"
@@ -1233,7 +1260,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing element type in {path}"))?;
             Ok(ir::CoreCallOp::PtrCopyNonoverlapping {
                 src_mutability,
-                elem: verify_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
+                elem: verify_address_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
             })
         }
         "core::ptr::mut_ptr::<impl *mut T>::copy_from_nonoverlapping" => {
@@ -1242,7 +1269,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing element type in {path}"))?;
             Ok(ir::CoreCallOp::PtrCopyFromNonoverlapping {
-                elem: verify_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
+                elem: verify_address_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
             })
         }
         "core::ptr::read"
@@ -1285,7 +1312,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing element type in {path}"))?;
             Ok(ir::CoreCallOp::PtrCopy {
                 src_mutability,
-                elem: verify_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
+                elem: verify_address_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
             })
         }
         "core::ptr::mut_ptr::<impl *mut T>::copy_from" => {
@@ -1294,7 +1321,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing element type in {path}"))?;
             Ok(ir::CoreCallOp::PtrCopyFrom {
-                elem: verify_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
+                elem: verify_address_pointee_v2_layout(tcx, typing_env, elem_ty, &path)?,
             })
         }
         "core::ptr::swap" | "core::ptr::mut_ptr::<impl *mut T>::swap" => {
@@ -1317,7 +1344,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::PtrWriteBytes {
-                ty: verify_pointee_v2_layout(tcx, typing_env, pt, &path)?,
+                ty: verify_address_pointee_v2_layout(tcx, typing_env, pt, &path)?,
             })
         }
         // `pub const fn cast_mut(self) -> *mut T { self as _ }`
@@ -1349,7 +1376,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing pointee type in {path}"))?;
             Ok(ir::CoreCallOp::NonNullDangling {
-                pointee: verify_pointee_v2_layout(tcx, typing_env, pt, &path)?,
+                pointee: verify_address_pointee_v2_layout(tcx, typing_env, pt, &path)?,
             })
         }
         // `pub fn eq<T: PointeeSized>(a: *const T, b: *const T) -> bool { a == b }`

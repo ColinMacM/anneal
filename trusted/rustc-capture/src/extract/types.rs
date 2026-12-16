@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use super::{
     Result,
     atomic::{is_core_atomic, raw_ptr_pointee_ty},
+    c_void::{c_void_by_value_error, is_core_c_void},
     calls::{
         CoreRange, core_def_path, core_or_alloc_def_path, core_range, is_core_manually_drop_adt,
         is_core_maybe_uninit_adt, is_core_option, is_global_allocator, top_level_non_null_ty,
@@ -831,6 +832,9 @@ pub(super) fn ty_in<'tcx>(
         {
             Ok(ir::Ty::Ordering)
         }
+        // `core::ffi::c_void` is admitted only as a raw-pointer pointee
+        // (`atomic::raw_ptr_pointee_ty`; see `extract::c_void`), never here.
+        ty::Adt(..) if is_core_c_void(tcx, t) => Err(c_void_by_value_error(t)),
         // `core::sync::atomic::Ordering`, `core::cell::UnsafeCell<T>`, and
         // `core::sync::atomic::Atomic<T>` are admitted as first-class Profile
         // v2 types only under `--concurrent` (`AliasingMode::ConcurrentV2`).

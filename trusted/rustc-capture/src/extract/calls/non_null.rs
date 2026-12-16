@@ -50,6 +50,7 @@ use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 
 use crate::extract::Result;
 use crate::extract::atomic::raw_ptr_pointee_ty;
+use crate::extract::c_void::address_pointee_ty_nested;
 use crate::extract::types::{current_aliasing_mode, ty_in};
 use crate::ir;
 pub(crate) use crate::mir_shared::check_non_null_rvalue;
@@ -154,20 +155,22 @@ pub(in crate::extract) fn non_null_core_call_op<'tcx>(
     path: &str,
     fn_args: ty::GenericArgsRef<'tcx>,
 ) -> Option<Result<ir::CoreCallOp>> {
-    let pointee = || -> Result<ir::Ty> {
-        let raw = fn_args
+    let raw_pointee = || -> Result<ty::Ty<'tcx>> {
+        fn_args
             .first()
             .and_then(|a| a.as_type())
-            .ok_or_else(|| format!("missing NonNull pointee type in {path}"))?;
-        ty_in(tcx, raw, &mut Vec::new())
+            .ok_or_else(|| format!("missing NonNull pointee type in {path}"))
     };
+    let pointee = || -> Result<ir::Ty> { ty_in(tcx, raw_pointee()?, &mut Vec::new()) };
     Some(match path {
         "core::ptr::non_null::NonNull::<T>::cast" | "core::ptr::non_null::NonNull::<T>::as_ptr" => {
             Ok(ir::CoreCallOp::PtrCast { mutability: ir::Mutability::Mut })
         }
-        "core::ptr::non_null::NonNull::<T>::new_unchecked" => {
-            pointee().map(|pointee| ir::CoreCallOp::NonNullNewUnchecked { pointee })
-        }
+        // `new_unchecked` only checks the address, so it also admits the
+        // opaque `core::ffi::c_void` pointee (`extract::c_void`).
+        "core::ptr::non_null::NonNull::<T>::new_unchecked" => raw_pointee()
+            .and_then(|raw| address_pointee_ty_nested(tcx, raw))
+            .map(|pointee| ir::CoreCallOp::NonNullNewUnchecked { pointee }),
         "core::ptr::non_null::NonNull::<[T]>::slice_from_raw_parts" => {
             if fn_args.len() != 1 {
                 Err(format!("unexpected type arguments in {path}"))

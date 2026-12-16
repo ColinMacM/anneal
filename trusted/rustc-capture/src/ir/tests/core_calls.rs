@@ -3476,3 +3476,133 @@ fn ptr_write_bytes_cast_mutability_dangling_and_eq_ir_validation() {
     .unwrap_err();
     assert!(err_dup.contains("duplicate Move operand"), "{err_dup}");
 }
+
+/// The one-byte `core::ffi::c_void` raw-pointer pointee lowers to a sysroot
+/// fieldless enum with a `u8` tag and discriminants `[0, 1]`, so its modeled
+/// size is 1 (pointer arithmetic has stride 1 and `copy::<c_void>` copies
+/// `count` bytes), and the address and untyped-copy calls admit it. A
+/// `[MaybeUninit<u8>; N]` pointee (the `.union_` `[(), ManuallyDrop<u8>]`) is
+/// admitted by the unaligned typed accesses with `N` bytes.
+#[test]
+fn c_void_and_maybe_uninit_byte_array_pointees_validate() {
+    let u8_int = IntTy { width: IntWidth::I8, signed: false };
+    let u8_ty = Ty::Int(u8_int);
+    let usize_ty = Ty::Int(IntTy { width: IntWidth::Isize, signed: false });
+    let c_void = Ty::Enum(
+        EnumTy::try_new(
+            synthetic_struct_id("anneal:adt:v1:core::ffi::c_void"),
+            u8_int,
+            EnumTagRepr::Scalar(u8_int),
+            vec![0, 1],
+        )
+        .expect("c_void enum")
+        .as_sysroot(),
+    );
+    assert_eq!(c_void.v2_layout(), Some((1, 0)));
+    assert!(c_void.is_sized() && c_void.is_supported_v2_pointee());
+    let raw = |m: Mutability, t: &Ty| Ty::RawPtr { mutability: m, pointee: Box::new(t.clone()) };
+    let call = |locals: Vec<Ty>, op: CoreCallOp, nargs: usize, label: &str| {
+        let args = (1..=nargs).map(|i| Operand::Copy { local: i as u32 }).collect();
+        single_block_body(
+            nargs,
+            locals,
+            vec![],
+            Terminator::CoreCall {
+                op,
+                args,
+                dst: place(0, vec![]),
+                target: Some(1),
+                unwind: UnwindAction::Continue,
+            },
+            label,
+        )
+    };
+    let mut_void = raw(Mutability::Mut, &c_void);
+    let const_void = raw(Mutability::Shared, &c_void);
+    for (label, locals, op, nargs) in [
+        (
+            "rust-path-v1::c_void_add",
+            vec![mut_void.clone(), mut_void.clone(), usize_ty.clone()],
+            CoreCallOp::PtrAdd { mutability: Mutability::Mut, pointee: c_void.clone() },
+            2,
+        ),
+        (
+            "rust-path-v1::c_void_is_null",
+            vec![Ty::Bool, mut_void.clone()],
+            CoreCallOp::PtrIsNull { mutability: Mutability::Mut, pointee: c_void.clone() },
+            1,
+        ),
+        (
+            "rust-path-v1::c_void_null",
+            vec![const_void.clone()],
+            CoreCallOp::PtrNull { mutability: Mutability::Shared, pointee: c_void.clone() },
+            0,
+        ),
+        (
+            "rust-path-v1::c_void_copy_nonoverlapping",
+            vec![Ty::Unit, const_void.clone(), mut_void.clone(), usize_ty.clone()],
+            CoreCallOp::PtrCopyNonoverlapping {
+                src_mutability: Mutability::Shared,
+                elem: c_void.clone(),
+            },
+            3,
+        ),
+        (
+            "rust-path-v1::c_void_cast",
+            vec![raw(Mutability::Mut, &u8_ty), mut_void.clone()],
+            CoreCallOp::PtrCast { mutability: Mutability::Mut },
+            1,
+        ),
+    ] {
+        if let Err(err) = call(locals, op, nargs, label) {
+            panic!("{label}: expected admission, got `{err}`");
+        }
+    }
+    // The pointee type must match the pointer's: a `c_void` op on a `*mut u8`
+    // is not the same call.
+    let err = call(
+        vec![raw(Mutability::Mut, &u8_ty), raw(Mutability::Mut, &u8_ty), usize_ty.clone()],
+        CoreCallOp::PtrAdd { mutability: Mutability::Mut, pointee: c_void.clone() },
+        2,
+        "rust-path-v1::c_void_add_mismatch",
+    )
+    .expect_err("a c_void PtrAdd on a *mut u8 must be refused");
+    assert!(err.contains("invalid CoreCall"), "unexpected error `{err}`");
+
+    let md_u8 = Ty::Struct(
+        StructTy::try_new_synthetic_ptr_or_ref(
+            "anneal:adt:v1:core::mem::ManuallyDrop<u8>".into(),
+            1,
+            0,
+            vec![0],
+            vec![u8_ty.clone()],
+        )
+        .expect("transparent ManuallyDrop<u8>"),
+    );
+    let mu_u8 = Ty::Union(
+        UnionTy::try_new_synthetic(
+            "anneal:adt:v1:core::mem::MaybeUninit<u8>".into(),
+            1,
+            0,
+            vec![Ty::Unit, md_u8],
+        )
+        .expect("MaybeUninit<u8> union"),
+    );
+    let chunk = Ty::Array { elem: Box::new(mu_u8.clone()), len: 8 };
+    assert_eq!(chunk.v2_layout(), Some((8, 0)));
+    assert!(chunk.is_supported_v2_pointee());
+    call(
+        vec![chunk.clone(), raw(Mutability::Shared, &chunk)],
+        CoreCallOp::PtrReadUnaligned { mutability: Mutability::Shared, ty: chunk.clone() },
+        1,
+        "rust-path-v1::load_chunk",
+    )
+    .expect("read_unaligned::<[MaybeUninit<u8>; 8]>");
+    call(
+        vec![Ty::Unit, raw(Mutability::Mut, &chunk), chunk.clone()],
+        CoreCallOp::PtrWriteUnaligned { ty: chunk.clone() },
+        2,
+        "rust-path-v1::store_chunk",
+    )
+    .expect("write_unaligned::<[MaybeUninit<u8>; 8]>");
+}

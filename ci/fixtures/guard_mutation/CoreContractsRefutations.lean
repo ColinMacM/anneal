@@ -1258,6 +1258,30 @@ theorem refute_core_contract_ptr_write_copy_swap_guards :
     execPtrSwap memProv u8Ty p0 p1 = .error .unsupported :=
   ⟨rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Positive canary: `write_bytes::<c_void>(p, 0, 3)` on the one-byte opaque
+`c_void` model (a fieldless `u8`-tagged enum with discriminants `[0, 1]`)
+writes exactly 3 bytes, as native code and Miri do (`zlib-rs`'s
+`allocate.rs` zeroes allocations this way). Lowering `c_void` to a
+zero-sized type would make this a no-op. -/
+theorem canary_core_contract_ptr_write_bytes_c_void :
+    let u8Ty : MirTy := .int .i8 false
+    let cVoid : MirTy := .enum ⟨7, .i8, false, .scalar .i8 false, [0, 1]⟩
+    let mem3 : MemoryState :=
+      { allocations :=
+          [ { allocId := 1, alignLog2 := 0, mutability := .mut,
+              bytes := [.init 1, .init 2, .init 3, .init 4], live := true } ],
+        nextAllocId := 2 }
+    execCoreContractOpInfallible mem3 (.ptrWriteBytes cVoid)
+        [(.rawPtr .mut cVoid, .ptr ⟨some 1, 0, .isize⟩),
+         (u8Ty, .scalar ⟨.i8, false, BitVec.ofNat 128 0⟩),
+         (.int .isize false, .scalar ⟨.isize, false, BitVec.ofNat 128 3⟩)] .unit =
+      .ok (.unit,
+        { allocations :=
+            [ { allocId := 1, alignLog2 := 0, mutability := .mut,
+                bytes := [.init 0, .init 0, .init 0, .init 4], live := true } ],
+          nextAllocId := 2 }) :=
+  rfl
+
 /-- Guards `core_contract_ptr_write_bytes_zero_count_align`,
 `core_contract_ptr_write_bytes_no_prov`, and
 `core_contract_ptr_write_bytes_size_cap`: `ptrWriteBytes` faults `.undefined`
