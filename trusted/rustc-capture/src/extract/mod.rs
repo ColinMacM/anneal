@@ -39,8 +39,8 @@ pub(crate) use crate::mir_shared::{
     CoreRange, canonical_def_path, canonical_def_path_with_args, check_nested_mut_ref_copies,
     codegen_attrs, codegen_attrs_for_def, codegen_attrs_for_def_with_options, core_def_path,
     core_range, find_shadowed_impl_header_component, find_shadowed_local_def_in_args,
-    instance_path, is_core_range, is_uninstantiated_callable, item_identity,
-    local_def_shadowed_external_crate, sysroot_core_crate,
+    instance_path, is_core_maybe_uninit_adt, is_core_range, is_uninstantiated_callable,
+    item_identity, local_def_shadowed_external_crate, sysroot_core_crate,
 };
 pub(crate) use types::{BodyDynInfo, check_trait_def_flags};
 pub use crate::mir_shared::{enum_id, struct_id};

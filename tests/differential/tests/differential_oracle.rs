@@ -512,6 +512,8 @@ mod fndef_fnptr_probes;
 mod fnptr_indirect_call_probes;
 #[path = "differential_oracle/manually_drop_probes.rs"]
 mod manually_drop_probes;
+#[path = "differential_oracle/maybe_uninit_probes.rs"]
+mod maybe_uninit_probes;
 #[path = "differential_oracle/mem_swap_cmp_probes.rs"]
 mod mem_swap_cmp_probes;
 #[path = "differential_oracle/mut_str_and_range_inclusive_probes.rs"]

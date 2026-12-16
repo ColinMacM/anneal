@@ -30,7 +30,7 @@ use super::{
     atomic::{is_core_atomic, raw_ptr_pointee_ty},
     calls::{
         CoreRange, core_def_path, core_or_alloc_def_path, core_range, is_core_manually_drop_adt,
-        is_core_option, is_global_allocator, top_level_non_null_ty,
+        is_core_maybe_uninit_adt, is_core_option, is_global_allocator, top_level_non_null_ty,
     },
     canonical_def_path,
     generics::{
@@ -1051,6 +1051,17 @@ pub(super) fn ty_in<'tcx>(
             if args.len() == 1 && adt.is_struct() && is_core_manually_drop_adt(tcx, adt) =>
         {
             manually_drop_ty(tcx, t, adt, args, visiting)
+        }
+        // `core::mem::MaybeUninit<T>` (`#[lang = "maybe_uninit"]`,
+        // `#[repr(transparent)] pub union MaybeUninit<T> { uninit: (), value:
+        // ManuallyDrop<T> }`,
+        // `library/core/src/mem/maybe_uninit.rs:351-358`, `rust-lang/rust`
+        // `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`). Capture lowers it to
+        // the synthetic `MirTy.union_` `[.unit, ManuallyDrop<T>]` with `T`'s
+        // layout, admitting only pointer-free `Freeze` data `T`
+        // ([`maybe_uninit_ty`]).
+        ty::Adt(adt, args) if args.len() == 1 && is_core_maybe_uninit_adt(tcx, adt) => {
+            maybe_uninit_ty(tcx, t, adt, args, visiting)
         }
         // `core::marker::PhantomData<T>` (`#[lang = "phantom_data"]`) lowers to
         // `MirTy.unit` after verifying concreteness, `Freeze`, `Unpin`, and a
@@ -2755,6 +2766,74 @@ fn manually_drop_ty<'tcx>(
     )
     .map_err(|reason| format!("{reason}: {t:?}"))?;
     Ok(ir::Ty::Struct(sty))
+}
+
+/// Translate sysroot `core::mem::MaybeUninit<T>` into the synthetic
+/// `MirTy.union_` `[.unit, ManuallyDrop<T>]` keyed by [`std_adt_key`].
+///
+/// In the pinned sysroot (`library/core/src/mem/maybe_uninit.rs:351-358`,
+/// `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+///
+/// > `#[lang = "maybe_uninit"] #[derive(Copy)] #[repr(transparent)]
+/// > #[rustc_pub_transparent] pub union MaybeUninit<T> { uninit: (), value:
+/// > ManuallyDrop<T>, }`
+///
+/// [`union_ty_with_args`] translates both fields (`()` to `.unit` and
+/// `ManuallyDrop<T>` via [`manually_drop_ty`]) and verifies `rustc`'s
+/// `layout_of`. Capture admits only a concrete, sized, inhabited `T` whose
+/// translation is pointer-free, function-pointer-free Profile v2 data
+/// ([`ir::Ty::is_supported_v2_data`]) and a `Freeze` `MaybeUninit<T>`; every
+/// other `T` (references, raw pointers, heap handles, `UnsafeCell`/atomics)
+/// fails closed, and [`ir::UnionTy::is_maybe_uninit_of`] must hold of the
+/// result.
+fn maybe_uninit_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    visiting: &mut Vec<RecVisit>,
+) -> Result<ir::Ty> {
+    let typing_env = TypingEnv::fully_monomorphized();
+    if !adt.repr().transparent() {
+        return Err(format!("non-transparent MaybeUninit layout is unsupported: {t:?}"));
+    }
+    if t.has_non_region_param() || t.has_non_region_infer() || t.references_error() {
+        return Err(format!("non-concrete MaybeUninit is unsupported: {t:?}"));
+    }
+    let inner_raw = args
+        .first()
+        .and_then(|arg| arg.as_type())
+        .ok_or_else(|| format!("missing MaybeUninit type argument: {t:?}"))?;
+    let inner_raw = tcx
+        .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(inner_raw))
+        .map_err(|_| format!("unnormalizable MaybeUninit inner type in {t:?}"))?;
+    if !inner_raw.is_sized(tcx, typing_env) {
+        return Err(format!("MaybeUninit of an unsized type is unsupported: {t:?}"));
+    }
+    if contains_value_ptr_or_ref(tcx, inner_raw) {
+        return Err(format!(
+            "MaybeUninit of a type holding a reference or raw pointer is unsupported \
+            : {t:?}"
+        ));
+    }
+    if t.has_unsafe_fields() || !t.is_freeze(tcx, typing_env) {
+        return Err(format!(
+            "MaybeUninit of an interior-mutable (`!Freeze`) type is unsupported: {t:?}"
+        ));
+    }
+    let inner_ty = ty_in(tcx, inner_raw, visiting)?;
+    if !inner_ty.is_supported_v2_data() || inner_ty.has_fn_ptr_v2() {
+        return Err(format!(
+            "MaybeUninit payload {inner_ty:?} is outside the pointer-free Profile v2 data \
+             fragment: {t:?}"
+        ));
+    }
+    let key = std_adt_key(tcx.erase_and_anonymize_regions(t));
+    let mu = union_ty_with_args(tcx, t, adt, args, StructIdentity::Synthetic(key), visiting)?;
+    match &mu {
+        ir::Ty::Union(uty) if uty.is_maybe_uninit_of(&inner_ty) => Ok(mu),
+        _ => Err(format!("unexpected MaybeUninit lowering {mu:?} of {t:?}")),
+    }
 }
 
 /// Identity source for a lowered [`ir::StructTy`]: a non-generic crate-local

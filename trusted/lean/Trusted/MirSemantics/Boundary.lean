@@ -704,6 +704,10 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .manuallyDropNew ty
   | .manuallyDropIntoInner ty
   | .manuallyDropDeref _ ty
+  | .maybeUninitUninit ty | .maybeUninitNew ty | .maybeUninitZeroed ty
+  | .maybeUninitWrite ty | .maybeUninitAsPtr ty | .maybeUninitAsMutPtr ty
+  | .maybeUninitAssumeInit ty | .maybeUninitAssumeInitRead ty
+  | .maybeUninitAssumeInitRef ty | .maybeUninitAssumeInitMut ty
   | .nonNullNewUnchecked ty
   | .unsafeCellNew ty | .unsafeCellGet ty | .unsafeCellRawGet ty
   | .unsafeCellGetMut ty | .unsafeCellIntoInner ty

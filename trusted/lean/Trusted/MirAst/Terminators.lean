@@ -328,6 +328,16 @@ Every other external `Call` remains `.unsupported`.
   as_ptr, get, set, replace, get_mut, into_inner}` (`library/core/src/cell.rs`,
   same pin) under Profile v3 Tree Borrows (`MirProfileV3Tb`), failing closed
   with `.fault .unsupported` in Profile v2.
+- `.maybeUninitUninit`, `.maybeUninitNew`, `.maybeUninitZeroed`,
+  `.maybeUninitWrite`, `.maybeUninitAsPtr`, `.maybeUninitAsMutPtr`,
+  `.maybeUninitAssumeInit`, `.maybeUninitAssumeInitRead`,
+  `.maybeUninitAssumeInitRef`, and `.maybeUninitAssumeInitMut` model
+  `core::mem::MaybeUninit::<T>::{uninit, new, zeroed, write, as_ptr,
+  as_mut_ptr, assume_init, assume_init_read, assume_init_ref,
+  assume_init_mut}` (`library/core/src/mem/maybe_uninit.rs`, same pin) for a
+  pointer-free, `Freeze` data type `T = ty`. `MaybeUninit<T>` is the
+  `.union_` with fields `[.unit, ManuallyDrop<T>]` and `T`'s layout (see
+  `isMaybeUninitTyV2` and `execCoreCallOp`).
 
 Each semantic definition cited above quotes the corresponding `core` safety
 contract at `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`. -/
@@ -385,6 +395,16 @@ inductive CoreCallOp where
   | manuallyDropNew (ty : MirTy)
   | manuallyDropIntoInner (ty : MirTy)
   | manuallyDropDeref (mutability : Mutability) (ty : MirTy)
+  | maybeUninitUninit (ty : MirTy)
+  | maybeUninitNew (ty : MirTy)
+  | maybeUninitZeroed (ty : MirTy)
+  | maybeUninitWrite (ty : MirTy)
+  | maybeUninitAsPtr (ty : MirTy)
+  | maybeUninitAsMutPtr (ty : MirTy)
+  | maybeUninitAssumeInit (ty : MirTy)
+  | maybeUninitAssumeInitRead (ty : MirTy)
+  | maybeUninitAssumeInitRef (ty : MirTy)
+  | maybeUninitAssumeInitMut (ty : MirTy)
   | memSizeOf (ty : MirTy)
   | memZeroed (ty : MirTy)
   | memSizeOfVal (pointee : MirTy)

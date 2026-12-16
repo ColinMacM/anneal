@@ -256,6 +256,46 @@ pub enum CoreCallOp {
         mutability: Mutability,
         ty: Ty,
     },
+    /// `core::mem::MaybeUninit::<T>::uninit() -> MaybeUninit<T>`.
+    MaybeUninitUninit {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::new(val: T) -> MaybeUninit<T>`.
+    MaybeUninitNew {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::zeroed() -> MaybeUninit<T>`.
+    MaybeUninitZeroed {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::write(&mut self, val: T) -> &mut T`.
+    MaybeUninitWrite {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::as_ptr(&self) -> *const T`.
+    MaybeUninitAsPtr {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::as_mut_ptr(&mut self) -> *mut T`.
+    MaybeUninitAsMutPtr {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::assume_init(self) -> T`.
+    MaybeUninitAssumeInit {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::assume_init_read(&self) -> T`.
+    MaybeUninitAssumeInitRead {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::assume_init_ref(&self) -> &T`.
+    MaybeUninitAssumeInitRef {
+        ty: Ty,
+    },
+    /// `core::mem::MaybeUninit::<T>::assume_init_mut(&mut self) -> &mut T`.
+    MaybeUninitAssumeInitMut {
+        ty: Ty,
+    },
     MemSizeOf {
         ty: Ty,
     },
@@ -988,6 +1028,16 @@ impl Terminator {
                     | CoreCallOp::ManuallyDropNew { ty }
                     | CoreCallOp::ManuallyDropIntoInner { ty }
                     | CoreCallOp::ManuallyDropDeref { ty, .. }
+                    | CoreCallOp::MaybeUninitUninit { ty }
+                    | CoreCallOp::MaybeUninitNew { ty }
+                    | CoreCallOp::MaybeUninitZeroed { ty }
+                    | CoreCallOp::MaybeUninitWrite { ty }
+                    | CoreCallOp::MaybeUninitAsPtr { ty }
+                    | CoreCallOp::MaybeUninitAsMutPtr { ty }
+                    | CoreCallOp::MaybeUninitAssumeInit { ty }
+                    | CoreCallOp::MaybeUninitAssumeInitRead { ty }
+                    | CoreCallOp::MaybeUninitAssumeInitRef { ty }
+                    | CoreCallOp::MaybeUninitAssumeInitMut { ty }
                     | CoreCallOp::MemSizeOf { ty }
                     | CoreCallOp::MemZeroed { ty }
                     | CoreCallOp::SimdSplat { ty }

@@ -1091,6 +1091,39 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             mutability.lean_name(),
             ty_at(tys, ty, indent)
         ),
+        CoreCallOp::MaybeUninitUninit { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitUninit {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitNew { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitNew {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitZeroed { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitZeroed {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitWrite { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitWrite {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitAsPtr { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitAsPtr {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitAsMutPtr { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitAsMutPtr {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitAssumeInit { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.maybeUninitAssumeInit {})", ty_at(tys, ty, indent))
+        }
+        CoreCallOp::MaybeUninitAssumeInitRead { ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.maybeUninitAssumeInitRead {})",
+            ty_at(tys, ty, indent)
+        ),
+        CoreCallOp::MaybeUninitAssumeInitRef { ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.maybeUninitAssumeInitRef {})",
+            ty_at(tys, ty, indent)
+        ),
+        CoreCallOp::MaybeUninitAssumeInitMut { ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.maybeUninitAssumeInitMut {})",
+            ty_at(tys, ty, indent)
+        ),
         CoreCallOp::MemSizeOf { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.memSizeOf {})", ty_at(tys, ty, indent))
         }

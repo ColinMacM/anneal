@@ -1331,9 +1331,117 @@ params = [
 ]
 
 [[intrinsics]]
+id = "maybe_uninit_uninit"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitUninit"
+rust_variant = "MaybeUninitUninit"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::uninit"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Produces an all-uninit union slot via the maybe_uninit lang item."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "maybe_uninit_new"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitNew"
+rust_variant = "MaybeUninitNew"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::new"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Writes T into the ManuallyDrop arm of the maybe_uninit union."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "maybe_uninit_zeroed"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitZeroed"
+rust_variant = "MaybeUninitZeroed"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::zeroed"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Calls intrinsics::write_bytes on an uninit union slot."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "maybe_uninit_write"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitWrite"
+rust_variant = "MaybeUninitWrite"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::write"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Stores T through &mut MaybeUninit<T> without dropping old bytes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "maybe_uninit_as_ptr"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitAsPtr"
+rust_variant = "MaybeUninitAsPtr"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::as_ptr"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Casts &MaybeUninit<T> to *const T preserving provenance."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "maybe_uninit_as_mut_ptr"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitAsMutPtr"
+rust_variant = "MaybeUninitAsMutPtr"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::as_mut_ptr"]
+can_panic = false
+diverges = false
+requires_unsafe = false
+tier1_ineligible_reason = "Casts &mut MaybeUninit<T> to *mut T preserving provenance."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
 id = "maybe_uninit_assume_init"
 tier = "tier2_intrinsic"
-status = "planned"
+status = "implemented"
 category = "mem_intrinsic"
 lean_ctor = "maybeUninitAssumeInit"
 rust_variant = "MaybeUninitAssumeInit"
@@ -1344,6 +1452,60 @@ can_panic = false
 diverges = false
 requires_unsafe = true
 tier1_ineligible_reason = "Reads uninit union slot and asserts validity."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "maybe_uninit_assume_init_read"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitAssumeInitRead"
+rust_variant = "MaybeUninitAssumeInitRead"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::assume_init_read"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Copies T out of a union slot via ptr::read and asserts validity."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "maybe_uninit_assume_init_ref"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitAssumeInitRef"
+rust_variant = "MaybeUninitAssumeInitRef"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::assume_init_ref"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Reborrows union slot as &T asserting initialized valid bytes."
+params = [
+  { name = "ty", kind = "ty" },
+]
+
+[[intrinsics]]
+id = "maybe_uninit_assume_init_mut"
+tier = "tier2_intrinsic"
+status = "implemented"
+category = "mem_intrinsic"
+lean_ctor = "maybeUninitAssumeInitMut"
+rust_variant = "MaybeUninitAssumeInitMut"
+rust_style = "struct"
+taxonomy_construct = "term_call_core_scalar_cmp_mem_option"
+rust_paths = ["core::mem::maybe_uninit::MaybeUninit::assume_init_mut"]
+can_panic = false
+diverges = false
+requires_unsafe = true
+tier1_ineligible_reason = "Reborrows union slot as &mut T asserting initialized valid bytes."
 params = [
   { name = "ty", kind = "ty" },
 ]

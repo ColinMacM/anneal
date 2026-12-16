@@ -64,7 +64,8 @@ noncomputable def callInPlaceArgsV2 (locals : List LocalSlot)
 /-- Operand admission for a `.coreCall`, checked by `evalTerminatorV2` before
 the operands are evaluated:
 - For operations that overwrite `*dest` in memory
-  (`.memReplace`, `.memSwap`, `.optionTake`, `execMemReplace`, `execMemSwap`):
+  (`.memReplace`, `.memSwap`, `.optionTake`, `.maybeUninitWrite`,
+  `execMemReplace`, `execMemSwap`, `execMaybeUninitWrite`):
   - The moved operands and the destination must be pairwise distinct
     unprojected locals (`moveDefinitelyDisjoint`), as for `evalCallV2`.
   - The destination local must not live in memory (`localIsIndirectV2`). Only
@@ -78,7 +79,10 @@ the operands are evaluated:
   `.ptrSliceFromRawParts`, `.ptrIsAligned`, `.ptrReadUnaligned`,
   `.ptrWriteUnaligned`, `.ptrCopyNonoverlapping`,
   `.ptrCopyFromNonoverlapping`, `.ptrRead`, `.ptrWrite`, `.ptrCopy`,
-  `.ptrCopyFrom`, `.ptrSwap`, `.nonNullNewUnchecked`, `.ptrCast`), which are
+  `.ptrCopyFrom`, `.ptrSwap`, `.nonNullNewUnchecked`, `.ptrCast`), and the
+  reference-taking `MaybeUninit` calls (`.maybeUninitAsPtr`,
+  `.maybeUninitAsMutPtr`, `.maybeUninitAssumeInitRead`,
+  `.maybeUninitAssumeInitRef`, `.maybeUninitAssumeInitMut`), which are
   regular Rust functions
   (`InstanceKind::Item`) where upstream Miri unconditionally writes uninit
   and installs a `Mutable` protector on an `.indirect` destination in
@@ -98,7 +102,7 @@ noncomputable def coreCallOperandsAdmittedV2 (locals : List LocalSlot)
       (match args with
        | [_, .move _] | [_, .constant _] => true
        | _ => !tyHasHeapHandleV2 ty)
-  | .memSwap _ | .optionTake _ =>
+  | .memSwap _ | .optionTake _ | .maybeUninitWrite _ =>
     moveDefinitelyDisjoint args dst && !localIsIndirectV2 locals dst.localId
   | .manuallyDropNew ty | .manuallyDropIntoInner ty =>
     match args with
@@ -110,6 +114,12 @@ noncomputable def coreCallOperandsAdmittedV2 (locals : List LocalSlot)
   | .ptrCopyFromNonoverlapping _ | .nonNullNewUnchecked _ | .ptrCast _
   | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _ =>
+    moveDefinitelyDisjoint args dst &&
+      !callInPlaceArgsV2 locals args &&
+      !localIsIndirectV2 locals dst.localId
+  | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
+  | .maybeUninitAssumeInitRead _ | .maybeUninitAssumeInitRef _
+  | .maybeUninitAssumeInitMut _ =>
     moveDefinitelyDisjoint args dst &&
       !callInPlaceArgsV2 locals args &&
       !localIsIndirectV2 locals dst.localId

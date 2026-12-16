@@ -896,11 +896,14 @@ mutual
   `decodeValV2` round-trip with full validity checking: primitives, `NonZero`,
   `f32`/`f64`, `FnDef`, `FnPtr`, `char`, `Ordering`, `()`, `!`, admitted
   fieldless enums, addressable `Option` of `bool`/`()`/integers, fixed arrays,
-  structs (including owned-data tuples lowered to synthetic structs), and
-  payload enums of plain data (including null-niche `Option<fn(...)>`).
-  Excludes `OverflowPair` (unchecked layout), unlowered `Tuple`, `Range*`, heap
-  handles (`Box`/`Vec`/`RecAdt`/`RecSelf`), and all references and raw
-  pointers. -/
+  structs (including owned-data tuples lowered to synthetic structs),
+  payload enums of plain data (including null-niche `Option<fn(...)>`), and
+  function-pointer-free unions of such data (including `MaybeUninit<T>` of
+  pointer-free `T`, whose `Val.bytes` keep uninitialized bytes, so
+  `[u8; N] <-> [MaybeUninit<u8>; N]` round-trips and decoding an
+  uninitialized byte at `u8` is undefined behavior). Excludes `OverflowPair`
+  (unchecked layout), unlowered `Tuple`, `Range*`, heap handles
+  (`Box`/`Vec`/`RecAdt`/`RecSelf`), and all references and raw pointers. -/
   noncomputable def isTransmuteDataTyV2 : MirTy → Bool
     | .bool | .int _ _ | .nonZero _ _ | .float _ | .char | .ordering | .unit
     | .never | .fnDef _ | .fnPtr _ => true
@@ -909,6 +912,8 @@ mutual
     | .option inner => isSizedNoRefV2Ty (.option inner)
     | .array elem _ => isTransmuteDataTyV2 elem
     | .struct_ _ fs => isTransmuteDataTyListV2 fs
+    | .union_ l fs =>
+      isSupportedV2DataTy (.union_ l fs) && isTransmuteDataTyListV2 fs
     | .adtEnum _ vs => isTransmuteDataTyListV2 vs
     | _ => false
 

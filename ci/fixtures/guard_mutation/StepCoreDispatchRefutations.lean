@@ -628,6 +628,41 @@ theorem refute_step_v2_manually_drop_guards :
       .error .undefined :=
   ⟨rfl, rfl, rfl, rfl⟩
 
+/-- Guards `step_v2_core_call_maybe_uninit_shape`,
+`step_v2_core_call_maybe_uninit_assume_init_undef`, and
+`step_v2_core_call_maybe_uninit_assume_init_ref_valid`: `MaybeUninit<u32>`
+operations fail closed with `.error .unsupported` on a union that is not
+`[(), ManuallyDrop<u32>]`, `assume_init` faults `.error .undefined` on
+uninitialized bytes and on an invalid `bool` byte `2`, and
+`assume_init_ref` faults `.error .undefined` on uninitialized memory. -/
+theorem refute_step_v2_maybe_uninit_guards :
+    let u32Ty : MirTy := .int .i32 false
+    let muU32 : MirTy :=
+      .union_ ⟨50, 4, 2, [0, 0]⟩ [.unit, .struct_ ⟨51, 4, 2, [0]⟩ [u32Ty]]
+    let notMu : MirTy :=
+      .union_ ⟨52, 4, 2, [0, 0]⟩
+        [.unit, .struct_ ⟨53, 4, 2, [0]⟩ [.int .i32 true]]
+    let muBool : MirTy :=
+      .union_ ⟨54, 1, 0, [0, 0]⟩ [.unit, .struct_ ⟨55, 1, 0, [0]⟩ [.bool]]
+    let v7 : Val := .scalar ⟨.i32, false, BitVec.ofNat 128 7⟩
+    let mem : MemoryState :=
+      { allocations :=
+          [ { allocId := 1, alignLog2 := 2, mutability := .mut,
+              bytes := [.uninit, .uninit, .uninit, .uninit], live := true } ],
+        nextAllocId := 2 }
+    execCoreCallOp mem (.maybeUninitNew u32Ty) [(u32Ty, v7)] notMu =
+      .error .unsupported ∧
+    execCoreCallOp mem (.maybeUninitAssumeInit u32Ty)
+      [(muU32, .bytes [.uninit, .uninit, .uninit, .uninit])] u32Ty =
+      .error .undefined ∧
+    execCoreCallOp mem (.maybeUninitAssumeInit .bool)
+      [(muBool, .bytes [.init 2 none])] .bool =
+      .error .undefined ∧
+    execCoreCallOp mem (.maybeUninitAssumeInitRef u32Ty)
+      [(.ref .shared muU32, .ptr ⟨some 1, 0, .isize⟩)] (.ref .shared u32Ty) =
+      .error .undefined :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
 /-- Guard `tb_ptr_arith_preserves_tag`: pure provenance-preserving pointer
 arithmetic (`ptrOffset`, `ptrByteAdd`, etc.) preserves the input pointer's
 Tree Borrows provenance tag in `execCoreCallTb`. -/

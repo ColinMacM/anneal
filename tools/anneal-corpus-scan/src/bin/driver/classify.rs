@@ -1294,6 +1294,54 @@ impl<'tcx> TyClassifier<'_, 'tcx> {
         }
     }
 
+    /// Pointer-free sysroot `MaybeUninit<T>`, mirroring
+    /// `trusted/rustc-capture`'s `extract::types::maybe_uninit_ty`: a
+    /// transparent, `Drop`-free, concrete, `Freeze` union with an inhabited
+    /// layout whose payload `T` is sized, inhabited, free of references and
+    /// raw pointers, and Profile v2 data ([`maybe_uninit_payload_ok`]).
+    /// Everything else is refused.
+    fn check_maybe_uninit(
+        &mut self,
+        t: Ty<'tcx>,
+        adt: ty::AdtDef<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
+        ctx: TyCtx,
+        next: u32,
+    ) {
+        let mono = TypingEnv::fully_monomorphized();
+        let Some(inner) = args[0].as_type() else {
+            blk(self.rec, "ty_union");
+            return;
+        };
+        let inner = self
+            .tcx
+            .try_normalize_erasing_regions(mono, ty::Unnormalized::new(inner))
+            .unwrap_or(inner);
+        let inhabited_sized = |x: Ty<'tcx>| {
+            self.tcx
+                .layout_of(mono.as_query_input(x))
+                .is_ok_and(|l| !l.is_uninhabited() && !l.is_unsized())
+        };
+        let ok = adt.repr().transparent()
+            && !adt.has_dtor(self.tcx)
+            && !t.has_non_region_param()
+            && !t.has_non_region_infer()
+            && !t.has_aliases()
+            && !t.references_error()
+            && !t.has_unsafe_fields()
+            && t.is_freeze(self.tcx, mono)
+            && inhabited_sized(t)
+            && inhabited_sized(inner)
+            && !walk_has_value_ptr_or_ref(self.tcx, inner)
+            && maybe_uninit_payload_ok(self.tcx, inner, &mut self.visiting.clone(), 0)
+            && ctx != (TyCtx::SliceElem { raw: true, in_ptr_struct: true });
+        if !ok {
+            blk(self.rec, "ty_union");
+            return;
+        }
+        self.check(inner, TyCtx::Data, false, next);
+    }
+
     fn check_adt(
         &mut self,
         t: Ty<'tcx>,
@@ -1307,6 +1355,10 @@ impl<'tcx> TyClassifier<'_, 'tcx> {
             blk(self.rec, "ty_param_const_generic");
         }
         if adt.is_union() {
+            if args.len() == 1 && is_core_maybe_uninit(self.tcx, adt) {
+                self.check_maybe_uninit(t, adt, args, ctx, next);
+                return;
+            }
             if !adt.did().is_local() || args.consts().next().is_some() {
                 blk(self.rec, "ty_union");
                 return;
@@ -1883,6 +1935,84 @@ impl<'tcx> TyClassifier<'_, 'tcx> {
 pub(super) fn is_core_manually_drop(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
     let did = adt.did();
     !did.is_local() && Some(did.krate) == ctfe::sysroot_core_crate(tcx) && adt.is_manually_drop()
+}
+
+/// Whether `adt` is sysroot `core::mem::MaybeUninit` (`#[lang =
+/// "maybe_uninit"] #[repr(transparent)] pub union MaybeUninit<T> { uninit: (),
+/// value: ManuallyDrop<T> }`), mirroring `trusted/rustc-capture`'s
+/// `mir_shared::is_core_maybe_uninit_adt`.
+pub(super) fn is_core_maybe_uninit(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+    let did = adt.did();
+    !did.is_local()
+        && Some(did.krate) == ctfe::sysroot_core_crate(tcx)
+        && adt.is_union()
+        && tcx.is_lang_item(did, LangItem::MaybeUninit)
+}
+
+/// Whether `t` may be the payload `T` of an admitted pointer-free
+/// `MaybeUninit<T>`.
+///
+/// This is a conservative mirror of `trusted/rustc-capture`'s
+/// `extract::types::maybe_uninit_ty`, which requires the lowering of `T` to
+/// satisfy `ir::Ty::is_supported_v2_data` without function pointers. That
+/// predicate admits scalars, `()`, `Ordering`, `NonZero`, admitted SIMD
+/// vectors, arrays, structs, unions, and enums built from such types, but not
+/// tuples, `Option`/`Result`, heap handles, references, raw pointers, or
+/// function pointers. Anything not recognized here is refused, so the scanner
+/// may under-report but never over-report `MaybeUninit` coverage.
+fn maybe_uninit_payload_ok<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: Ty<'tcx>,
+    visiting: &mut Vec<DefId>,
+    depth: u32,
+) -> bool {
+    if depth > 256 {
+        return false;
+    }
+    let next = depth + 1;
+    let mono = TypingEnv::fully_monomorphized();
+    let norm = |raw: ty::Unnormalized<'tcx, Ty<'tcx>>| {
+        tcx.try_normalize_erasing_regions(mono, raw).unwrap_or_else(|_| raw.skip_norm_wip())
+    };
+    match *t.kind() {
+        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) => true,
+        ty::Float(f) => matches!(f.bit_width(), 32 | 64),
+        ty::Tuple(ts) => ts.is_empty(),
+        ty::Array(e, len) => {
+            len.try_to_target_usize(tcx).is_some_and(|n| usize::try_from(n).is_ok())
+                && maybe_uninit_payload_ok(tcx, e, visiting, next)
+        }
+        ty::Adt(adt, args) => {
+            if (args.is_empty() && tcx.is_lang_item(adt.did(), LangItem::OrderingEnum))
+                || is_core_nonzero(tcx, adt, args)
+                || is_core_phantom_data(tcx, adt)
+                || is_admitted_packed_simd_ty(tcx, t, adt, args)
+            {
+                return true;
+            }
+            if args.len() == 1
+                && ((adt.is_struct() && is_core_manually_drop(tcx, adt))
+                    || is_core_maybe_uninit(tcx, adt))
+            {
+                return args[0].as_type().is_some_and(|inner| {
+                    maybe_uninit_payload_ok(tcx, norm(ty::Unnormalized::new(inner)), visiting, next)
+                });
+            }
+            if !adt.did().is_local()
+                || !local_adt_generics_ok(tcx, t, adt, args)
+                || visiting.contains(&adt.did())
+            {
+                return false;
+            }
+            visiting.push(adt.did());
+            let ok = adt
+                .all_fields()
+                .all(|f| maybe_uninit_payload_ok(tcx, norm(f.ty(tcx, args)), visiting, next));
+            visiting.pop();
+            ok
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn has_ty_blockers<'tcx>(tcx: TyCtxt<'tcx>, t: Ty<'tcx>) -> bool {

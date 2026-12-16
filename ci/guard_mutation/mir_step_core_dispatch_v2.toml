@@ -944,6 +944,61 @@ sanity_module = "StepCoreDispatchSanity"
 needs_wf_helper = false
 
 [[guards]]
+guard_id = "step_v2_core_call_maybe_uninit_shape"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "isMaybeUninitTyV2 requires the ManuallyDrop field to wrap exactly the MaybeUninit payload type"
+anchor = """
+  | .union_ lay [.unit, .struct_ mdLay [f]] =>
+    isTransparentWrapperStructV2 inner mdLay [f] &&"""
+replacement = """
+  | .union_ lay [.unit, .struct_ mdLay [f]] =>
+    true &&"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_maybe_uninit_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_maybe_uninit_assume_init_undef"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "maybeUninitAssumeInit faults .undefined when the bytes do not decode to a valid payload value"
+anchor = """
+          match decodeValV2 profileV2TargetEndian ty bs with
+          | .ok (some v) => if checkValV2 v ty then .ok v else .error .undefined
+          | .ok none => .error .undefined"""
+replacement = """
+          match decodeValV2 profileV2TargetEndian ty bs with
+          | .ok (some v) => if checkValV2 v ty then .ok v else .error .undefined
+          | .ok none => .ok .unit"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_maybe_uninit_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_core_call_maybe_uninit_assume_init_ref_valid"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
+target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"
+description = "maybeUninitAssumeInitRef validates a valid payload value behind the returned reference"
+anchor = """
+      match refValidInMem m .shared muTy (.ptr p) with
+      | .error k => .error k
+      | .ok () =>
+        match refValidInMem m .shared ty (.ptr p) with
+        | .error k => .error k
+        | .ok () => .ok (.ptr p)"""
+replacement = """
+      match refValidInMem m .shared muTy (.ptr p) with
+      | .error k => .error k
+      | .ok () => .ok (.ptr p)"""
+fixture_module = "StepCoreDispatchRefutations"
+theorem_name = "refute_step_v2_maybe_uninit_guards"
+sanity_module = "StepCoreDispatchSanity"
+needs_wf_helper = false
+
+[[guards]]
 guard_id = "tb_ptr_arith_preserves_tag"
 target_file = "trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean"
 target_module = "Trusted/MirSemantics/Step/CoreDispatchV2"

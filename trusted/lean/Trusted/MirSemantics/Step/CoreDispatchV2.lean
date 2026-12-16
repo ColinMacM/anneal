@@ -256,6 +256,79 @@ noncomputable def isTransparentWrapperStructV2 (inner : MirTy)
       | none => false
   | _, _ => false
 
+/-- Whether `muTy` is the lowering of `core::mem::MaybeUninit<inner>` for a
+pointer-free payload `inner`: the `.union_` with fields
+`[.unit, ManuallyDrop<T>]` (`isTransparentWrapperStructV2` wrapping `inner`)
+and the size and alignment of `inner`, matching the pinned definition
+(`library/core/src/mem/maybe_uninit.rs:351-358`, `rust-lang/rust`
+`f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+
+> "#[lang = "maybe_uninit"]
+> #[derive(Copy)]
+> #[repr(transparent)]
+> #[rustc_pub_transparent]
+> pub union MaybeUninit<T> {
+>     uninit: (),
+>     value: ManuallyDrop<T>,
+> }"
+
+`inner` must be inhabited, sized, pointer-free data without function
+pointers or interior mutability (`isSupportedV2DataTy` on the union), so
+every byte of a `MaybeUninit<inner>` value is provenance-free and
+`assume_init`'s `intrinsics::assert_inhabited::<T>()` abort is
+unreachable. -/
+noncomputable def isMaybeUninitTyV2 (inner : MirTy) : MirTy → Bool
+  | .union_ lay [.unit, .struct_ mdLay [f]] =>
+    isTransparentWrapperStructV2 inner mdLay [f] &&
+      !isUnsizedTy inner && isInhabitedV2Ty inner &&
+      !tyContainsUnsafeCellOrAtomic inner &&
+      isSupportedV2DataTy (.union_ lay [.unit, .struct_ mdLay [f]]) &&
+      (match layoutOfTyV2 inner,
+          layoutOfTyV2 (.union_ lay [.unit, .struct_ mdLay [f]]) with
+       | some innerLay, some muLay =>
+         Nat.beq innerLay.size muLay.size &&
+           Nat.beq innerLay.alignLog2 muLay.alignLog2 &&
+           Nat.blt muLay.size isizeMaxBytes
+       | _, _ => false)
+  | _ => false
+
+/-- Byte size of `muTy` when it is `MaybeUninit<inner>` (`isMaybeUninitTyV2`),
+or `none` otherwise. -/
+noncomputable def maybeUninitSizeV2 (inner muTy : MirTy) : Option Nat :=
+  if !isMaybeUninitTyV2 inner muTy then
+    none
+  else
+    (layoutOfTyV2 muTy).map LayoutData.size
+
+/-- Execute `MaybeUninit::<T>::write(&mut self, val: T) -> &mut T` against
+`m` for `T = inner` and `self : &mut muTy` holding `p`, returning the updated
+memory (`library/core/src/mem/maybe_uninit.rs:573-577`, `rust-lang/rust`
+`f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+
+> "pub const fn write(&mut self, val: T) -> &mut T {
+>     *self = MaybeUninit::new(val);
+>     // SAFETY: We just initialized this value.
+>     unsafe { self.assume_init_mut() }
+> }"
+
+Validates `self` as a `&mut MaybeUninit<T>` (`refValidInMem`, which admits
+uninitialized bytes) and stores `encodeValV2 inner v`, which is
+`MaybeUninit::new(val)`'s byte image (padding bytes uninitialized). A
+provenance-free `self` addresses only a zero-sized `T`. -/
+noncomputable def execMaybeUninitWrite (m : MemoryState) (inner muTy : MirTy)
+    (p : PtrVal) (v : Val) : Except FaultKind MemoryState :=
+  if !isMaybeUninitTyV2 inner muTy || !checkValV2 v inner then
+    .error .unsupported
+  else
+    match refValidInMem m .mut muTy (.ptr p) with
+    | .error k => .error k
+    | .ok () =>
+      match layoutOfTyV2 inner, p.allocId with
+      | none, _ => .error .unsupported
+      | some lay, none =>
+        if Nat.blt 0 lay.size then .error .undefined else .ok m
+      | some _, some aid => storeIndirectV2 m inner ⟨aid, p.offsetBytes.toNat⟩ v
+
 /-- Execute a closed-world `CoreCallOp` primitive in Profile v2 against memory
 `m`. Every argument and result is checked against the callee's `core`
 signature, and any mismatch is `.unsupported`.
@@ -1092,6 +1165,124 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
         | .error k => .error k
         | .ok () => .ok (.ptr p)
     | _ => .error .unsupported
+  -- `MaybeUninit::<T>::uninit() -> MaybeUninit<T>`
+  -- (`library/core/src/mem/maybe_uninit.rs:429-431`, same pin):
+  -- "pub const fn uninit() -> MaybeUninit<T> {
+  --     MaybeUninit { uninit: () }
+  -- }"
+  -- The active `()` field covers no byte, so every byte is uninitialized.
+  | .maybeUninitUninit ty, [] =>
+    match maybeUninitSizeV2 ty dstTy with
+    | none => .error .unsupported
+    | some sz => .ok (.bytes (List.replicate sz .uninit))
+  -- `MaybeUninit::<T>::new(val: T) -> MaybeUninit<T>`
+  -- (`library/core/src/mem/maybe_uninit.rs:406-408`, same pin):
+  -- "pub const fn new(val: T) -> MaybeUninit<T> {
+  --     MaybeUninit { value: ManuallyDrop::new(val) }
+  -- }"
+  | .maybeUninitNew ty, [(argTy, v)] =>
+    if !MirTy.beq ty argTy || !checkValV2 v ty then
+      .error .unsupported
+    else
+      match maybeUninitSizeV2 ty dstTy with
+      | none => .error .unsupported
+      | some sz =>
+        match encodeValV2 profileV2TargetEndian ty v with
+        | .error k => .error k
+        | .ok bs =>
+          if !Nat.beq bs.length sz || !unionBytesNoProv bs then
+            .error .unsupported
+          else
+            .ok (.bytes bs)
+  -- `MaybeUninit::<T>::zeroed() -> MaybeUninit<T>`
+  -- (`library/core/src/mem/maybe_uninit.rs:479-484`, same pin):
+  -- "let mut u = MaybeUninit::<T>::uninit();
+  --  unsafe { u.as_mut_ptr().write_bytes(0u8, 1) };
+  --  u"
+  | .maybeUninitZeroed ty, [] =>
+    match maybeUninitSizeV2 ty dstTy with
+    | none => .error .unsupported
+    | some sz => .ok (.bytes (List.replicate sz (AllocByte.init 0 none)))
+  -- `MaybeUninit::<T>::as_ptr(&self) -> *const T` and
+  -- `MaybeUninit::<T>::as_mut_ptr(&mut self) -> *mut T`
+  -- (`library/core/src/mem/maybe_uninit.rs:616-619,658-661`, same pin):
+  -- "self as *const _ as *const T" and "self as *mut _ as *mut T".
+  -- Neither carries `#[rustc_no_writable]`.
+  | .maybeUninitAsPtr ty, [(.ref .shared muTy, .ptr p)] =>
+    if !MirTy.beq dstTy (.rawPtr .shared ty) || !isMaybeUninitTyV2 ty muTy ||
+        !isSupportedV2LocalTy dstTy then
+      .error .unsupported
+    else
+      match refValidInMem m .shared muTy (.ptr p) with
+      | .error k => .error k
+      | .ok () => .ok (.ptr p)
+  | .maybeUninitAsMutPtr ty, [(.ref .mut muTy, .ptr p)] =>
+    if !MirTy.beq dstTy (.rawPtr .mut ty) || !isMaybeUninitTyV2 ty muTy ||
+        !isSupportedV2LocalTy dstTy then
+      .error .unsupported
+    else
+      match refValidInMem m .mut muTy (.ptr p) with
+      | .error k => .error k
+      | .ok () => .ok (.ptr p)
+  -- `MaybeUninit::<T>::assume_init(self) -> T`
+  -- (`library/core/src/mem/maybe_uninit.rs:721-729`, same pin):
+  -- "intrinsics::assert_inhabited::<T>();
+  --  (&raw const self.value).cast::<T>().read()"
+  -- The typed read of uninitialized or invalid bytes (`decodeValV2` returns
+  -- `.ok none`) is undefined behavior.
+  | .maybeUninitAssumeInit ty, [(muTy, .bytes bs)] =>
+    if !MirTy.beq ty dstTy then
+      .error .unsupported
+    else
+      match maybeUninitSizeV2 ty muTy with
+      | none => .error .unsupported
+      | some sz =>
+        if !Nat.beq bs.length sz || !unionBytesNoProv bs then
+          .error .unsupported
+        else
+          match decodeValV2 profileV2TargetEndian ty bs with
+          | .ok (some v) => if checkValV2 v ty then .ok v else .error .undefined
+          | .ok none => .error .undefined
+          | .error k => .error k
+  -- `MaybeUninit::<T>::assume_init_read(&self) -> T`
+  -- (`library/core/src/mem/maybe_uninit.rs:793-800`, same pin):
+  -- "intrinsics::assert_inhabited::<T>();
+  --  self.as_ptr().read()"
+  | .maybeUninitAssumeInitRead ty, [(.ref .shared muTy, .ptr p)] =>
+    if !MirTy.beq ty dstTy || !isMaybeUninitTyV2 ty muTy then
+      .error .unsupported
+    else
+      match refValidInMem m .shared muTy (.ptr p) with
+      | .error k => .error k
+      | .ok () => loadRefPointeeV2 m ty p
+  -- `MaybeUninit::<T>::assume_init_ref(&self) -> &T` and
+  -- `MaybeUninit::<T>::assume_init_mut(&mut self) -> &mut T`
+  -- (`library/core/src/mem/maybe_uninit.rs:893-900,1010-1017`, same pin):
+  -- "&*self.as_ptr()" and "&mut *self.as_mut_ptr()".
+  -- The returned reference must point to a valid `T` (`refValidInMem` at
+  -- `T` faults `.undefined` on uninitialized or invalid bytes).
+  | .maybeUninitAssumeInitRef ty, [(.ref .shared muTy, .ptr p)] =>
+    if !MirTy.beq dstTy (.ref .shared ty) || !isMaybeUninitTyV2 ty muTy ||
+        !isSupportedV2LocalTy dstTy then
+      .error .unsupported
+    else
+      match refValidInMem m .shared muTy (.ptr p) with
+      | .error k => .error k
+      | .ok () =>
+        match refValidInMem m .shared ty (.ptr p) with
+        | .error k => .error k
+        | .ok () => .ok (.ptr p)
+  | .maybeUninitAssumeInitMut ty, [(.ref .mut muTy, .ptr p)] =>
+    if !MirTy.beq dstTy (.ref .mut ty) || !isMaybeUninitTyV2 ty muTy ||
+        !isSupportedV2LocalTy dstTy then
+      .error .unsupported
+    else
+      match refValidInMem m .mut muTy (.ptr p) with
+      | .error k => .error k
+      | .ok () =>
+        match refValidInMem m .mut ty (.ptr p) with
+        | .error k => .error k
+        | .ok () => .ok (.ptr p)
   -- `core::intrinsics::simd::simd_splat` / `core::simd::Simd::<T, N>::splat`
   -- (`library/core/src/intrinsics/simd/mod.rs` and
   -- `library/portable-simd/crates/core_simd/src/vector.rs`, `rust-lang/rust`
@@ -1168,6 +1359,10 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .manuallyDropNew _
   | .manuallyDropIntoInner _
   | .manuallyDropDeref _ _
+  | .maybeUninitUninit _ | .maybeUninitNew _ | .maybeUninitZeroed _
+  | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
+  | .maybeUninitAssumeInit _ | .maybeUninitAssumeInitRead _
+  | .maybeUninitAssumeInitRef _ | .maybeUninitAssumeInitMut _
   | .usizeUncheckedSub | .intToLeBytes _ _ | .intFromLeBytes _ _ | .memSizeOf _
   | .arrayEq _ _
   | .partialEqNe _
@@ -1205,6 +1400,17 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .atomicNew _ | .atomicAsPtr _ | .atomicGetMut _ | .atomicIntoInner _
   | .spinLoop | .resultIsOk _ _ | .resultIsErr _ _ =>
     execCoreContractOpOutcome m op args dstTy
+  | .maybeUninitWrite ty =>
+    match args with
+    | [(.ref .mut muTy, .ptr p), (valTy, v)] =>
+      if !MirTy.beq ty valTy || !MirTy.beq dstTy (.ref .mut ty) ||
+          !isSupportedV2LocalTy dstTy then
+        .fault .unsupported
+      else
+        match execMaybeUninitWrite m ty muTy p v with
+        | .error k => .fault k
+        | .ok m' => .ok (.ptr p) m'
+    | _ => .fault .unsupported
   | .panicAbort
   | .atomicLoad _
   | .atomicStore _
@@ -1406,6 +1612,8 @@ noncomputable def isPureValueCoreCallOpTb : CoreCallOp → Bool
   | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memSizeOf _ | .usizeUncheckedSub
   | .intToLeBytes _ _ | .intFromLeBytes _ _ | .optionUnwrap _
   | .simdSplat _ | .simdFromArray _ | .simdToArray _
+  | .maybeUninitUninit _ | .maybeUninitNew _ | .maybeUninitZeroed _
+  | .maybeUninitAssumeInit _
   | .tryBranchResult _ _ | .tryBranchOption _
   | .fromResidualResult _ _ | .fromResidualOption _ | .panicAbort => true
   | _ => false
@@ -1814,6 +2022,72 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
         match tbCellWriteVal st2 inner p selfTag lay newVal tVal with
         | .error k => (.fault k, .none, st2)
         | .ok st3 => (.ok oldVal st3.mem, oldTv, st3)
+  -- `MaybeUninit::<T>::{as_ptr, as_mut_ptr}` return `self`'s address with
+  -- the transient `FnEntry` retag of `self` (neither method carries
+  -- `#[rustc_no_writable]`).
+  | .maybeUninitAsPtr _, [(.ref .shared muTy, .ptr p)], t0 :: _ =>
+    runSlice .shared .shared muTy (.ptr p) t0 fun st1 selfTag =>
+      match execCoreCallOp st1.mem op args dstTy with
+      | .error k => (.fault k, .none, st1)
+      | .ok resV => (.ok resV st1.mem, selfTag, st1)
+  | .maybeUninitAsMutPtr _, [(.ref .mut muTy, .ptr p)], t0 :: _ =>
+    runSlice .mut .mut muTy (.ptr p) t0 fun st1 selfTag =>
+      match execCoreCallOp st1.mem op args dstTy with
+      | .error k => (.fault k, .none, st1)
+      | .ok resV => (.ok resV st1.mem, selfTag, st1)
+  | .maybeUninitAssumeInitRef _, [(.ref .shared muTy, .ptr p)], t0 :: _ =>
+    runSlice .shared .shared muTy (.ptr p) t0 fun st1 selfTag =>
+      match execCoreCallOp st1.mem op args dstTy with
+      | .error k => (.fault k, .none, st1)
+      | .ok resV => reborrowRes st1 resV st1.mem selfTag
+  | .maybeUninitAssumeInitMut _, [(.ref .mut muTy, .ptr p)], t0 :: _ =>
+    runSlice .mut .mut muTy (.ptr p) t0 fun st1 selfTag =>
+      match execCoreCallOp st1.mem op args dstTy with
+      | .error k => (.fault k, .none, st1)
+      | .ok resV => reborrowRes st1 resV st1.mem selfTag
+  -- `assume_init_read` reads `T` through `self.as_ptr()`, a Tree Borrows
+  -- read access with `self`'s retagged tag. A pointer-free `T` carries no
+  -- tags.
+  | .maybeUninitAssumeInitRead ty, [(.ref .shared muTy, .ptr p)], t0 :: _ =>
+    runSlice .shared .shared muTy (.ptr p) t0 fun st1 selfTag =>
+      match execCoreCallOp st1.mem op args dstTy with
+      | .error k => (.fault k, .none, st1)
+      | .ok resV =>
+        match p.allocId, layoutOfTyV2 ty with
+        | Option.none, _ => (.ok resV st1.mem, .none, st1)
+        | Option.some _, Option.none => (.fault .unsupported, .none, st1)
+        | Option.some aid, Option.some lay =>
+          match tbAccessMem st1 (Option.some aid) (tbExtractPtrTag? selfTag)
+              p.offsetBytes.toNat lay.size .read with
+          | .error k => (.fault k, .none, st1)
+          | .ok st2 => (.ok resV st2.mem, .none, st2)
+  -- `write` stores through `self` (a Tree Borrows write access with
+  -- `self`'s retagged tag), clears the overwritten tags, and returns
+  -- `&mut T` reborrowed from `self`.
+  | .maybeUninitWrite ty, [(.ref .mut muTy, .ptr p), _], t0 :: _ =>
+    runSlice .mut .mut muTy (.ptr p) t0 fun st1 selfTag =>
+      match layoutOfTyV2 ty with
+      | Option.none => (.fault .unsupported, .none, st1)
+      | Option.some lay =>
+        let accessed : Except FaultKind StateTb :=
+          match p.allocId with
+          | Option.none => .ok st1
+          | Option.some aid =>
+            tbAccessMem st1 (Option.some aid) (tbExtractPtrTag? selfTag)
+              p.offsetBytes.toNat lay.size .write
+        match accessed with
+        | .error k => (.fault k, .none, st1)
+        | .ok st2 =>
+          match execCoreCallOpWithMemOutcome st2.mem op args dstTy with
+          | .fault k => (.fault k, .none, st2)
+          | .panicked => (.panicked, .none, st2)
+          | .ok resV mem2 =>
+            let tags2 :=
+              match p.allocId with
+              | Option.some aid =>
+                tbClearMemTagsRange aid p.offsetBytes.toNat lay.size st2.memTags
+              | Option.none => st2.memTags
+            reborrowRes { st2 with memTags := tags2 } resV mem2 selfTag
   | .ptrAdd _ _, _, t0 :: _
   | .ptrOffset _ _, _, t0 :: _
   | .ptrSub _ _, _, t0 :: _

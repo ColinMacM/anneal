@@ -520,6 +520,54 @@ fn core_call_supported<'tcx>(
     }
 }
 
+/// Classify an inherent sysroot `MaybeUninit` method call, mirroring
+/// `trusted/rustc-capture`'s `extract::calls::core_ops::
+/// try_maybe_uninit_core_call_op`.
+///
+/// Returns `None` when `def` is not an inherent `MaybeUninit` method. Only the
+/// ten `impl<T> MaybeUninit<T>` methods with a `CoreCallOp` are admitted, and
+/// only when `MaybeUninit<T>` itself is an admitted pointer-free type (no
+/// type blockers).
+/// Other inherent methods, including those of `impl<T, const N: usize>
+/// MaybeUninit<[T; N]>`, are refused, as in capture. The `bool` is whether the
+/// callee is an `unsafe fn` (the `assume_init*` family).
+fn maybe_uninit_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: DefId,
+    gargs: ty::GenericArgsRef<'tcx>,
+) -> Option<Option<(&'static str, bool)>> {
+    const SC: &str = "term_call_core_scalar_cmp_mem_option";
+    if def.is_local()
+        || Some(def.krate) != ctfe::sysroot_core_crate(tcx)
+        || tcx.trait_of_assoc(def).is_some()
+    {
+        return None;
+    }
+    let impl_did = tcx.impl_of_assoc(def)?;
+    let impl_self = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
+    let ty::Adt(adt, impl_args) = *impl_self.kind() else {
+        return None;
+    };
+    if !classify::is_core_maybe_uninit(tcx, adt) {
+        return None;
+    }
+    if impl_args.len() != 1
+        || !matches!(impl_args[0].as_type().map(|t| t.kind()), Some(ty::Param(_)))
+    {
+        return Some(None);
+    }
+    let uns = match tcx.item_name(def).as_str() {
+        "uninit" | "new" | "zeroed" | "write" | "as_ptr" | "as_mut_ptr" => false,
+        "assume_init" | "assume_init_read" | "assume_init_ref" | "assume_init_mut" => true,
+        _ => return Some(None),
+    };
+    let Some(inner) = gargs.first().and_then(|a| a.as_type()) else {
+        return Some(None);
+    };
+    let mu = Ty::new_maybe_uninit(tcx, inner);
+    Some((!classify::has_ty_blockers(tcx, mu)).then_some((SC, uns)))
+}
+
 fn core_non_ptr_call_supported<'tcx>(
     tcx: TyCtxt<'tcx>,
     tenv: TypingEnv<'tcx>,
@@ -531,6 +579,9 @@ fn core_non_ptr_call_supported<'tcx>(
 ) -> Option<(&'static str, bool)> {
     if let Some(res) = core_num_op(tcx, path, gargs) {
         return Some(res);
+    }
+    if let Some(res) = maybe_uninit_call(tcx, def, gargs) {
+        return res;
     }
     let ta = |i: usize| gargs.get(i).and_then(|a| a.as_type());
     let is_usz = |t: Ty<'_>| matches!(t.kind(), ty::Uint(ty::UintTy::Usize));

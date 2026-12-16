@@ -17,7 +17,7 @@ use crate::extract::types::{current_aliasing_mode, ty, ty_in, ty_nested};
 use crate::ir::{self, IntTy, IntWidth};
 
 use super::{
-    core_def_path, core_or_alloc_def_path, is_core_manually_drop_adt, is_global_allocator, is_nonnull_ptr_ty, non_null_core_call_op, parse_core_cmp_ord_int_clamp, parse_core_num_impl_method, sysroot_core_crate, try_verify_sysroot_default_call, try_verify_sysroot_fmt_write_str_call, try_verify_sysroot_ord_cmp_call, try_verify_sysroot_partial_eq_call,
+    core_def_path, core_or_alloc_def_path, is_core_manually_drop_adt, is_core_maybe_uninit_adt, is_global_allocator, is_nonnull_ptr_ty, non_null_core_call_op, parse_core_cmp_ord_int_clamp, parse_core_num_impl_method, sysroot_core_crate, try_verify_sysroot_default_call, try_verify_sysroot_fmt_write_str_call, try_verify_sysroot_ord_cmp_call, try_verify_sysroot_partial_eq_call,
 };
 
 /// Verify that `rustc`'s computed layout for `raw_ty` is sized and agrees in
@@ -194,7 +194,75 @@ fn try_manually_drop_core_call_op<'tcx>(
     Ok(None)
 }
 
-/// Classify sysroot `core::sync::atomic` operations, `core::hint::spin_loop`,
+/// Classify the sysroot inherent `core::mem::MaybeUninit::<T>::{uninit, new,
+/// zeroed, write, as_ptr, as_mut_ptr, assume_init, assume_init_read,
+/// assume_init_ref, assume_init_mut}` calls into
+/// [`ir::CoreCallOp`], failing closed on every other inherent
+/// `MaybeUninit` method and on payloads that are not pointer-free data (the
+/// `MaybeUninit<T>` type must lower through [`crate::extract::types`]'s
+/// pointer-free check and satisfy [`ir::UnionTy::is_maybe_uninit_of`]).
+/// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/mem/maybe_uninit.rs#L384-L1017
+fn try_maybe_uninit_core_call_op<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    def_id: DefId,
+    fn_args: ty::GenericArgsRef<'tcx>,
+) -> Result<Option<ir::CoreCallOp>> {
+    if def_id.is_local()
+        || Some(def_id.krate) != sysroot_core_crate(tcx)
+        || tcx.trait_of_assoc(def_id).is_some()
+    {
+        return Ok(None);
+    }
+    let Some(impl_did) = tcx.impl_of_assoc(def_id) else {
+        return Ok(None);
+    };
+    let impl_self = tcx.type_of(impl_did).instantiate_identity().skip_norm_wip();
+    let ty::Adt(adt, impl_args) = *impl_self.kind() else {
+        return Ok(None);
+    };
+    if !is_core_maybe_uninit_adt(tcx, adt) {
+        return Ok(None);
+    }
+    let name = tcx.item_name(def_id);
+    // Only `impl<T> MaybeUninit<T>` (`maybe_uninit.rs:384`) defines the
+    // admitted methods; `impl<T, const N: usize> MaybeUninit<[T; N]>` and
+    // every other inherent method stay refused.
+    if impl_args.len() != 1
+        || !matches!(impl_args[0].as_type().map(|t| t.kind()), Some(ty::Param(_)))
+    {
+        return Err(format!("unsupported MaybeUninit inherent method `{name}`"));
+    }
+    type MakeOp = fn(ir::Ty) -> ir::CoreCallOp;
+    let make: MakeOp = match name.as_str() {
+        "uninit" => |ty| ir::CoreCallOp::MaybeUninitUninit { ty },
+        "new" => |ty| ir::CoreCallOp::MaybeUninitNew { ty },
+        "zeroed" => |ty| ir::CoreCallOp::MaybeUninitZeroed { ty },
+        "write" => |ty| ir::CoreCallOp::MaybeUninitWrite { ty },
+        "as_ptr" => |ty| ir::CoreCallOp::MaybeUninitAsPtr { ty },
+        "as_mut_ptr" => |ty| ir::CoreCallOp::MaybeUninitAsMutPtr { ty },
+        "assume_init" => |ty| ir::CoreCallOp::MaybeUninitAssumeInit { ty },
+        "assume_init_read" => |ty| ir::CoreCallOp::MaybeUninitAssumeInitRead { ty },
+        "assume_init_ref" => |ty| ir::CoreCallOp::MaybeUninitAssumeInitRef { ty },
+        "assume_init_mut" => |ty| ir::CoreCallOp::MaybeUninitAssumeInitMut { ty },
+        _ => return Err(format!("unsupported MaybeUninit inherent method `{name}`")),
+    };
+    let inner_raw = fn_args
+        .first()
+        .and_then(|a| a.as_type())
+        .ok_or_else(|| format!("missing MaybeUninit inner type in `{name}`"))?;
+    let inner_raw = tcx
+        .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(inner_raw))
+        .map_err(|_| format!("unnormalizable MaybeUninit inner type {inner_raw:?}"))?;
+    let inner_ty = ty_nested(tcx, inner_raw)?;
+    let mu_raw = ty::Ty::new_adt(tcx, adt, tcx.mk_args(&[inner_raw.into()]));
+    let mu_ty = ty_nested(tcx, mu_raw)?;
+    if !matches!(&mu_ty, ir::Ty::Union(uty) if uty.is_maybe_uninit_of(&inner_ty)) {
+        return Err(format!("unsupported MaybeUninit::{name} inner type {inner_ty:?}"));
+    }
+    verify_v2_layout_matches(tcx, typing_env, "MaybeUninit", inner_raw, &inner_ty, "inner")?;
+    Ok(Some(make(inner_ty)))
+}
 /// and `core::result::Result::{is_ok, is_err}` into [`ir::CoreCallOp`].
 /// Atomic operations and fences are admitted only under `--concurrent`
 /// (`AliasingMode::ConcurrentV2`).
@@ -419,6 +487,9 @@ pub(in crate::extract) fn core_call_op<'tcx>(
         return Ok(op);
     }
     if let Some(op) = try_manually_drop_core_call_op(tcx, typing_env, def_id, fn_args)? {
+        return Ok(op);
+    }
+    if let Some(op) = try_maybe_uninit_core_call_op(tcx, typing_env, def_id, fn_args)? {
         return Ok(op);
     }
     if let Some(op) = try_verify_sysroot_fmt_write_str_call(tcx, typing_env, def_id, fn_args)? {

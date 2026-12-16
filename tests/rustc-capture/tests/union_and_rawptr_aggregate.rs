@@ -258,9 +258,10 @@ fn refuses_disallowed_unions() {
             "interior-mutable",
         ),
         (
-            "external MaybeUninit union",
-            "pub fn f(x: core::mem::MaybeUninit<u8>) -> core::mem::MaybeUninit<u8> { x }\n",
-            "unsupported type",
+            // Capture admits only pointer-free `MaybeUninit<T>`.
+            "external pointer-bearing MaybeUninit union",
+            "pub fn f(x: core::mem::MaybeUninit<*const u8>) -> core::mem::MaybeUninit<*const u8> { x }\n",
+            "reference or raw pointer",
         ),
     ];
     for (label, src, expected) in cases {

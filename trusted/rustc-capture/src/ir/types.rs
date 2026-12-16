@@ -826,6 +826,28 @@ impl UnionTy {
     pub fn is_synthetic(&self) -> bool {
         self.synthetic.is_some()
     }
+
+    /// Whether this union is the pointer-free lowering of
+    /// `core::mem::MaybeUninit<inner>` (`#[repr(transparent)] pub union
+    /// MaybeUninit<T> { uninit: (), value: ManuallyDrop<T> }`,
+    /// `library/core/src/mem/maybe_uninit.rs:351-358`, `rust-lang/rust`
+    /// `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`), matching
+    /// `Trusted.MirSemantics.isMaybeUninitTyV2`: fields `[(), ManuallyDrop<T>]`
+    /// with the second a transparent wrapper of `inner`, `inner` sized,
+    /// inhabited, and free of `UnsafeCell`/atomics, the union in the Profile
+    /// v2 data fragment, and the union's size and alignment equal to
+    /// `inner`'s.
+    pub fn is_maybe_uninit_of(&self, inner: &Ty) -> bool {
+        let [Ty::Unit, Ty::Struct(md)] = self.fields.as_slice() else {
+            return false;
+        };
+        md.is_transparent_wrapper_of(inner)
+            && inner.is_sized()
+            && inner.is_inhabited_v2()
+            && !inner.contains_unsafe_cell_or_atomic()
+            && Ty::Union(self.clone()).is_supported_v2_data()
+            && inner.v2_layout() == Some((self.layout.size, self.layout.align_log2))
+    }
 }
 
 /// Refuse a key shared by two different synthetic unions (generic crate-local
@@ -1695,13 +1717,53 @@ impl Ty {
             Self::UnsafeCell { inner } => inner.is_supported_v2_data(),
             Self::Atomic { inner } => inner.is_atomic_data_elem_v2(),
             Self::OverflowPair(_) => false,
+            // `isSupportedV2DataTy` also refuses unions with a field holding a
+            // function pointer (`tyListHasFnPtrV2`).
             Self::Union(uty) => {
-                !uty.fields().is_empty() && uty.fields().iter().all(Self::is_supported_v2_data)
+                !uty.fields().is_empty()
+                    && uty.fields().iter().all(Self::is_supported_v2_data)
+                    && !uty.fields().iter().any(Self::has_fn_ptr_v2)
             }
             Self::NonZero(_) | Self::Float { .. } | Self::FnDef { .. } | Self::FnPtr { .. } => true,
             Self::Simd { elem, lanes, align_log2 } => simd_admitted(*elem, *lanes, *align_log2),
             Self::AdtEnum(aty) => aty.variants().iter().all(Self::is_supported_v2_data),
             _ => self.is_supported_scalar_or_unit(),
+        }
+    }
+
+    /// Whether this type holds a function pointer by value (matching
+    /// `Trusted.MirSemantics.tyHasFnPtrV2`).
+    pub fn has_fn_ptr_v2(&self) -> bool {
+        match self {
+            Self::FnPtr { .. } => true,
+            Self::Array { elem, .. } | Self::Option { elem } => elem.has_fn_ptr_v2(),
+            Self::RecAdt { defn, .. } => defn.has_fn_ptr_v2(),
+            Self::UnsafeCell { inner } => inner.has_fn_ptr_v2(),
+            Self::Tuple { fields } => fields.iter().any(Self::has_fn_ptr_v2),
+            Self::Struct(sty) => sty.fields().iter().any(Self::has_fn_ptr_v2),
+            Self::Union(uty) => uty.fields().iter().any(Self::has_fn_ptr_v2),
+            Self::AdtEnum(aty) => aty.variants().iter().any(Self::has_fn_ptr_v2),
+            _ => false,
+        }
+    }
+
+    /// Whether this type contains an `UnsafeCell` or atomic by value or
+    /// through an owned handle (matching
+    /// `Trusted.MirSemantics.tyContainsUnsafeCellOrAtomic`).
+    pub fn contains_unsafe_cell_or_atomic(&self) -> bool {
+        match self {
+            Self::UnsafeCell { .. } | Self::Atomic { .. } => true,
+            Self::Tuple { fields } => fields.iter().any(Self::contains_unsafe_cell_or_atomic),
+            Self::Struct(sty) => sty.fields().iter().any(Self::contains_unsafe_cell_or_atomic),
+            Self::Union(uty) => uty.fields().iter().any(Self::contains_unsafe_cell_or_atomic),
+            Self::AdtEnum(aty) => aty.variants().iter().any(Self::contains_unsafe_cell_or_atomic),
+            Self::Array { elem, .. }
+            | Self::Slice { elem }
+            | Self::Option { elem }
+            | Self::Vec { elem } => elem.contains_unsafe_cell_or_atomic(),
+            Self::Box { pointee } => pointee.contains_unsafe_cell_or_atomic(),
+            Self::RecAdt { defn, .. } => defn.contains_unsafe_cell_or_atomic(),
+            _ => false,
         }
     }
 
@@ -1943,6 +2005,12 @@ impl Ty {
             Self::Array { elem, .. } => elem.is_transmute_data_v2(),
             Self::Struct(sty) => sty.fields().iter().all(Self::is_transmute_data_v2),
             Self::AdtEnum(aty) => aty.variants().iter().all(Self::is_transmute_data_v2),
+            // Function-pointer-free unions of transmute data, such as
+            // `MaybeUninit<T>` of pointer-free `T`, so
+            // `[u8; N] <-> [MaybeUninit<u8>; N]` round-trips.
+            Self::Union(uty) => {
+                self.is_supported_v2_data() && uty.fields().iter().all(Self::is_transmute_data_v2)
+            }
             Self::OverflowPair(_)
             | Self::Tuple { .. }
             | Self::Ref { .. }
@@ -1957,7 +2025,6 @@ impl Ty {
             | Self::Range { .. }
             | Self::RecAdt { .. }
             | Self::RecSelf { .. }
-            | Self::Union(_)
             | Self::DynTrait { .. }
             | Self::DynMetadata { .. }
             | Self::UnsafeCell { .. }

@@ -98,6 +98,16 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .manuallyDropNew _ => false
   | .manuallyDropIntoInner _ => false
   | .manuallyDropDeref _ _ => false
+  | .maybeUninitUninit _ => false
+  | .maybeUninitNew _ => false
+  | .maybeUninitZeroed _ => false
+  | .maybeUninitWrite _ => false
+  | .maybeUninitAsPtr _ => false
+  | .maybeUninitAsMutPtr _ => false
+  | .maybeUninitAssumeInit _ => false
+  | .maybeUninitAssumeInitRead _ => false
+  | .maybeUninitAssumeInitRef _ => false
+  | .maybeUninitAssumeInitMut _ => false
   | .memSizeOf _ => true
   | .memZeroed _ => false
   | .memSizeOfVal _ => false
@@ -733,7 +743,11 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | atomicFence | atomicCompilerFence | spinLoop
   | resultIsOk _ _ | resultIsErr _ _
   | cellNew _ | cellAsPtr _ | cellGet _ | cellSet _
-  | cellReplace _ | cellGetMut _ | cellIntoInner _ => cases hCore
+  | cellReplace _ | cellGetMut _ | cellIntoInner _
+  | maybeUninitUninit _ | maybeUninitNew _ | maybeUninitZeroed _
+  | maybeUninitWrite _ | maybeUninitAsPtr _ | maybeUninitAsMutPtr _
+  | maybeUninitAssumeInit _ | maybeUninitAssumeInitRead _
+  | maybeUninitAssumeInitRef _ | maybeUninitAssumeInitMut _ => cases hCore
 
 end Anneal.MirSymExec.V2
 

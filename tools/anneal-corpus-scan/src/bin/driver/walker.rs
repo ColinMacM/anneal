@@ -1784,6 +1784,15 @@ fn transmute_data_ty_ok<'tcx>(
                 let Some(inner) = args[0].as_type() else { return false };
                 return transmute_data_ty_ok(tcx, tenv, inner, visiting, next);
             }
+            // Pointer-free `MaybeUninit<T>` lowers to a
+            // function-pointer-free union `[(), ManuallyDrop<T>]`, which
+            // `is_transmute_data_v2` admits when `T` is transmute data
+            // (e.g. `[u8; N] <-> [MaybeUninit<u8>; N]`).
+            if args.len() == 1 && classify::is_core_maybe_uninit(tcx, adt) {
+                let Some(inner) = args[0].as_type() else { return false };
+                return !classify::has_ty_blockers(tcx, t)
+                    && transmute_data_ty_ok(tcx, tenv, inner, visiting, next);
+            }
             if args.len() == 2
                 && adt.is_enum()
                 && matches!(

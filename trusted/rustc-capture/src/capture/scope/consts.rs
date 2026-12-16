@@ -149,6 +149,16 @@ pub(in crate::capture) fn const_ty_is_pure_value<'tcx>(
             check_non_callable_attrs(tcx, local_def, ExtraAttr::Repr, context)?;
             extract::ty(tcx, ty).map(|_| ())
         }
+        // Sysroot `core::mem::MaybeUninit<T>` admitted for pointer-free `T`
+        // (`extract::ty` refuses every other payload), lowered to a
+        // `MirTy.union_` whose constant is its byte image with uninitialized
+        // bytes preserved.
+        ty::Adt(adt, args) if args.len() == 1 && extract::is_core_maybe_uninit_adt(tcx, adt) => {
+            match extract::ty(tcx, ty)? {
+                ir::Ty::Union(_) => Ok(()),
+                _ => Err(format!("{context}: unsupported MaybeUninit constant type {ty:?}")),
+            }
+        }
         ty::Adt(adt, args)
             if adt.is_struct()
                 && ((adt.did().is_local() && args.is_empty())

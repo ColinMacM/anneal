@@ -2395,6 +2395,9 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .scalarClone _ | .manuallyDropDeref _ _ | .unsafeCellGet _ | .unsafeCellRawGet _
               | .unsafeCellGetMut _ | .cellAsPtr _ | .cellGet _ | .cellSet _ | .cellReplace _
               | .cellGetMut _ | .fmtWriteStr
+              | .maybeUninitWrite _ | .maybeUninitAsPtr _ | .maybeUninitAsMutPtr _
+              | .maybeUninitAssumeInitRead _ | .maybeUninitAssumeInitRef _
+              | .maybeUninitAssumeInitMut _
               | .atomicLoad _ | .atomicStore _ | .atomicSwap _
               | .atomicCompareExchange _ | .atomicCompareExchangeWeak _
               | .atomicFetchAdd _ | .atomicFetchSub _ | .atomicFetchAnd _
@@ -2416,6 +2419,8 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
               | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memSizeOf _ | .memZeroed _
               | .simdSplat _ | .simdFromArray _ | .simdToArray _
               | .manuallyDropNew _ | .manuallyDropIntoInner _
+              | .maybeUninitUninit _ | .maybeUninitNew _ | .maybeUninitZeroed _
+              | .maybeUninitAssumeInit _
               | .unsafeCellNew _ | .unsafeCellIntoInner _
               | .cellNew _ | .cellIntoInner _
               | .atomicNew _ | .atomicIntoInner _

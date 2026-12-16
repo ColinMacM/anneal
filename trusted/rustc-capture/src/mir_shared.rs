@@ -737,6 +737,19 @@ pub(crate) fn is_core_manually_drop_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) ->
     !def.is_local() && Some(def.krate) == sysroot_core_crate(tcx) && adt.is_manually_drop()
 }
 
+/// Return `true` when `adt` is sysroot `core::mem::MaybeUninit`
+/// (`#[lang = "maybe_uninit"] #[repr(transparent)] pub union MaybeUninit<T>
+/// { uninit: (), value: ManuallyDrop<T> }`), pinned to the authenticated
+/// sysroot `core` crate as in [`core_def_path`].
+/// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/mem/maybe_uninit.rs#L351-L358
+pub(crate) fn is_core_maybe_uninit_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+    let def = adt.did();
+    !def.is_local()
+        && Some(def.krate) == sysroot_core_crate(tcx)
+        && adt.is_union()
+        && tcx.is_lang_item(def, rustc_hir::LangItem::MaybeUninit)
+}
+
 /// Refuse a `Cast` whose target type is `NonNull`, which would build a
 /// `NonNull` other than through the calls `non_null_core_call_op` admits:
 /// a `transmute` (which [`cast_kind`] refuses anyway) or an unsizing

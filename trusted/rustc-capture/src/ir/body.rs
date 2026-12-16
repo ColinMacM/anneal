@@ -26,6 +26,13 @@ use super::{
     },
 };
 
+/// Whether `mu` is the pointer-free lowering of `core::mem::MaybeUninit<inner>`
+/// ([`super::UnionTy::is_maybe_uninit_of`], matching
+/// `Trusted.MirSemantics.isMaybeUninitTyV2`).
+fn is_maybe_uninit_ty(mu: &Ty, inner: &Ty) -> bool {
+    matches!(mu, Ty::Union(uty) if uty.is_maybe_uninit_of(inner))
+}
+
 fn is_transparent_1_wrapper(wrapper: &Ty, inner: &Ty) -> bool {
     let Ty::Struct(sty) = wrapper else {
         return false;
@@ -3417,6 +3424,76 @@ impl Body {
                                     pointee: dst_pt,
                                 } if *dst_mut == *mutability && **dst_pt == *ty
                             ) => {}
+                        // `MaybeUninit::<T>::{uninit, zeroed}() ->
+                        // MaybeUninit<T>` and `new(val: T) ->
+                        // MaybeUninit<T>`, pointer-free `T` only
+                        // (`Trusted.MirSemantics.isMaybeUninitTyV2`).
+                        (
+                            CoreCallOp::MaybeUninitUninit { ty }
+                            | CoreCallOp::MaybeUninitZeroed { ty },
+                            [],
+                        ) if is_maybe_uninit_ty(&dst_ty, ty) => {}
+                        (CoreCallOp::MaybeUninitNew { ty }, [val_ty])
+                            if *val_ty == *ty && is_maybe_uninit_ty(&dst_ty, ty) => {}
+                        // `write(&mut self, val: T) -> &mut T`.
+                        (
+                            CoreCallOp::MaybeUninitWrite { ty },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }, val_ty],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && *val_ty == *ty
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: Mutability::Mut,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
+                        // `as_ptr(&self) -> *const T` and
+                        // `as_mut_ptr(&mut self) -> *mut T`.
+                        (
+                            CoreCallOp::MaybeUninitAsPtr { ty },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && dst_ty
+                                == Ty::RawPtr {
+                                    mutability: Mutability::Shared,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
+                        (
+                            CoreCallOp::MaybeUninitAsMutPtr { ty },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && dst_ty
+                                == Ty::RawPtr {
+                                    mutability: Mutability::Mut,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
+                        // `assume_init(self) -> T` and
+                        // `assume_init_read(&self) -> T`.
+                        (CoreCallOp::MaybeUninitAssumeInit { ty }, [mu_ty])
+                            if is_maybe_uninit_ty(mu_ty, ty) && dst_ty == *ty => {}
+                        (
+                            CoreCallOp::MaybeUninitAssumeInitRead { ty },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty) && dst_ty == *ty => {}
+                        // `assume_init_ref(&self) -> &T` and
+                        // `assume_init_mut(&mut self) -> &mut T`.
+                        (
+                            CoreCallOp::MaybeUninitAssumeInitRef { ty },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: Mutability::Shared,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
+                        (
+                            CoreCallOp::MaybeUninitAssumeInitMut { ty },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }],
+                        ) if is_maybe_uninit_ty(pointee, ty)
+                            && dst_ty
+                                == Ty::Ref {
+                                    mutability: Mutability::Mut,
+                                    pointee: Box::new(ty.clone()),
+                                } => {}
                         _ => {
                             return Err(format!(
                                 "invalid CoreCall {op:?} arguments {arg_tys:?} -> {dst_ty:?}"
@@ -3449,7 +3526,9 @@ impl Body {
                                 ));
                             }
                         }
-                        CoreCallOp::MemSwap { .. } | CoreCallOp::OptionTake { .. } => {
+                        CoreCallOp::MemSwap { .. }
+                        | CoreCallOp::OptionTake { .. }
+                        | CoreCallOp::MaybeUninitWrite { .. } => {
                             check_move_disjoint(args, dst.local)?
                         }
                         CoreCallOp::ManuallyDropNew { ty }
@@ -3488,7 +3567,12 @@ impl Body {
                         | CoreCallOp::SliceAsPtr { .. }
                         | CoreCallOp::SliceAsMutPtr { .. }
                         | CoreCallOp::SliceFromRawParts { .. }
-                        | CoreCallOp::SliceFromRawPartsMut { .. } => {
+                        | CoreCallOp::SliceFromRawPartsMut { .. }
+                        | CoreCallOp::MaybeUninitAsPtr { .. }
+                        | CoreCallOp::MaybeUninitAsMutPtr { .. }
+                        | CoreCallOp::MaybeUninitAssumeInitRead { .. }
+                        | CoreCallOp::MaybeUninitAssumeInitRef { .. }
+                        | CoreCallOp::MaybeUninitAssumeInitMut { .. } => {
                             check_move_definitely_disjoint(args, dst.local)?;
                         }
                         CoreCallOp::PtrOffset { .. }
@@ -4394,6 +4478,16 @@ impl Body {
                         | CoreCallOp::ManuallyDropNew { ty }
                         | CoreCallOp::ManuallyDropIntoInner { ty }
                         | CoreCallOp::ManuallyDropDeref { ty, .. }
+                        | CoreCallOp::MaybeUninitUninit { ty }
+                        | CoreCallOp::MaybeUninitNew { ty }
+                        | CoreCallOp::MaybeUninitZeroed { ty }
+                        | CoreCallOp::MaybeUninitWrite { ty }
+                        | CoreCallOp::MaybeUninitAsPtr { ty }
+                        | CoreCallOp::MaybeUninitAsMutPtr { ty }
+                        | CoreCallOp::MaybeUninitAssumeInit { ty }
+                        | CoreCallOp::MaybeUninitAssumeInitRead { ty }
+                        | CoreCallOp::MaybeUninitAssumeInitRef { ty }
+                        | CoreCallOp::MaybeUninitAssumeInitMut { ty }
                         | CoreCallOp::DefaultVal { ty }
                         | CoreCallOp::MemSizeOf { ty }
                         | CoreCallOp::MemZeroed { ty }

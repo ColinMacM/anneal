@@ -384,7 +384,15 @@ pub fn bad_deep_box_ptr(x: B4<B4<Box<*const u8>>>) -> usize { core::mem::size_of
 pub fn ok_float_copy(x: f64) -> f64 { x }
 pub fn ok_float_tuple_ref(p: &(f32, u32)) -> u32 { p.1 }
 pub fn ok_float_slice_len(s: &[f32]) -> bool { s.is_empty() }
-pub fn bad_union(x: MaybeUninit<u8>) -> MaybeUninit<u8> { x }
+pub fn ok_mu_u8(x: MaybeUninit<u8>) -> MaybeUninit<u8> { x }
+pub fn ok_mu_arr_nz(x: MaybeUninit<[core::num::NonZero<u16>; 2]>) -> MaybeUninit<[core::num::NonZero<u16>; 2]> { x }
+pub fn ok_mu_ref_arg(x: &MaybeUninit<u32>) -> &MaybeUninit<u32> { x }
+pub fn bad_union(x: MaybeUninit<&'static u8>) -> MaybeUninit<&'static u8> { x }
+pub fn bad_mu_raw(x: MaybeUninit<*const u8>) -> MaybeUninit<*const u8> { x }
+pub fn bad_mu_cell(x: MaybeUninit<Cell<u8>>) -> MaybeUninit<Cell<u8>> { x }
+pub fn bad_mu_tuple(x: MaybeUninit<(u8, u16)>) -> MaybeUninit<(u8, u16)> { x }
+pub fn bad_mu_opt(x: MaybeUninit<Option<u8>>) -> MaybeUninit<Option<u8>> { x }
+pub fn bad_mu_vec(x: MaybeUninit<Vec<u8>>) -> MaybeUninit<Vec<u8>> { x }
 pub fn ok_over_enum(e: Over) -> Over { e }
 pub fn ok_over_zst_enum(e: OverZst) -> OverZst { e }
 pub fn ok_over_zero_enum(e: OverZero) -> ! { match e { OverZero::A(_, z) => match z {} } }
@@ -537,6 +545,9 @@ pub fn bad_ref_ref_raw_dyn_slice<'a>(s: &'a &'a [*const dyn Debug]) -> usize { s
         "ok_closure_fnonce_borrow",
         "ok_float_neg",
         "ok_cell",
+        "ok_mu_u8",
+        "ok_mu_arr_nz",
+        "ok_mu_ref_arg",
         "bad_opt_opt",
         "bad_slice_pair_pat",
         "bad_slice_arr_pat",
@@ -548,7 +559,10 @@ pub fn bad_ref_ref_raw_dyn_slice<'a>(s: &'a &'a [*const dyn Debug]) -> usize { s
     }
     for (b, ns) in [
         ("ty_floats", &["bad_float_add"][..]),
-        ("ty_union", &["bad_union"]),
+        (
+            "ty_union",
+            &["bad_union", "bad_mu_raw", "bad_mu_cell", "bad_mu_tuple", "bad_mu_opt", "bad_mu_vec"],
+        ),
         ("ty_enum_with_payload_or_uninhabited_or_overaligned", &["bad_drop_zero_enum"]),
         (
             "ty_struct_packed_simd_unsafecell_ref_fields_drop",
@@ -1192,7 +1206,7 @@ pub unsafe fn ok_ptr_unaligned_and_predicates(src: *const u32, dst: *mut u32) ->
     (src.is_null(), dst.is_aligned())
 }
 pub fn bad_slice_as_ptr_range(s: &[u8]) -> Range<*const u8> { s.as_ptr_range() } pub fn bad_nonnull_as_ptr(p: NonNull<u8>) -> *mut u8 { p.as_ptr() }
-pub fn bad_maybe_uninit_as_ptr(m: &MaybeUninit<u8>) -> *const u8 { m.as_ptr() } pub fn bad_vec_as_ptr(v: &Vec<u8>) -> *const u8 { v.as_ptr() }
+pub fn ok_maybe_uninit_as_ptr(m: &MaybeUninit<u8>) -> *const u8 { m.as_ptr() } pub fn bad_vec_as_ptr(v: &Vec<u8>) -> *const u8 { v.as_ptr() }
 pub fn bad_ptr_dangling() -> *const u8 { dangling() } pub fn bad_atomic() -> AtomicUsize { AtomicUsize::new(0) }
 pub fn bad_atomic_as_ptr(a: &AtomicUsize) -> *mut usize { a.as_ptr() } pub fn bad_local_trait_gen<T: LocalTr>(x: &T) -> u8 { x.get() }
 pub fn bad_panic_fmt(x: u8) -> ! { panic!("x={x}") } pub fn bad_size_of_opt_ptr() -> usize { size_of::<Option<*const u8>>() }
@@ -1224,12 +1238,29 @@ pub fn bad_empty_ref_ne(a: &Empty, b: &Empty) -> bool { a != b } pub fn bad_empt
 pub fn bad_empty_opt_is_none(o: &Option<Empty>) -> bool { o.is_none() }
 pub fn ok_replace_uninhabited_res(a: &mut Option<Result<Empty, Empty>>, b: Option<Result<Empty, Empty>>) -> Option<Result<Empty, Empty>> { replace(a, b) }
 pub fn bad_replace_uninhabited_range(a: &mut Option<Range<Empty>>, b: Option<Range<Empty>>) -> Option<Range<Empty>> { replace(a, b) }
+pub fn ok_maybe_uninit_ops(x: u8) -> u8 {
+    let mut m = MaybeUninit::<u8>::uninit();
+    let r = m.write(x);
+    *r = r.wrapping_add(1);
+    let z = MaybeUninit::<u32>::zeroed();
+    let n = MaybeUninit::new(x);
+    let a = unsafe { m.assume_init_read() };
+    let b = unsafe { *m.assume_init_ref() };
+    let c = unsafe { *m.assume_init_mut() };
+    let _p = m.as_mut_ptr();
+    let _q = m.as_ptr();
+    let d = unsafe { n.assume_init() };
+    let e = unsafe { z.assume_init() } as u8;
+    a.wrapping_add(b).wrapping_add(c).wrapping_add(d).wrapping_add(e)
+}
+pub fn bad_maybe_uninit_assume_init_drop(m: &mut MaybeUninit<u8>) { unsafe { m.assume_init_drop() } }
+pub fn bad_maybe_uninit_ref_new(r: &'static u8) -> u8 { let m = MaybeUninit::new(r); unsafe { *m.assume_init() } }
 pub fn ok_replace_uninhabited_enum(a: &mut Option<OnlyEmpty>, b: Option<OnlyEmpty>) -> Option<OnlyEmpty> { replace(a, b) }
 "#;
     let x = Ctx::new("calls");
     let rep = x.lib(src, &["-Cpanic=abort"]);
     let get = |n: &str| rep.functions.iter().find(|f| f.def_path.ends_with(n)).unwrap();
-    for n in "ok_intra_and_trait ok_partial_ord_and_ref_eq ok_replace_owned ok_core_and_alloc ok_ptr_add ok_ptr_arith_checked ok_ptr_arith_wrapping ok_panic_abort ok_gen_mono_call ok_gen_wrap_calls ok_lt_late_call ok_lt_early_call ok_unwrap_and_get_idx ok_box_non_triv_clone ok_rec_manual_partial_eq_ne ok_rec_ref_partial_eq_ne ok_be_ne_bytes_and_str_as_bytes ok_size_of_val_refs ok_ptr_cast ok_ptr_cast_str ok_raw_slice_len ok_ptr_null_and_slice_from_raw_parts ok_zeroed_and_usize_unchecked_sub ok_usize_unchecked_sub_only ok_zeroed_only ok_int_ord_cmp ok_num_rotate ok_num_sat_endian_bits ok_int_ord_min_max_clamp ok_mem_swap_owned ok_unreachable_unchecked ok_fmt_write_str ok_tc_call ok_slice_from_raw_u8 ok_slice_from_raw_mut_u8 ok_slice_as_ptr_u8 ok_slice_as_mut_ptr_u8 ok_zc_copy_unchecked ok_ptr_unaligned_and_predicates ok_closure_fn_call ok_closure_fnmut_call ok_closure_fnonce_call ok_closure_fnonce_borrow_call ok_replace_uninhabited_enum ok_replace_uninhabited_res bad_unsafe_call bad_fnptr_call".split_whitespace() {
+    for n in "ok_intra_and_trait ok_partial_ord_and_ref_eq ok_replace_owned ok_core_and_alloc ok_ptr_add ok_ptr_arith_checked ok_ptr_arith_wrapping ok_panic_abort ok_gen_mono_call ok_gen_wrap_calls ok_lt_late_call ok_lt_early_call ok_unwrap_and_get_idx ok_box_non_triv_clone ok_rec_manual_partial_eq_ne ok_rec_ref_partial_eq_ne ok_be_ne_bytes_and_str_as_bytes ok_size_of_val_refs ok_ptr_cast ok_ptr_cast_str ok_raw_slice_len ok_ptr_null_and_slice_from_raw_parts ok_zeroed_and_usize_unchecked_sub ok_usize_unchecked_sub_only ok_zeroed_only ok_int_ord_cmp ok_num_rotate ok_num_sat_endian_bits ok_int_ord_min_max_clamp ok_mem_swap_owned ok_unreachable_unchecked ok_fmt_write_str ok_tc_call ok_slice_from_raw_u8 ok_slice_from_raw_mut_u8 ok_slice_as_ptr_u8 ok_slice_as_mut_ptr_u8 ok_maybe_uninit_as_ptr ok_maybe_uninit_ops ok_zc_copy_unchecked ok_ptr_unaligned_and_predicates ok_closure_fn_call ok_closure_fnmut_call ok_closure_fnonce_call ok_closure_fnonce_borrow_call ok_replace_uninhabited_enum ok_replace_uninhabited_res bad_unsafe_call bad_fnptr_call".split_whitespace() {
         assert!(get(n).direct_blockers.is_empty(), "{n}: {:?}", get(n).direct_blockers);
     }
     assert!(get("bad_unsafe_call").transitive_admissible, "{:?}", get("bad_unsafe_call"));
@@ -1379,7 +1410,10 @@ pub fn ok_replace_uninhabited_enum(a: &mut Option<OnlyEmpty>, b: Option<OnlyEmpt
         ),
         (eb, "bad_opt_box_is_some bad_opt_vec_take bad_replace_non_owned"),
         (eb, "bad_slice_struct_ops bad_get_unchecked_bool_range bad_unit_clone"),
-        (eb, "bad_slice_as_ptr_range bad_maybe_uninit_as_ptr bad_vec_as_ptr"),
+        (
+            eb,
+            "bad_slice_as_ptr_range bad_vec_as_ptr bad_maybe_uninit_assume_init_drop bad_maybe_uninit_ref_new",
+        ),
         (eb, "bad_empty_ne bad_empty_ref_eq bad_empty_ref_ne bad_empty_lt"),
         (eb, "bad_empty_opt_is_none bad_replace_uninhabited_range"),
     ] {
@@ -1395,7 +1429,7 @@ pub fn ok_replace_uninhabited_enum(a: &mut Option<OnlyEmpty>, b: Option<OnlyEmpt
     ] {
         assert!(!get(n).transitive_admissible, "{n}: {:?}", get(n));
     }
-    assert!("bad_atomic bad_atomic_as_ptr bad_nonnull_as_ptr bad_maybe_uninit_as_ptr bad_slice_as_ptr_range bad_vec_as_ptr ok_slice_from_raw_u8 ok_slice_from_raw_mut_u8 ok_slice_as_ptr_u8 ok_slice_as_mut_ptr_u8".split_whitespace().all(|n| !has(&get(n).direct_blockers, sb)));
+    assert!("bad_atomic bad_atomic_as_ptr bad_nonnull_as_ptr ok_maybe_uninit_as_ptr bad_slice_as_ptr_range bad_vec_as_ptr ok_slice_from_raw_u8 ok_slice_from_raw_mut_u8 ok_slice_as_ptr_u8 ok_slice_as_mut_ptr_u8".split_whitespace().all(|n| !has(&get(n).direct_blockers, sb)));
     assert!(
         uop("ok_slice_from_raw_u8", "term_call_core_slice_ops")
             && uop("ok_slice_from_raw_mut_u8", "term_call_core_slice_ops")

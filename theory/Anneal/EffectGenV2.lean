@@ -1892,7 +1892,11 @@ theorem termE {tg : LocalId → TagV2} {W : PtrVal → Prop}
     | fmtWriteStr
     | simdSplat _
     | simdFromArray _
-    | simdToArray _ =>
+    | simdToArray _
+    | maybeUninitUninit _ | maybeUninitNew _ | maybeUninitZeroed _
+    | maybeUninitWrite _ | maybeUninitAsPtr _ | maybeUninitAsMutPtr _
+    | maybeUninitAssumeInit _ | maybeUninitAssumeInitRead _
+    | maybeUninitAssumeInitRef _ | maybeUninitAssumeInitMut _ =>
       cases dst with
       | mk k projs => cases projs <;> cases tgt <;> (intro hOk; cases hOk)
     | _ =>
