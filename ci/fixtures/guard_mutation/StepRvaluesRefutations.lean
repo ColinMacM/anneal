@@ -1525,4 +1525,23 @@ theorem refute_step_v2_reify_and_unsafe_fn_ptr :
     evalBitsTransmuteV2 (.fnPtr 1) (.ptr ⟨some 0, UInt64.ofNat 1, .isize⟩)
       (.int .isize false) = .error .unsupported :=
   ⟨rfl, rfl, rfl, rfl⟩
+/-- `Option<&mut i64>` as a null-niche payload enum (`start = 0`), or with a
+niche at `start` otherwise. -/
+noncomputable def nfRefOptTy (start : Nat) : MirTy :=
+  .adtEnum
+    { id := 9920, size := 8, alignLog2 := 3, discrWidth := .isize,
+      discrSigned := true, discriminants := [0, 1], tagOffset := 0,
+      tagWidth := .isize, tagSigned := false, tagValidStart := 0,
+      tagValidEnd := 18446744073709551615, encoding := .niche 1 0 0 start }
+    [.struct_ { id := 9921, size := 8, alignLog2 := 3, fieldOffsets := [] } [],
+     .struct_ { id := 9922, size := 8, alignLog2 := 3, fieldOffsets := [0] }
+       [.ref .mut (.int .i64 false)]]
+
+/-- Guard `step_v2_ref_mut_niche_null_ref_only`: the reference payload of
+`Option<&mut T>` may be borrowed mutably because a valid reference is never
+the null niche; a niche at any other value is refused. -/
+theorem refute_step_v2_ref_mut_niche_null_ref_only :
+    adtNicheFieldUntaggedV2 (nfRefOptTy 0) 1 0 (.ref .mut (.int .i64 false)) = true ∧
+    adtNicheFieldUntaggedV2 (nfRefOptTy 1) 1 0 (.ref .mut (.int .i64 false)) = false :=
+  ⟨rfl, rfl⟩
 end GuardMutation

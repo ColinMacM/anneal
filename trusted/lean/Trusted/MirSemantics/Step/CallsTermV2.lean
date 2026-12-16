@@ -2126,7 +2126,10 @@ noncomputable def tbExitFrameAndClean (st : StateTb) (frameId : Nat)
 are admitted: `evalCallTb` enforces Tree Borrows retagging and protectors
 across the call, and `Trusted.Framework.MirProfileV3Tb` enforces
 `Trusted.MirSemantics.CallSiteSafetyTbWith` to discharge the callee's safety
-precondition at every reachable call site. -/
+precondition at every reachable call site. Unlike `bodyCallAdmittedV2`,
+callees may take or return references behind references (`&mut &mut T`,
+`&mut StructWithRef`); their arguments get a shallow `FnEntry` retag of the
+outer reference, as in Miri. -/
 noncomputable def bodyCallAdmittedTb (callee : Body) : Bool :=
   !callee.isExternal && abiAdmittedV2 callee.abi && !callee.basicBlocks.isEmpty &&
     Nat.blt callee.argumentCount callee.locals.length &&
@@ -2134,7 +2137,7 @@ noncomputable def bodyCallAdmittedTb (callee : Body) : Bool :=
     castTypesValid callee && assertConditionTypesValid callee &&
     callee.locals.all isSupportedTbLocalTy &&
     !bodyMixesHeapHandleAndRawPtrTb callee &&
-    bodyFakeAddressOfValidV2 callee && !bodyHasNestedRefSignatureV2 callee &&
+    bodyFakeAddressOfValidV2 callee &&
     callee.locals.all (recTyWfV2 Option.none)
 
 /-- Evaluate intra-crate call under Tree Borrows (pushing protector frame

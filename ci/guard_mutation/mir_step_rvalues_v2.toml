@@ -1537,3 +1537,17 @@ fixture_module = "StepRvaluesRefutations"
 theorem_name = "refute_step_v2_reify_and_unsafe_fn_ptr"
 sanity_module = "StepRvaluesSanity"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "step_v2_ref_mut_niche_null_ref_only"
+target_file = "trusted/lean/Trusted/MirSemantics/Step/RvaluesV2.lean"
+target_module = "Trusted/MirSemantics/Step/RvaluesV2"
+description = "adtNicheFieldUntaggedV2 admits a reference niche slot only for a null niche"
+anchor = '''
+                Nat.beq start 0 && Nat.beq first last'''
+replacement = '''
+                true && Nat.beq first last'''
+fixture_module = "StepRvaluesRefutations"
+theorem_name = "refute_step_v2_ref_mut_niche_null_ref_only"
+sanity_module = "StepRvaluesSanity"
+needs_wf_helper = false

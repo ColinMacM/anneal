@@ -1486,6 +1486,18 @@ fn niche_field_untagged_mirrors_lean() {
     let ch = niche(9, 4, 2, IntWidth::I32, (0, 0x110000), 0x110000,
         StructTy::try_new(92, 4, 2, vec![0], vec![Ty::Char]).unwrap());
     assert!(!niche_field_untagged(&ch, 1, 0, &Ty::Char));
+    // `Option<&mut u64>` lowered to a null-niche payload enum: the reference
+    // is the whole `isize` tag, and a valid reference is never null.
+    let u64_ty = Ty::Int(IntTy { width: IntWidth::I64, signed: false });
+    let ref_u64 = Ty::Ref { mutability: Mutability::Mut, pointee: Box::new(u64_ty) };
+    let ref_opt = |start: u128| {
+        niche(10, 8, 3, IntWidth::Isize, (0, u64::MAX as u128), start,
+            StructTy::try_new_variant_tb(102, 8, 3, vec![0], vec![ref_u64.clone()]).unwrap())
+    };
+    assert!(niche_field_untagged(&ref_opt(0), 1, 0, &ref_u64));
+    // A niche other than null is not one a valid reference avoids.
+    assert!(!niche_field_untagged(&ref_opt(1), 1, 0, &ref_u64));
+    assert!(!niche_field_untagged(&ref_opt(0), 0, 0, &ref_u64));
 }
 
 #[test]

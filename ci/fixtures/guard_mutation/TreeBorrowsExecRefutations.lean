@@ -743,4 +743,36 @@ theorem refute_tb_call_indirect_guards :
     bodyCallAdmittedTb sysUnwindCallee = false :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-- `struct RefPair { r: &mut i64, x: i64 }`. -/
+private def nestedRefPairTy : MirTy :=
+  .struct_ { id := 9910, size := 16, alignLog2 := 3, fieldOffsets := [0, 8] }
+    [.ref .mut (.int .i64 false), .int .i64 false]
+
+/-- Allocation `2` holds a `RefPair` whose `r` points into allocation `3`,
+which does not exist. -/
+private def danglingNestedRefMem : MemoryState :=
+  { nextAllocId := 3
+    allocations := [{
+      allocId := 2
+      alignLog2 := 3
+      mutability := .mut
+      bytes := List.replicate 8 (AllocByte.init 0 (some 3)) ++
+        List.replicate 8 (AllocByte.init 0 none)
+      live := true }] }
+
+/-- Guard `tb_entry_refs_follow_nested_refs`: an entry `&mut RefPair` whose
+stored reference dangles is not valid, because entry validity follows
+references behind references (`tbEntryNestedRefsValid`). -/
+theorem refute_tb_entry_refs_follow_nested_refs :
+    entryRefsValidTb {} danglingNestedRefMem 1 [.ref .mut nestedRefPairTy]
+      [.ptr ⟨some 2, 0, .isize⟩] = false :=
+  rfl
+
+/-- Guard `tb_struct_field_refuses_ref_to_pointer`: a Tree Borrows struct
+field may not be a reference to a reference or to a raw pointer. -/
+theorem refute_tb_struct_field_refuses_ref_to_pointer :
+    isSupportedTbStructFieldTy (.ref .mut (.ref .mut (.int .i64 false))) = false ∧
+    isSupportedTbStructFieldTy (.ref .shared (.rawPtr .mut (.int .i64 false))) = false :=
+  ⟨rfl, rfl⟩
+
 end GuardMutation

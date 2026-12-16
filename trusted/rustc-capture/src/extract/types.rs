@@ -1083,7 +1083,23 @@ pub(super) fn ty_in<'tcx>(
                 verify_addressable_option_layout(tcx, t, adt, &elem)?;
             }
             let owned = elem.is_owned_data();
+            // Under Tree Borrows, an `Option` of a reference or raw pointer
+            // that the model gives no `MirTy.option` layout (`Option<&T>`,
+            // `Option<&mut T>`, `Option<&str>`, `Option<&[T]>`) is a payload
+            // enum with `rustc`'s null-niche layout instead, so it can live in
+            // memory as a struct field (`inflate::State.head:
+            // Option<&mut gz_header>`). The choice depends only on `T` and the
+            // program's aliasing mode, so every occurrence of an `Option<T>` in
+            // a program gets the same type, and Profile v2 programs are
+            // unchanged.
+            let ptr_like = matches!(elem, ir::Ty::Ref { .. } | ir::Ty::RawPtr { .. });
             let option = ir::Ty::Option { elem: Box::new(elem) };
+            if current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3
+                && ptr_like
+                && option.v2_layout().is_none()
+            {
+                return adt_enum_ty(tcx, t, adt, args, std_adt_id(t), false, visiting);
+            }
             // `Option<T>` is `MirTy.option` when the model gives that a
             // layout (`Trusted.MirSemantics.layoutOfTyV2`, mirrored by
             // `ir::Ty::v2_layout`) or `T` is not owned data (such as `&T`,
@@ -1299,9 +1315,12 @@ pub(super) fn ty_in<'tcx>(
             Ok(ir::Ty::Enum(ety))
         }
         // Non-generic structs (`args` has at most lifetime regions, and
-        // `predicates_of` is empty) "defined in the crate currently being
-        // compiled" (`is_local()`) map to `Trusted.MirAst.MirTy.struct_`,
-        // keyed by `struct_id` like enums.
+        // `predicates_of` has at most outlives predicates) "defined in the
+        // crate currently being compiled" (`is_local()`) map to
+        // `Trusted.MirAst.MirTy.struct_`, keyed by `struct_id` like enums.
+        // Outlives predicates, including the ones rustc infers for a field
+        // such as `state: &'a mut State<'a>` (`State<'a>: 'a`), constrain only
+        // lifetimes, which are erased before layout and monomorphization.
         // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_span/src/def_id.rs#L291-L295
         ty::Adt(adt, args)
             if adt.did().is_local()
@@ -1312,7 +1331,12 @@ pub(super) fn ty_in<'tcx>(
                     .own_params
                     .iter()
                     .all(|p| matches!(p.kind, ty::GenericParamDefKind::Lifetime))
-                && tcx.predicates_of(adt.did()).predicates.is_empty() =>
+                && tcx.predicates_of(adt.did()).predicates.iter().all(|(clause, _)| {
+                    matches!(
+                        clause.kind().skip_binder(),
+                        ty::ClauseKind::RegionOutlives(..) | ty::ClauseKind::TypeOutlives(..)
+                    )
+                }) =>
         {
             if visiting.iter().any(|v| v.did == adt.did()) {
                 return Err(format!(
@@ -2428,6 +2452,7 @@ pub(super) fn adt_enum_ty<'tcx>(
         .map_err(|_| format!("enum size overflows usize in {t:?}"))?;
     let align_log2 = layout.align.abi.bytes().trailing_zeros();
     let cx = rustc_middle::ty::layout::LayoutCx::new(tcx, typing_env);
+    let tree_borrows = current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3;
     let mut variants = Vec::with_capacity(n);
     for (vidx, variant) in adt.variants().iter_enumerated() {
         // Never call `layout.for_variant` on `Variants::Empty` (rustc panics).
@@ -2482,12 +2507,16 @@ pub(super) fn adt_enum_ty<'tcx>(
             // pass this shallow walk and are then rejected fail-closed by
             // [`StructTy::try_new_variant`] / [`Ty::is_owned_data`] /
             // [`Ty::is_ref_enum_field_v2`].
+            // Under Tree Borrows a variant field may also be any reference or
+            // raw pointer that [`ir::StructTy::try_new_variant_tb`] admits
+            // (`Option<&mut T>`, `Result<&mut T, E>`), since the model tracks
+            // their tags in memory.
             let no_ptr = |t: ty::Ty<'tcx>| !contains_value_ptr_or_ref(tcx, t);
             let shared_ref_field = matches!(
                 field_raw.kind(),
                 ty::Ref(_, pointee, Mutability::Not) if no_ptr(*pointee)
             );
-            if !shared_ref_field && !no_ptr(field_raw) {
+            if !tree_borrows && !shared_ref_field && !no_ptr(field_raw) {
                 return Err(format!(
                     "enum field {index:?} of type {field_raw:?} contains a reference or raw \
                      pointer, which is outside the Profile v2 data fragment: {t:?}"
@@ -2524,6 +2553,14 @@ pub(super) fn adt_enum_ty<'tcx>(
         }
         let sty = if variant_uninhabited {
             ir::StructTy::try_new_uninhabited_variant(
+                variant_struct_id(id, vidx.as_usize()),
+                size,
+                align_log2,
+                field_offsets,
+                fields,
+            )
+        } else if tree_borrows {
+            ir::StructTy::try_new_variant_tb(
                 variant_struct_id(id, vidx.as_usize()),
                 size,
                 align_log2,
@@ -2935,17 +2972,28 @@ pub(super) fn struct_ty_with_args<'tcx>(
     let size = usize::try_from(layout.size.bytes())
         .map_err(|_| format!("struct size overflows usize in {t:?}"))?;
     let align_log2 = layout.align.abi.bytes().trailing_zeros();
+    let tree_borrows = current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3;
     let sty = match identity {
+        StructIdentity::Local(id) if tree_borrows => {
+            ir::StructTy::try_new_ptr_or_ref_tb(id, size, align_log2, field_offsets, fields)
+        }
         StructIdentity::Local(id) => {
             ir::StructTy::try_new_ptr_or_ref(id, size, align_log2, field_offsets, fields)
+        }
+        StructIdentity::LocalInstance(key) if tree_borrows => {
+            ir::StructTy::try_new_synthetic_ptr_or_ref_tb(
+                key,
+                size,
+                align_log2,
+                field_offsets,
+                fields,
+            )
         }
         StructIdentity::LocalInstance(key) => {
             ir::StructTy::try_new_synthetic_ptr_or_ref(key, size, align_log2, field_offsets, fields)
         }
         StructIdentity::Synthetic(key) => {
-            if current_aliasing_mode() == ir::AliasingMode::TreeBorrowsV3
-                && !fields.iter().all(ir::Ty::is_owned_data)
-            {
+            if tree_borrows && !fields.iter().all(ir::Ty::is_owned_data) {
                 ir::StructTy::try_new_synthetic_tb(key, size, align_log2, field_offsets, fields)
             } else {
                 ir::StructTy::try_new_synthetic(key, size, align_log2, field_offsets, fields)

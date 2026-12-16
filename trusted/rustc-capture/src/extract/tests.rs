@@ -1592,20 +1592,98 @@ pub struct RefOuter { pub inner: RefField }
         let mut_u8 = Ty::new_mut_ptr(tcx, tcx.types.u8);
         assert!(admitted(Ty::new_mut_ref(tcx, re, const_u8)), "&mut *const u8");
         assert!(admitted(Ty::new_mut_ptr(tcx, mut_u8)), "*mut *mut u8");
-        // Three levels and `&mut &mut T` stay refused.
+        // Three raw-pointer levels stay refused.
         assert!(!admitted(Ty::new_mut_ptr(tcx, Ty::new_mut_ptr(tcx, mut_u8))), "*mut *mut *mut u8");
-        let mut_ref_u8 = Ty::new_mut_ref(tcx, re, tcx.types.u8);
-        assert!(!admitted(Ty::new_mut_ref(tcx, re, mut_ref_u8)), "&mut &mut u8");
-        // A nested `!Freeze` struct and a nested struct with a reference
-        // field stay refused behind a pointer. Capture lowers `Cell<u8>` to
-        // synthetic structs, which the refusal recognizes.
+        // A nested `!Freeze` struct stays refused behind a pointer. Capture
+        // lowers `Cell<u8>` to synthetic structs, which the refusal
+        // recognizes.
         let celled = lower(find_ty("CelledOuter")).expect("CelledOuter lowers");
         assert!(celled.has_interior_mutability_tb(), "{celled:?}");
-        for name in ["CelledOuter", "RefOuter", "RefField"] {
-            let t = find_ty(name);
-            assert!(!admitted(Ty::new_mut_ref(tcx, re, t)), "&mut {name} must be refused");
-            assert!(!admitted(Ty::new_mut_ptr(tcx, t)), "*mut {name} must be refused");
+        let t = find_ty("CelledOuter");
+        assert!(!admitted(Ty::new_mut_ref(tcx, re, t)), "&mut CelledOuter must be refused");
+        assert!(!admitted(Ty::new_mut_ptr(tcx, t)), "*mut CelledOuter must be refused");
+    });
+}
+
+#[test]
+fn tree_borrows_admits_nested_reference_structs_and_lowers_ptr_options_to_payload_enums() {
+    // Shapes modeled on the zlib-rs inflate state: `InflateStream.state` is a
+    // `&mut State`, and `State.head` is an `Option<&mut gz_header>`.
+    let src = r#"
+extern crate core;
+pub struct GzHeader { pub done: i32, pub text: i32 }
+pub struct Window { pub ptr: *mut u8, pub len: usize }
+pub struct State<'a> {
+    pub head: Option<&'a mut GzHeader>,
+    pub error_message: Option<&'static str>,
+    pub window: Window,
+    pub have: usize,
+}
+pub struct InflateStream<'a> { pub state: &'a mut State<'a>, pub avail_in: u32 }
+pub struct CellRef<'a> { pub c: &'a core::cell::Cell<u8> }
+"#;
+    crate::family::lower::tests::run_unit_tcx("tb_nested_ref_structs", src, |tcx| {
+        use rustc_middle::ty::Ty;
+        let re = tcx.lifetimes.re_erased;
+        let find_ty = |name: &str| {
+            let def = tcx
+                .hir_crate_items(())
+                .definitions()
+                .find(|d| tcx.def_path_str(d.to_def_id()) == name)
+                .unwrap_or_else(|| panic!("find {name}"));
+            let adt = tcx.adt_def(def.to_def_id());
+            let args: Vec<_> =
+                tcx.generics_of(def.to_def_id()).own_params.iter().map(|_| re.into()).collect();
+            Ty::new_adt(tcx, adt, tcx.mk_args(&args))
+        };
+        let lower_in = |mode, t| super::types::with_aliasing_mode(mode, || super::ty(tcx, t));
+        let lower = |t| lower_in(ir::AliasingMode::TreeBorrowsV3, t);
+        let admitted = |t| match lower(t) {
+            Ok(lowered) => lowered.is_supported_tb_local(),
+            Err(_) => false,
+        };
+
+        // `Option<&mut GzHeader>` is a null-niche payload enum under Tree
+        // Borrows and stays `MirTy.option` under Profile v2.
+        let header = find_ty("GzHeader");
+        let opt_head = Ty::new_option(tcx, Ty::new_mut_ref(tcx, re, header));
+        let tb_opt = lower(opt_head).expect("Option<&mut GzHeader> lowers under TB");
+        match &tb_opt {
+            ir::Ty::AdtEnum(aty) => {
+                assert_eq!(aty.layout().size(), 8, "{tb_opt:?}");
+                assert!(
+                    matches!(aty.layout().encoding(), ir::AdtTagEncoding::Niche { untagged: 1, .. }),
+                    "{tb_opt:?}"
+                );
+            }
+            other => panic!("Option<&mut GzHeader> must be a payload enum, got {other:?}"),
         }
+        assert!(tb_opt.is_supported_tb_struct_field());
+        let v2_opt =
+            lower_in(ir::AliasingMode::NoAliasingV2, opt_head).expect("Option<&mut _> lowers");
+        assert!(matches!(v2_opt, ir::Ty::Option { .. }), "{v2_opt:?}");
+        // `Option<&str>` is a 16-byte payload enum under Tree Borrows.
+        let opt_str = Ty::new_option(tcx, Ty::new_imm_ref(tcx, re, tcx.types.str_));
+        match lower(opt_str).expect("Option<&str> lowers under TB") {
+            ir::Ty::AdtEnum(aty) => assert_eq!(aty.layout().size(), 16),
+            other => panic!("Option<&str> must be a payload enum, got {other:?}"),
+        }
+
+        for name in ["State", "InflateStream"] {
+            let t = find_ty(name);
+            let lowered = lower(t).unwrap_or_else(|err| panic!("{name} must lower: {err}"));
+            assert!(lowered.is_supported_tb_local(), "{name} must be a TB local: {lowered:?}");
+            assert!(admitted(Ty::new_mut_ref(tcx, re, t)), "&mut {name} must be admitted");
+            assert!(admitted(Ty::new_mut_ptr(tcx, t)), "*mut {name} must be admitted");
+            // Profile v2 refuses a reference to a struct with reference fields.
+            let v2 = lower_in(ir::AliasingMode::NoAliasingV2, Ty::new_mut_ref(tcx, re, t));
+            assert!(v2.map_or(true, |ty| !ty.is_supported_v2_local()), "&mut {name} under v2");
+        }
+        // `&mut &mut u8` is a two-level reference slot.
+        let mut_ref_u8 = Ty::new_mut_ref(tcx, re, tcx.types.u8);
+        assert!(admitted(Ty::new_mut_ref(tcx, re, mut_ref_u8)), "&mut &mut u8");
+        // A reference field to a `!Freeze` pointee stays refused.
+        assert!(!admitted(Ty::new_mut_ref(tcx, re, find_ty("CellRef"))), "&mut CellRef");
     });
 }
 

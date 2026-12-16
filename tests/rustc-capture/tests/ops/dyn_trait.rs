@@ -661,8 +661,9 @@ fn profile_v2_refuses_struct_carrying_dyn_trait_ref_field() {
             .and_then(|entry| entry["reason"].as_str())
             .unwrap_or("");
         assert!(
-            reason.contains("unsupported type: Wrap"),
-            "{name}: expected refusal reason containing 'unsupported type: Wrap', got {env}"
+            reason.contains("outside the Profile v2 owned data fragment: Wrap"),
+            "{name}: expected refusal reason containing 'outside the Profile v2 owned data \
+             fragment: Wrap', got {env}"
         );
         fix.assert_no_capture_artifacts();
     }

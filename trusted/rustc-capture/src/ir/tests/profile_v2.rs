@@ -1925,15 +1925,12 @@ fn tree_borrows_tb_pointee_admission_recurses_into_freeze_aggregates() {
     assert!(!opt_ptr.is_owned_data());
     assert!(opt_ptr.is_supported_tb_struct_field());
 
-    // Two-level raw-pointer slots are admitted; three levels and
-    // `&mut &mut T` are not.
+    // Two-level raw-pointer slots are admitted; three levels are not.
     assert!(mut_ref(const_u8.clone()).is_supported_tb_local());
     assert!(raw(Mutability::Mut, mut_u8.clone()).is_supported_tb_local());
     assert!(!raw(Mutability::Mut, raw(Mutability::Mut, mut_u8.clone())).is_supported_tb_local());
-    assert!(!mut_ref(mut_ref(u8_ty.clone())).is_supported_tb_local());
 
-    // A nested struct containing an `UnsafeCell` or atomic, or a reference
-    // field, is refused.
+    // A nested struct containing an `UnsafeCell` or atomic is refused.
     let celled = Ty::Struct(
         StructTy::try_new_tb(
             9207,
@@ -1966,10 +1963,96 @@ fn tree_borrows_tb_pointee_admission_recurses_into_freeze_aggregates() {
     );
     assert!(tb_celled.is_supported_tb_struct());
     assert!(!tb_celled.is_supported_tb_struct_field());
-    let ref_field = Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(u8_ty.clone()) };
-    assert!(!ref_field.is_supported_tb_struct_field());
     assert!(StructTy::try_new_tb(9208, 16, 3, vec![0], vec![celled]).is_err());
-    assert!(StructTy::try_new_tb(9209, 16, 3, vec![0, 8], vec![ref_field, const_u8]).is_err());
+}
+
+#[test]
+fn tree_borrows_admits_reference_fields_and_ref_ref_locals() {
+    let u8_ty = Ty::Int(IntTy { width: IntWidth::I8, signed: false });
+    let u64_ity = IntTy { width: IntWidth::I64, signed: false };
+    let u64_ty = Ty::Int(u64_ity);
+    let mut_ref = |pointee: Ty| Ty::Ref { mutability: Mutability::Mut, pointee: Box::new(pointee) };
+    let shared_ref =
+        |pointee: Ty| Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(pointee) };
+    let raw = |mutability, pointee: Ty| Ty::RawPtr { mutability, pointee: Box::new(pointee) };
+
+    // `gz_header { done: i32 }`-like plain pointee and a
+    // `State<'a> { head: Option<&'a mut gz_header>, msg: &'static str }`-like
+    // struct whose `head` is the payload enum that `Option<&mut T>` lowers to
+    // under Tree Borrows.
+    let header = Ty::Struct(StructTy::try_new(9301, 8, 3, vec![0], vec![u64_ty.clone()]).unwrap());
+    let opt_head = Ty::AdtEnum(Box::new(
+        AdtEnumTy::try_new(
+            9302,
+            false,
+            8,
+            3,
+            u64_ity,
+            vec![0, 1],
+            0,
+            u64_ity,
+            (0, 1),
+            AdtTagEncoding::Niche { untagged: 1, first: 0, last: 0, start: 0 },
+            vec![
+                Ty::Struct(StructTy::try_new(9303, 8, 3, vec![], vec![]).unwrap()),
+                Ty::Struct(
+                    StructTy::try_new_tb(9304, 8, 3, vec![0], vec![mut_ref(header.clone())])
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap(),
+    ));
+    assert!(opt_head.is_supported_tb_struct_field());
+    assert!(opt_head.is_supported_tb_local());
+    assert!(mut_ref(opt_head.clone()).is_supported_tb_local());
+    let state = Ty::Struct(
+        StructTy::try_new_tb(
+            9305,
+            24,
+            3,
+            vec![0, 8],
+            vec![opt_head.clone(), shared_ref(Ty::Str)],
+        )
+        .unwrap(),
+    );
+    // `InflateStream<'a> { state: &'a mut State<'a>, avail_in: u64 }`.
+    let stream = Ty::Struct(
+        StructTy::try_new_tb(9306, 16, 3, vec![0, 8], vec![mut_ref(state.clone()), u64_ty.clone()])
+            .unwrap(),
+    );
+    for ty in [&state, &stream] {
+        assert!(ty.is_supported_tb_local());
+        assert!(mut_ref(ty.clone()).is_supported_tb_local());
+        assert!(raw(Mutability::Mut, ty.clone()).is_supported_tb_local());
+        assert!(!mut_ref(ty.clone()).is_supported_v2_local());
+    }
+
+    // Two-level reference slots (`&mut &mut T`, `& &mut [u8]`) are admitted;
+    // three levels and references to raw pointers stored in fields are not.
+    assert!(mut_ref(mut_ref(u8_ty.clone())).is_supported_tb_local());
+    assert!(shared_ref(mut_ref(Ty::Slice { elem: Box::new(u8_ty.clone()) })).is_supported_tb_local());
+    assert!(!mut_ref(mut_ref(mut_ref(u8_ty.clone()))).is_supported_tb_local());
+    assert!(!mut_ref(raw(Mutability::Mut, u8_ty.clone())).is_supported_tb_struct_field());
+    assert!(!mut_ref(mut_ref(u8_ty.clone())).is_supported_tb_struct_field());
+
+    // A reference field to a `!Freeze` pointee, or to a pointee owning a heap
+    // buffer, is refused.
+    let cell = Ty::UnsafeCell { inner: Box::new(u8_ty.clone()) };
+    assert!(!shared_ref(cell).is_supported_tb_struct_field());
+    let tb_cell = Ty::Struct(
+        StructTy::try_new_synthetic(
+            "anneal:adt:v1:core::cell::UnsafeCell<u8>".into(),
+            1,
+            0,
+            vec![0],
+            vec![u8_ty.clone()],
+        )
+        .unwrap(),
+    );
+    assert!(!shared_ref(tb_cell).is_supported_tb_struct_field());
+    let vec_u8 = Ty::Vec { elem: Box::new(u8_ty.clone()) };
+    assert!(!shared_ref(vec_u8).is_supported_tb_struct_field());
 }
 
 #[test]

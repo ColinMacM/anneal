@@ -232,7 +232,7 @@ fn profile_v2_refuses_unsupported_structs_and_calls() {
         (
             "nested-ref-struct",
             "pub struct R<'a>(pub &'a &'a u8);\npub fn selected(r: R<'_>) -> u8 { **r.0 }\n",
-            "unsupported type: R",
+            "outside the Profile v2 owned data fragment: R<",
         ),
         (
             "unsafecell-struct",
@@ -1231,5 +1231,69 @@ fn profile_v2_admits_phantom_data_zst_and_preserves_unpin_freeze_refusals() {
         let reason = fail["unsupported"][0]["reason"].as_str().unwrap_or("");
         assert!(reason.contains(expected), "{name}: expected {expected:?} in {fail}");
         bad.assert_no_capture_artifacts();
+    }
+}
+
+#[test]
+fn tree_borrows_v3_captures_nested_reference_structs_and_ref_ref_signatures() {
+    // Shapes modeled on the zlib-rs inflate state: `InflateStream.state` is a
+    // `&mut State`, and `State.head` is an `Option<&mut gz_header>`, which
+    // Tree Borrows capture lowers to a null-niche payload enum.
+    let src = br#"
+pub struct GzHeader { pub done: i32, pub text: i32 }
+pub struct State<'a> { pub head: Option<&'a mut GzHeader>, pub have: usize }
+pub struct InflateStream<'a> { pub state: &'a mut State<'a>, pub avail_in: u32 }
+
+pub fn mark_header_done(strm: &mut InflateStream<'_>) -> usize {
+    strm.state.have = 5;
+    if let Some(head) = &mut strm.state.head {
+        head.done = -1;
+    }
+    strm.state.have
+}
+
+pub fn write_through_ref_ref(p: &mut &mut u64) -> u64 {
+    **p = 3;
+    **p
+}
+"#;
+    let good = Capture::new(src);
+    let out = good
+        .command()
+        .arg("--experimental-tree-borrows")
+        .arg("--panic=abort")
+        .arg("--select=mark_header_done")
+        .arg("--select=write_through_ref_ref")
+        .output()
+        .expect("capture nested references under TreeBorrowsV3");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected TB capture success:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(status(&out)["status"], "captured");
+    let cap_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(good.output.join("capture.json")).unwrap()).unwrap();
+    assert_eq!(cap_doc["program"]["mir_profile_version"], 3);
+    let bodies = cap_doc["program"]["bodies"].as_array().unwrap();
+    for name in ["mark_header_done", "write_through_ref_ref"] {
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b["identity"].as_str().unwrap_or("").ends_with(&format!("::{name}"))),
+            "missing body {name}"
+        );
+    }
+
+    // Profile v2 refuses both: it admits neither references to structs with
+    // reference fields nor `&&T` in signatures.
+    for name in ["mark_header_done", "write_through_ref_ref"] {
+        let v2 = Capture::new(src);
+        let v2_out = v2.command().arg(format!("--select={name}")).output().unwrap();
+        assert_ne!(v2_out.status.code(), Some(0), "{name}: expected Profile v2 refusal");
+        assert_eq!(status(&v2_out)["status"], "unsupported", "{name}");
+        v2.assert_no_capture_artifacts();
     }
 }

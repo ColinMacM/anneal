@@ -595,3 +595,29 @@ noncomputable def bodyCallAdmittedTb (callee : Body) : Bool :=
 fixture_module = "TreeBorrowsExecRefutations"
 theorem_name = "refute_tb_call_indirect_guards"
 needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_entry_refs_follow_nested_refs"
+target_file = "trusted/lean/Trusted/MirSemantics/State.lean"
+target_module = "Trusted/MirSemantics/State"
+description = "entryRefsValidTb validates references stored behind entry references"
+anchor = """
+        if Nat.ble (tyRefNestDepthTb ty) 1 then true"""
+replacement = """
+        if true then true"""
+fixture_module = "TreeBorrowsExecRefutations"
+theorem_name = "refute_tb_entry_refs_follow_nested_refs"
+needs_wf_helper = false
+
+[[guards]]
+guard_id = "tb_struct_field_refuses_ref_to_pointer"
+target_file = "trusted/lean/Trusted/MirSemantics/State.lean"
+target_module = "Trusted/MirSemantics/State"
+description = "isSupportedTbStructFieldTy refuses reference fields to references or raw pointers"
+anchor = """
+    | .ref _ (.ref _ _) | .ref _ (.rawPtr _ _) => false"""
+replacement = """
+    | .ref _ (.ref _ _) | .ref _ (.rawPtr _ _) => true"""
+fixture_module = "TreeBorrowsExecRefutations"
+theorem_name = "refute_tb_struct_field_refuses_ref_to_pointer"
+needs_wf_helper = false

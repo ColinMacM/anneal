@@ -379,7 +379,13 @@ So either the field's byte span is disjoint from the tag's (`adtTagSpanV2`),
 or it contains the whole tag, and every value the tag bytes of a valid
 `fTy` can hold (`nicheScalarRangesV2`) decodes as the untagged variant
 (`nicheRangesUntaggedV2`). Any other case, including a tag in the field's
-padding, is refused. -/
+padding, is refused.
+
+A thin reference field (`&T`, `&mut T` to a sized `T`, such as the payload of
+`Option<&mut T>`) that is exactly the tag of a null-niche enum (an `isize` tag
+whose only niche value is `0`) is admitted too: a valid reference is never
+null, and its bytes decode as the untagged variant whether or not they carry
+provenance (`adtDecodeVariantV2`). -/
 noncomputable def adtNicheFieldUntaggedV2 (ty : MirTy) (vi fi : Nat)
     (fTy : MirTy) : Bool :=
   match adtEnumLayoutV2 ty, adtVariantPayloadV2 ty vi with
@@ -393,7 +399,16 @@ noncomputable def adtNicheFieldUntaggedV2 (ty : MirTy) (vi fi : Nat)
         | none => false
         | some lay =>
           let tag := adtTagSpanV2 l
+          let nullNicheRef :=
+            match fTy with
+            | .ref _ pt =>
+              !isUnsizedTy pt && Nat.beq lay.size 8 && Nat.beq off tag.1 &&
+                Nat.beq tag.2 8 && IntWidth.beq l.tagWidth .isize &&
+                Nat.beq start 0 && Nat.beq first last
+            | _ => false
           if natSpanDisjointWith (off, lay.size) [tag] then
+            true
+          else if nullNicheRef then
             true
           else if Nat.ble off tag.1 &&
               Nat.ble (tag.1 + tag.2) (off + lay.size) then

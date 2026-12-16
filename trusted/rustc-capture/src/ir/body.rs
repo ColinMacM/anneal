@@ -718,7 +718,12 @@ impl Body {
             ));
         }
         validate_local_tys_for_mode(&local_tys, &BTreeSet::new(), mode)?;
-        if let Some((idx, ty)) = local_tys.iter().enumerate().find(|(_, ty)| ty.has_nested_ref_v2())
+        // Mirrors `Trusted.MirSemantics.StubBodyStaticAdmittedTb`, which admits
+        // references behind references in signatures under Tree Borrows.
+        if let Some((idx, ty)) = local_tys
+            .iter()
+            .enumerate()
+            .find(|(_, ty)| mode != AliasingMode::TreeBorrowsV3 && ty.has_nested_ref_v2())
         {
             return Err(format!(
                 "signature local _{idx} of type {ty:?} contains a nested `&&T` reference, \
@@ -995,9 +1000,13 @@ impl Body {
         }
         // Mirrors `Trusted.MirSemantics.bodyHasNestedRefSignatureV2`: two-level
         // `&&T` references are admitted only as intra-body locals, never in
-        // return or parameter signatures.
-        if let Some((idx, ty)) =
-            local_tys[..=arg_count].iter().enumerate().find(|(_, ty)| ty.has_nested_ref_v2())
+        // return or parameter signatures. Tree Borrows (`BodyStaticAdmittedTb`,
+        // `bodyCallAdmittedTb`) lifts this: its entry and return validity
+        // follows references behind references.
+        if let Some((idx, ty)) = local_tys[..=arg_count]
+            .iter()
+            .enumerate()
+            .find(|(_, ty)| mode != AliasingMode::TreeBorrowsV3 && ty.has_nested_ref_v2())
         {
             return Err(format!(
                 "signature local _{idx} of type {ty:?} contains a nested `&&T` reference, \

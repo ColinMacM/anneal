@@ -425,6 +425,22 @@ impl StructTy {
         })
     }
 
+    /// A payload enum variant's payload struct under Profile v3 Tree Borrows,
+    /// whose fields may also be Tree Borrows struct fields
+    /// ([`Ty::is_supported_tb_struct_field`]), such as the `&mut T` payload
+    /// of `Option<&mut T>` (`Trusted.MirSemantics.isSupportedTbVariantListTy`).
+    pub fn try_new_variant_tb(
+        id: u32,
+        size: usize,
+        align_log2: u32,
+        field_offsets: Vec<usize>,
+        fields: Vec<Ty>,
+    ) -> Result<Self, String> {
+        Self::try_new_with(id, size, align_log2, field_offsets, fields, |f| {
+            f.is_owned_data() || f.is_ref_enum_field_v2() || f.is_supported_tb_struct_field()
+        })
+    }
+
     /// An uninhabited payload enum variant's payload struct
     /// (`rustc_abi::LayoutCalculator::uninhabited_variant`,
     /// `FieldsShape::Union`), matching the uninhabited branch of
@@ -495,6 +511,42 @@ impl StructTy {
         Self::try_new_with(id, size, align_log2, field_offsets, fields, |f| {
             f.is_owned_data() || f.is_ptr_or_ref_struct_field_v2()
         })
+    }
+
+    /// A crate-local struct lowered under Profile v3 Tree Borrows: a field may
+    /// be any [`Self::try_new_ptr_or_ref`] field or any Tree Borrows struct
+    /// field ([`Ty::is_supported_tb_struct_field`]), such as the
+    /// `Option<&'a mut gz_header>` payload enum or a `&'a mut State<'a>`
+    /// reference to a struct that has reference fields itself. Admission as a
+    /// local is still checked by [`Ty::is_supported_tb_local`].
+    pub fn try_new_ptr_or_ref_tb(
+        id: u32,
+        size: usize,
+        align_log2: u32,
+        field_offsets: Vec<usize>,
+        fields: Vec<Ty>,
+    ) -> Result<Self, String> {
+        Self::try_new_with(id, size, align_log2, field_offsets, fields, |f| {
+            f.is_owned_data() || f.is_ptr_or_ref_struct_field_v2() || f.is_supported_tb_struct_field()
+        })
+    }
+
+    /// [`Self::try_new_ptr_or_ref_tb`] for a concrete instantiation of a
+    /// generic crate-local struct, keyed like
+    /// [`Self::try_new_synthetic_ptr_or_ref`].
+    pub fn try_new_synthetic_ptr_or_ref_tb(
+        key: String,
+        size: usize,
+        align_log2: u32,
+        field_offsets: Vec<usize>,
+        fields: Vec<Ty>,
+    ) -> Result<Self, String> {
+        if key.is_empty() {
+            return Err("synthetic struct key must be non-empty".into());
+        }
+        let id = synthetic_struct_id(&key);
+        let sty = Self::try_new_ptr_or_ref_tb(id, size, align_log2, field_offsets, fields)?;
+        Ok(Self { synthetic: Some(key), ..sty })
     }
 
     /// Raw-pointer wrapper structs admitted under Profile v3 Tree Borrows
@@ -2258,13 +2310,17 @@ impl Ty {
 
     /// Struct field admission under Profile v3 Tree Borrows
     /// (`Trusted.MirSemantics.isSupportedTbStructFieldTy`): a raw pointer to a
-    /// heap-handle-free admitted pointee, heap-handle-free owned data, or a
-    /// nested struct, fixed-size array of structs, or payload enum of payload
-    /// structs whose fields are admitted in turn and that is `Freeze`
-    /// ([`Self::has_interior_mutability_tb`]). Nested aggregates must be
-    /// `Freeze` because Tree Borrows execution defaults missing freeze facts
-    /// to `Freeze`. Disallows `Vec`/`Box` heap handles so raw-pointer wrapper
-    /// structs cannot expose hardcoded handle layouts.
+    /// heap-handle-free admitted pointee; a reference to a heap-handle-free
+    /// `Freeze` pointee, a sized-no-ref slice, `str`, or a nested struct or
+    /// payload enum whose fields are admitted in turn (never a reference to a
+    /// reference or raw pointer); heap-handle-free owned data; or a nested
+    /// struct, fixed-size array of structs, or payload enum of payload structs
+    /// whose fields are admitted in turn and that is `Freeze`
+    /// ([`Self::has_interior_mutability_tb`]). Nested aggregates and
+    /// reference pointees must be `Freeze` because Tree Borrows execution
+    /// defaults missing freeze facts to `Freeze`. Disallows `Vec`/`Box` heap
+    /// handles so raw-pointer wrapper structs cannot expose hardcoded handle
+    /// layouts.
     pub fn is_supported_tb_struct_field(&self) -> bool {
         let heap_free_owned = || self.is_owned_data() && !self.has_heap_handle_v2();
         // Mirrors the model's nested-aggregate disjuncts.
@@ -2277,6 +2333,29 @@ impl Ty {
                 Self::Slice { elem } => elem.is_sized_no_ref() && !elem.has_heap_handle_v2(),
                 other => other.is_supported_v2_pointee() && !other.has_heap_handle_v2(),
             },
+            Self::Ref { pointee, .. } => {
+                let heap_free_pointee =
+                    || pointee.is_supported_v2_pointee() && !pointee.has_heap_handle_v2();
+                match &**pointee {
+                    Self::Slice { elem } => elem.is_sized_no_ref() && !elem.has_heap_handle_v2(),
+                    Self::Str => true,
+                    Self::Ref { .. } | Self::RawPtr { .. } => false,
+                    Self::Struct(sty) => {
+                        !pointee.has_interior_mutability_tb()
+                            && (heap_free_pointee()
+                                || sty.fields().iter().all(Self::is_supported_tb_struct_field))
+                    }
+                    Self::AdtEnum(aty) => {
+                        !pointee.has_interior_mutability_tb()
+                            && (heap_free_pointee()
+                                || aty.variants().iter().all(|v| {
+                                    matches!(v, Self::Struct(sty)
+                                        if sty.fields().iter().all(Self::is_supported_tb_struct_field))
+                                }))
+                    }
+                    _ => heap_free_pointee() && !pointee.has_interior_mutability_tb(),
+                }
+            }
             Self::Struct(sty) => heap_free_owned() || freeze_fields(sty.fields()),
             Self::Array { elem, .. } => match &**elem {
                 Self::Struct(sty) => heap_free_owned() || freeze_fields(sty.fields()),
@@ -2330,13 +2409,16 @@ impl Ty {
 
     /// Pointee admitted behind a Profile v3 Tree Borrows reference or raw
     /// pointer local (`Trusted.MirSemantics.isSupportedTbPointeeTy`): a
-    /// [`Self::is_supported_tb_struct`] struct, or a raw pointer admitted as a
-    /// TB struct field, so the local is exactly two pointers deep
-    /// (`*mut *mut T`, `&mut *const T`). References stay refused as pointees
-    /// (`&mut &mut T`).
+    /// [`Self::is_supported_tb_struct`] struct, a payload enum admitted as a
+    /// TB struct field (such as `Option<&mut T>` lowered to a payload enum),
+    /// or a raw pointer or reference admitted as a TB struct field, so a
+    /// pointer-to-pointer local is exactly two pointers deep (`*mut *mut T`,
+    /// `&mut *const T`, `&mut &mut T`).
     pub fn is_supported_tb_pointee(&self) -> bool {
         match self {
-            Self::RawPtr { .. } => self.is_supported_tb_struct_field(),
+            Self::RawPtr { .. } | Self::Ref { .. } | Self::AdtEnum(_) => {
+                self.is_supported_tb_struct_field()
+            }
             _ => self.is_supported_tb_struct(),
         }
     }
@@ -2347,6 +2429,7 @@ impl Ty {
         self.is_supported_v2_local()
             || match self {
                 Self::Struct(_) => self.is_supported_tb_struct(),
+                Self::AdtEnum(_) => self.is_supported_tb_struct_field(),
                 Self::Ref { pointee, .. } => pointee.is_supported_tb_pointee(),
                 Self::RawPtr { pointee, .. } => {
                     pointee.is_supported_tb_pointee() && !pointee.has_heap_handle_v2()
@@ -3464,9 +3547,10 @@ pub(super) fn niche_ranges_untagged(
 /// Whether field `fi` of variant `vi` of the payload enum `aty`, of type
 /// `field_ty`, may be borrowed mutably although the enum is niche-encoded,
 /// mirroring `Trusted.MirSemantics.adtNicheFieldUntaggedV2`: `vi` is the
-/// untagged variant, and the field either lies outside the tag or contains
-/// all of it with every value a valid `field_ty` can leave there decoding as
-/// that variant.
+/// untagged variant, and the field either lies outside the tag, is a thin
+/// reference that is exactly the tag of a null-niche enum (a valid reference
+/// is never null, as in `Option<&mut T>`), or contains all of the tag with
+/// every value a valid `field_ty` can leave there decoding as that variant.
 pub(super) fn niche_field_untagged(aty: &AdtEnumTy, vi: usize, fi: usize, field_ty: &Ty) -> bool {
     let layout = aty.layout();
     let AdtTagEncoding::Niche { untagged, first, last, start } = layout.encoding else {
@@ -3485,6 +3569,15 @@ pub(super) fn niche_field_untagged(aty: &AdtEnumTy, vi: usize, fi: usize, field_
     };
     if field != field_ty {
         return false;
+    }
+    if let Ty::Ref { pointee, .. } = field_ty
+        && pointee.is_sized()
+        && layout.tag_span() == (off, 8)
+        && layout.tag.width == IntWidth::Isize
+        && start == 0
+        && first == last
+    {
+        return true;
     }
     let Some(size) = niche_walk_size(field_ty) else {
         return false;

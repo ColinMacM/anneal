@@ -505,14 +505,12 @@ target_module = "Trusted/MirSemantics/Boundary"
 description = "StubBodyStaticAdmittedTb rejects mixing Vec/Box heap handles with raw pointers"
 anchor = """
     Nat.beq body.locals.length (body.argumentCount + 1) &&
-    !bodyHasNestedRefSignatureV2 body &&
     body.locals.all isSupportedTbLocalTy &&
     !bodyMixesHeapHandleAndRawPtrTb body &&
     !(bodyHasRawPtrLocalTb body && vtablesHaveHeapHandleTb p.vtables) &&
     programRecTysAndVTablesAdmittedV2 p body"""
 replacement = """
     Nat.beq body.locals.length (body.argumentCount + 1) &&
-    !bodyHasNestedRefSignatureV2 body &&
     body.locals.all isSupportedTbLocalTy &&
     true &&
     !(bodyHasRawPtrLocalTb body && vtablesHaveHeapHandleTb p.vtables) &&

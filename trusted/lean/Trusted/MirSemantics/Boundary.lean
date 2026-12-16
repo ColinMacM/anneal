@@ -1121,8 +1121,11 @@ well-formedness checks and fail-closed boundaries intact. -/
 /-- Static admission for executable Tree Borrows bodies
 (`mirProfileVersion = 3`): identical to `BodyStaticAdmittedV2` except lifting
 `!bodyMixesRefsAndRawPtrsV2` (while still rejecting
-`bodyMixesHeapHandleAndRawPtrTb` for `Vec`/`Box` encapsulation) and permitting
-`isSupportedTbLocalTy`. -/
+`bodyMixesHeapHandleAndRawPtrTb` for `Vec`/`Box` encapsulation), permitting
+`isSupportedTbLocalTy`, and lifting `!bodyHasNestedRefSignatureV2`: entry and
+return validity (`entryRefsValidTb`) follows references stored behind
+references (`tbEntryNestedRefsValid`), so `&mut &mut T` and
+`&mut StructWithRef` signatures keep complete pointee validity checks. -/
 noncomputable def BodyStaticAdmittedTb (p : Program) (body : Body) : Bool :=
   Nat.beq p.pointerWidthBits 64 &&
     Nat.beq p.mirProfileVersion 3 &&
@@ -1133,7 +1136,6 @@ noncomputable def BodyStaticAdmittedTb (p : Program) (body : Body) : Bool :=
     discriminantTypesValidV2 body &&
     castTypesValid body &&
     assertConditionTypesValid body &&
-    !bodyHasNestedRefSignatureV2 body &&
     bodyFakeAddressOfValidV2 body &&
     body.locals.all isSupportedTbLocalTy &&
     !bodyMixesHeapHandleAndRawPtrTb body &&
@@ -1147,7 +1149,6 @@ noncomputable def StubBodyStaticAdmittedTb (p : Program) (body : Body) : Bool :=
     !stringIsEmpty body.identity &&
     body.isExternal && body.basicBlocks.isEmpty &&
     Nat.beq body.locals.length (body.argumentCount + 1) &&
-    !bodyHasNestedRefSignatureV2 body &&
     body.locals.all isSupportedTbLocalTy &&
     !bodyMixesHeapHandleAndRawPtrTb body &&
     !(bodyHasRawPtrLocalTb body && vtablesHaveHeapHandleTb p.vtables) &&
