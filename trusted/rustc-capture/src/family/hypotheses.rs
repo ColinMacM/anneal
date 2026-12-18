@@ -334,21 +334,6 @@ pub(crate) fn classify_predicates<'tcx>(
                     });
                     continue;
                 }
-                let non_region_args: Vec<_> = trait_pred
-                    .trait_ref
-                    .args
-                    .iter()
-                    .filter(|arg| !matches!(arg.kind(), ty::GenericArgKind::Lifetime(_)))
-                    .collect();
-                let is_unary_bound = non_region_args.len() == 1;
-                let is_reflexive_binary_bound =
-                    non_region_args.len() == 2 && non_region_args[1].as_type() == Some(self_ty);
-                if !is_unary_bound && !is_reflexive_binary_bound {
-                    return Err(format!(
-                        "multi-parameter trait bound `{raw_text}` is unmapped in family capture"
-                    ));
-                }
-
                 if trait_pred.trait_ref.args.len() == 1
                     && tcx.lang_items().copy_trait() == Some(trait_did)
                     && is_sysroot_core_item(tcx, trait_did)
@@ -389,6 +374,32 @@ pub(crate) fn classify_predicates<'tcx>(
                 } else if tcx.trait_def(trait_did).safety == rustc_hir::Safety::Safe
                     && matches!(self_ty.kind(), ty::Param(_))
                 {
+                    // Admit both unary and multi-parameter safe trait bounds
+                    // (e.g. `T: From<U>`, `T: Add<Rhs>`, `T: Convert<A, B>`)
+                    // provided every non-region generic argument lowers cleanly
+                    // into the family type/const space. `unsafe trait` bounds
+                    // remain strictly refused.
+                    for arg in trait_pred.trait_ref.args.iter().skip(1) {
+                        match arg.kind() {
+                            ty::GenericArgKind::Lifetime(_) => {}
+                            ty::GenericArgKind::Type(t) => {
+                                let _ = lower_ty(t).map_err(|err| {
+                                    format!(
+                                        "unsupported trait bound argument `{t:?}` in \
+                                         `{raw_text}`: {err}"
+                                    )
+                                })?;
+                            }
+                            ty::GenericArgKind::Const(c) => {
+                                let _ = map_const_param(c).map_err(|err| {
+                                    format!(
+                                        "unsupported const trait bound argument `{c:?}` in \
+                                         `{raw_text}`: {err}"
+                                    )
+                                })?;
+                            }
+                        }
+                    }
                     if called_traits.contains(&trait_did) {
                         PredicateDisposition::Mapped(HypClass::ProgramLink)
                     } else {
@@ -405,39 +416,81 @@ pub(crate) fn classify_predicates<'tcx>(
                     && is_sysroot_core_item(tcx, proj_did)
                     && matches!(self_ty.kind(), ty::Param(_))
                     && proj_pred.projection_term.args.len() == 2;
-                if !is_fn_once_output {
+                if is_fn_once_output {
+                    let tupled = proj_pred.projection_term.args[1].as_type().ok_or_else(|| {
+                        format!("FnOnce::Output predicate `{raw_text}` missing argument tuple")
+                    })?;
+                    let norm_tupled = tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::non_body_analysis(tcx, def_id),
+                            ty::Unnormalized::new(tupled),
+                        )
+                        .map_err(|_| {
+                            format!("unnormalizable FnOnce::Output args in `{raw_text}`")
+                        })?;
+                    let ty::Tuple(elems) = *norm_tupled.kind() else {
+                        return Err(format!("FnOnce::Output args not a tuple in `{raw_text}`"));
+                    };
+                    for elem in elems {
+                        let _ = lower_ty(elem).map_err(|err| {
+                            format!(
+                                "unsupported FnOnce::Output arg `{elem:?}` in `{raw_text}`: {err}"
+                            )
+                        })?;
+                    }
+                    let out_ty = proj_pred.term.as_type().ok_or_else(|| {
+                        format!("FnOnce::Output predicate `{raw_text}` has non-type RHS")
+                    })?;
+                    let _ = lower_ty(out_ty).map_err(|err| {
+                        format!(
+                            "unsupported FnOnce::Output return type `{out_ty:?}` in \
+                             `{raw_text}`: {err}"
+                        )
+                    })?;
+                    PredicateDisposition::Mapped(HypClass::ProgramLink)
+                } else if matches!(self_ty.kind(), ty::Param(_))
+                    && let Some(parent_trait) = tcx.trait_of_assoc(proj_did)
+                    && tcx.trait_def(parent_trait).safety == rustc_hir::Safety::Safe
+                {
+                    // General associated-type projection on a safe trait
+                    // (e.g. `T: Iterator<Item = u32>`, `T: Add<Output = T>`,
+                    // `T: Sensor<Sample = i64>`): validate every non-region
+                    // trait argument and the projected RHS type.
+                    for arg in proj_pred.projection_term.args.iter().skip(1) {
+                        match arg.kind() {
+                            ty::GenericArgKind::Lifetime(_) => {}
+                            ty::GenericArgKind::Type(t) => {
+                                let _ = lower_ty(t).map_err(|err| {
+                                    format!(
+                                        "unsupported projection argument `{t:?}` in \
+                                         `{raw_text}`: {err}"
+                                    )
+                                })?;
+                            }
+                            ty::GenericArgKind::Const(c) => {
+                                let _ = map_const_param(c).map_err(|err| {
+                                    format!(
+                                        "unsupported const projection argument `{c:?}` in \
+                                         `{raw_text}`: {err}"
+                                    )
+                                })?;
+                            }
+                        }
+                    }
+                    let out_ty = proj_pred.term.as_type().ok_or_else(|| {
+                        format!("projection predicate `{raw_text}` has non-type RHS")
+                    })?;
+                    let _ = lower_ty(out_ty).map_err(|err| {
+                        format!(
+                            "unsupported projection RHS type `{out_ty:?}` in `{raw_text}`: {err}"
+                        )
+                    })?;
+                    PredicateDisposition::Mapped(HypClass::ProgramLink)
+                } else {
                     return Err(format!(
                         "unmapped projection predicate `{raw_text}` in family capture"
                     ));
                 }
-                let tupled = proj_pred.projection_term.args[1].as_type().ok_or_else(|| {
-                    format!("FnOnce::Output predicate `{raw_text}` missing argument tuple")
-                })?;
-                let norm_tupled = tcx
-                    .try_normalize_erasing_regions(
-                        ty::TypingEnv::non_body_analysis(tcx, def_id),
-                        ty::Unnormalized::new(tupled),
-                    )
-                    .map_err(|_| format!("unnormalizable FnOnce::Output args in `{raw_text}`"))?;
-                let ty::Tuple(elems) = *norm_tupled.kind() else {
-                    return Err(format!("FnOnce::Output args not a tuple in `{raw_text}`"));
-                };
-                for elem in elems {
-                    let _ = lower_ty(elem).map_err(|err| {
-                        format!(
-                            "unsupported FnOnce::Output arg `{elem:?}` in `{raw_text}`: {err}"
-                        )
-                    })?;
-                }
-                let out_ty = proj_pred.term.as_type().ok_or_else(|| {
-                    format!("FnOnce::Output predicate `{raw_text}` has non-type RHS")
-                })?;
-                let _ = lower_ty(out_ty).map_err(|err| {
-                    format!(
-                        "unsupported FnOnce::Output return type `{out_ty:?}` in `{raw_text}`: {err}"
-                    )
-                })?;
-                PredicateDisposition::Mapped(HypClass::ProgramLink)
             }
             other => {
                 return Err(format!(

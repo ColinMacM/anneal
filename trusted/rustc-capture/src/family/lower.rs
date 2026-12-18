@@ -2150,91 +2150,6 @@ impl<'tcx> LoweringCtx<'tcx> {
                 let mut call_via: Option<FamilyCallVia> = None;
                 let mut call_ne = false;
                 if let Some(core_path) = core_or_alloc_def_path(self.tcx, callee_did) {
-                    let is_from_residual_path = matches!(
-                        core_path.as_str(),
-                        "core::ops::try_trait::FromResidual::from_residual"
-                            | "<core::result::Result<T, F> as core::ops::try_trait::FromResidual<core::result::Result<core::convert::Infallible, E>>>::from_residual"
-                    );
-                    let is_from_residual_with_from = is_from_residual_path
-                        && self.lower_core_call(callee_did, &core_path, fn_args).is_err();
-                    if ((!is_from_residual_path
-                        && crate::mir_shared::is_admitted_core_combinator(self.tcx, callee_did))
-                        || is_from_residual_with_from)
-                        && let Some(target_bb) = target
-                    {
-                        if !destination.projection.is_empty() {
-                            return Err(
-                                "projected destination on core combinator call is unsupported in \
-                                 family capture"
-                                    .into(),
-                            );
-                        }
-                        if let Some((shadow_local, shadow_name)) =
-                            find_shadowed_local_def_in_args(self.tcx, fn_args)
-                        {
-                            return Err(format!(
-                                "core combinator `{core_path}` generic args shadow external crate \
-                                 `{shadow_name}` via {shadow_local:?}"
-                            ));
-                        }
-                        let (dedupe_key, slot_kind) = if !fn_args.has_non_region_param() {
-                            let inst = crate::mono::resolve_concrete_instance(
-                                self.tcx,
-                                callee_did,
-                                fn_args,
-                                &core_path,
-                            )?;
-                            if !self.closed_instance_callees.contains(&inst) {
-                                self.closed_instance_callees.push(inst);
-                            }
-                            let expected_identity =
-                                format!("rust-path-v1::{}", instance_path(self.tcx, inst));
-                            (
-                                CalleeDedupeKey::Closed(expected_identity.clone()),
-                                CalleeSlotKind::Closed { expected_identity },
-                            )
-                        } else {
-                            let combinator_args =
-                                self.lower_generic_args(callee_did, fn_args, &core_path)?;
-                            let ret_ty = self.lower_ty(destination.ty(local_decls, self.tcx).ty)?;
-                            let mut arg_tys = Vec::with_capacity(args.len());
-                            for arg in args.iter() {
-                                arg_tys.push(self.lower_ty(arg.node.ty(local_decls, self.tcx))?);
-                            }
-                            (
-                                CalleeDedupeKey::CoreCombinator {
-                                    path: core_path.clone(),
-                                    combinator_args: combinator_args.clone(),
-                                },
-                                CalleeSlotKind::CoreCombinator {
-                                    combinator_args,
-                                    ret_ty,
-                                    arg_tys,
-                                },
-                            )
-                        };
-                        let callee_slot = if let Some((_, slot)) =
-                            self.callee_dedupe.iter().find(|(k, _)| *k == dedupe_key)
-                        {
-                            *slot
-                        } else {
-                            let slot = self.callees.len();
-                            self.callee_dedupe.push((dedupe_key, slot));
-                            self.callees.push(CalleeSlot {
-                                slot,
-                                def_path: core_path,
-                                kind: slot_kind,
-                            });
-                            slot
-                        };
-                        return Ok(FamilyTerminator::Call {
-                            callee_slot,
-                            args: lowered_args,
-                            dst: destination.local.as_u32(),
-                            target: Some(target_bb.as_u32()),
-                            unwind: unwind_ir,
-                        });
-                    }
                     if let Ok(op) = self.lower_core_call(callee_did, &core_path, fn_args) {
                         if !destination.projection.is_empty() {
                             return Err(
@@ -2372,11 +2287,42 @@ impl<'tcx> LoweringCtx<'tcx> {
                                 target.map(|bb| bb.as_u32()),
                                 unwind_ir,
                             );
+                        } else if (crate::mir_shared::is_admitted_core_combinator(
+                            self.tcx, callee_did,
+                        ) || core_path.as_str()
+                            == "core::ops::try_trait::FromResidual::from_residual")
+                            && let Some(target_bb) = target
+                        {
+                            return self.lower_core_combinator_call(
+                                callee_did,
+                                core_path,
+                                fn_args,
+                                local_decls,
+                                args,
+                                lowered_args,
+                                destination,
+                                target_bb.as_u32(),
+                                unwind_ir,
+                            );
                         } else {
                             return Err(self
                                 .lower_core_call(callee_did, &core_path, fn_args)
                                 .unwrap_err());
                         }
+                    } else if crate::mir_shared::is_admitted_core_combinator(self.tcx, callee_did)
+                        && let Some(target_bb) = target
+                    {
+                        return self.lower_core_combinator_call(
+                            callee_did,
+                            core_path,
+                            fn_args,
+                            local_decls,
+                            args,
+                            lowered_args,
+                            destination,
+                            target_bb.as_u32(),
+                            unwind_ir,
+                        );
                     } else {
                         return Err(self
                             .lower_core_call(callee_did, &core_path, fn_args)
@@ -2675,6 +2621,80 @@ impl<'tcx> LoweringCtx<'tcx> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn lower_core_combinator_call(
+        &mut self,
+        callee_did: DefId,
+        core_path: String,
+        fn_args: ty::GenericArgsRef<'tcx>,
+        local_decls: &mir::LocalDecls<'tcx>,
+        args: &[rustc_span::Spanned<mir::Operand<'tcx>>],
+        lowered_args: Vec<FamilyOperand>,
+        destination: &mir::Place<'tcx>,
+        target_bb: u32,
+        unwind_ir: ir::UnwindAction,
+    ) -> Result<FamilyTerminator, String> {
+        if !destination.projection.is_empty() {
+            return Err(
+                "projected destination on core combinator call is unsupported in family capture"
+                    .into(),
+            );
+        }
+        if let Some((shadow_local, shadow_name)) = find_shadowed_local_def_in_args(self.tcx, fn_args)
+        {
+            return Err(format!(
+                "core combinator `{core_path}` generic args shadow external crate `{shadow_name}` \
+                 via {shadow_local:?}"
+            ));
+        }
+        let (dedupe_key, slot_kind) = if !fn_args.has_non_region_param() {
+            let inst = crate::mono::resolve_concrete_instance(
+                self.tcx,
+                callee_did,
+                fn_args,
+                &core_path,
+            )?;
+            if !self.closed_instance_callees.contains(&inst) {
+                self.closed_instance_callees.push(inst);
+            }
+            let expected_identity = format!("rust-path-v1::{}", instance_path(self.tcx, inst));
+            (
+                CalleeDedupeKey::Closed(expected_identity.clone()),
+                CalleeSlotKind::Closed { expected_identity },
+            )
+        } else {
+            let combinator_args = self.lower_generic_args(callee_did, fn_args, &core_path)?;
+            let ret_ty = self.lower_ty(destination.ty(local_decls, self.tcx).ty)?;
+            let mut arg_tys = Vec::with_capacity(args.len());
+            for arg in args.iter() {
+                arg_tys.push(self.lower_ty(arg.node.ty(local_decls, self.tcx))?);
+            }
+            (
+                CalleeDedupeKey::CoreCombinator {
+                    path: core_path.clone(),
+                    combinator_args: combinator_args.clone(),
+                },
+                CalleeSlotKind::CoreCombinator { combinator_args, ret_ty, arg_tys },
+            )
+        };
+        let callee_slot =
+            if let Some((_, slot)) = self.callee_dedupe.iter().find(|(k, _)| *k == dedupe_key) {
+                *slot
+            } else {
+                let slot = self.callees.len();
+                self.callee_dedupe.push((dedupe_key, slot));
+                self.callees.push(CalleeSlot { slot, def_path: core_path, kind: slot_kind });
+                slot
+            };
+        Ok(FamilyTerminator::Call {
+            callee_slot,
+            args: lowered_args,
+            dst: destination.local.as_u32(),
+            target: Some(target_bb),
+            unwind: unwind_ir,
+        })
+    }
+
     fn lower_trait_method_call(
         &mut self,
         callee_did: DefId,
@@ -5600,15 +5620,48 @@ fn find_sysroot_core_did(tcx: TyCtxt<'_>, target_path: &str) -> Option<DefId> {
             return Some(*item);
         }
     }
+    // Also search inherent/trait associated methods on well-known sysroot
+    // `core` ADTs (`Option`, `Result`, `ControlFlow`, `Ordering`) so
+    // auto-admitted pure safe `core` methods resolve without needing a
+    // diagnostic item.
+    let seed_adts: Vec<DefId> = [
+        tcx.lang_items().option_type(),
+        tcx.lang_items().get(rustc_hir::LangItem::OrderingEnum),
+        tcx.get_diagnostic_item(rustc_span::sym::Result),
+        tcx.get_diagnostic_item(rustc_span::sym::ControlFlow),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|did| did.krate == core_crate)
+    .collect();
+    for adt_did in seed_adts {
+        for &impl_did in tcx.inherent_impls(adt_did) {
+            for &assoc_did in tcx.associated_item_def_ids(impl_did) {
+                if core_def_path(tcx, assoc_did).as_deref() == Some(target_path) {
+                    return Some(assoc_did);
+                }
+            }
+        }
+    }
     None
 }
 
 fn is_allowlisted_core_trait_method(core_path: &str, fn_args: ty::GenericArgsRef<'_>) -> bool {
     match core_path {
-        "core::cmp::PartialEq::eq" => {
+        "core::cmp::PartialEq::eq"
+        | "core::convert::From::from"
+        | "core::convert::Into::into"
+        | "core::ops::arith::Add::add"
+        | "core::ops::arith::Sub::sub"
+        | "core::ops::arith::Mul::mul" => {
             fn_args.len() == 2 && fn_args[0].as_type().is_some() && fn_args[1].as_type().is_some()
         }
-        "core::clone::Clone::clone" => fn_args.len() == 1 && fn_args[0].as_type().is_some(),
+        "core::clone::Clone::clone"
+        | "core::default::Default::default"
+        | "core::ops::arith::Neg::neg"
+        | "core::iter::traits::iterator::Iterator::next" => {
+            fn_args.len() == 1 && fn_args[0].as_type().is_some()
+        }
         _ => false,
     }
 }
@@ -5641,6 +5694,34 @@ fn resolve_allowlisted_core_trait_method(
                 .copied()
                 .find(|did| core_def_path(tcx, *did).as_deref() == Some("core::clone::Clone::clone"))
                 .ok_or_else(|| "missing `core::clone::Clone::clone` method".to_owned())?;
+            (trait_did, method_did)
+        }
+        (
+            "core::convert::From::from"
+            | "core::convert::Into::into"
+            | "core::ops::arith::Add::add"
+            | "core::ops::arith::Sub::sub"
+            | "core::ops::arith::Mul::mul"
+            | "core::ops::arith::Neg::neg"
+            | "core::default::Default::default"
+            | "core::iter::traits::iterator::Iterator::next",
+            "core::convert::From"
+            | "core::convert::Into"
+            | "core::ops::arith::Add"
+            | "core::ops::arith::Sub"
+            | "core::ops::arith::Mul"
+            | "core::ops::arith::Neg"
+            | "core::default::Default"
+            | "core::iter::traits::iterator::Iterator",
+        ) => {
+            let trait_did = find_sysroot_core_did(tcx, expected_trait_path)
+                .ok_or_else(|| format!("missing sysroot trait `{expected_trait_path}`"))?;
+            let method_did = tcx
+                .associated_item_def_ids(trait_did)
+                .iter()
+                .copied()
+                .find(|did| core_def_path(tcx, *did).as_deref() == Some(method_path))
+                .ok_or_else(|| format!("missing sysroot trait method `{method_path}`"))?;
             (trait_did, method_did)
         }
         _ => {
@@ -9512,5 +9593,122 @@ pub fn require_non_zst<T>() -> usize {
             });
         });
         assert!(checked_unit_err, "unit_inst check must execute before fatal error abort");
+    }
+
+    #[test]
+    fn pure_safe_core_auto_admission_and_multi_param_trait_projections() {
+        let src = r#"
+extern crate core;
+use core::cmp::Ordering;
+use core::ops::Add;
+
+pub trait Convert<U> {
+    fn convert(&self) -> U;
+}
+
+pub trait Sensor {
+    type Sample;
+    fn read(&self) -> Self::Sample;
+}
+
+pub unsafe trait UnsafeMarker {
+    fn touch(&self) -> u32;
+}
+
+pub fn use_pure_core_reverse<const N: usize>(x: [u32; N], ord: Ordering) -> ([u32; N], Ordering) {
+    (x, ord.reverse())
+}
+
+pub fn use_pure_core_option_and_then<const N: usize>(x: Option<u32>, _arr: [u32; N]) -> Option<u32> {
+    x.and_then(|v| Some(v))
+}
+
+pub fn use_multi_param_trait<T: Convert<U>, U>(x: &T) -> U {
+    x.convert()
+}
+
+pub fn use_assoc_type_projection<S: Sensor<Sample = i64>>(s: &S) -> i64 {
+    s.read()
+}
+
+pub fn use_core_add_assoc<T: Add<T, Output = T>>(a: T, b: T) -> T {
+    a + b
+}
+
+pub fn bad_unsafe_trait<T: UnsafeMarker>(x: &T) -> u32 {
+    x.touch()
+}
+
+pub fn bad_hint_black_box<T>(x: T) -> T {
+    core::hint::black_box(x)
+}
+"#;
+        let _guard = TEST_COMPILER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static USING_INTERNAL_FEATURES: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let sysroot = test_explicit_sysroot();
+        let mut opts = rustc_session::config::Options::default();
+        opts.sysroot.explicit = Some(sysroot.clone());
+        opts.sysroot.default = sysroot;
+        opts.crate_types = vec![rustc_session::config::CrateType::Rlib];
+        opts.cg.opt_level = "0".to_owned();
+        opts.debug_assertions = false;
+        opts.cg.debug_assertions = Some(false);
+        opts.cg.overflow_checks = Some(false);
+        opts.cg.panic = Some(PanicStrategy::Abort);
+        opts.unstable_opts.mir_preserve_ub = true;
+        opts.unstable_opts.mir_opt_level = Some(0);
+        opts.unstable_opts.allow_features = Some(Vec::new());
+        crate::ctfe::clear_staged_session_declared_env();
+        let config = rustc_interface::Config {
+            opts,
+            crate_cfg: Vec::new(),
+            crate_check_cfg: Vec::new(),
+            input: rustc_session::config::Input::Str {
+                name: rustc_span::FileName::Custom("pure_core_and_multi_param_traits_test".into()),
+                input: src.to_owned(),
+            },
+            output_dir: None,
+            output_file: None,
+            ice_file: None,
+            file_loader: None,
+            lint_caps: Default::default(),
+            psess_created: None,
+            track_state: None,
+            register_lints: None,
+            override_queries: Some(crate::family::override_session_queries),
+            extra_symbols: Vec::new(),
+            make_codegen_backend: None,
+            using_internal_features: &USING_INTERNAL_FEATURES,
+        };
+        rustc_interface::run_compiler(config, |compiler| {
+            let krate = rustc_interface::passes::parse(&compiler.sess);
+            rustc_interface::passes::create_and_enter_global_ctxt(compiler, krate, |tcx| {
+                let find_fn = |name: &str| {
+                    tcx.hir_crate_items(())
+                        .definitions()
+                        .find(|d| tcx.def_path_str(d.to_def_id()) == name)
+                        .unwrap_or_else(|| panic!("find `{name}`"))
+                };
+                for ok_name in [
+                    "use_pure_core_reverse",
+                    "use_pure_core_option_and_then",
+                    "use_multi_param_trait",
+                    "use_assoc_type_projection",
+                    "use_core_add_assoc",
+                ] {
+                    let f = find_fn(ok_name);
+                    lower_family(tcx, f)
+                        .unwrap_or_else(|e| panic!("expected `{ok_name}` to lower cleanly: {e}"));
+                }
+                for bad_name in ["bad_unsafe_trait", "bad_hint_black_box"] {
+                    let f = find_fn(bad_name);
+                    assert!(
+                        lower_family(tcx, f).is_err(),
+                        "expected `{bad_name}` to fail closed in lower_family"
+                    );
+                }
+            });
+        });
     }
 }

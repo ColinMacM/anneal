@@ -672,17 +672,143 @@ pub(crate) fn core_or_alloc_def_path(tcx: TyCtxt<'_>, def: DefId) -> Option<Stri
 /// Pinned to the authenticated sysroot `core` crate via [`core_def_path`], so
 /// neither a local `mod core` nor `--stdlib-crate` (`--crate-name=core`) can
 /// match.
+/// Return `true` when `def` is an authenticated sysroot `core` function whose
+/// `rustc` `instance_mir` can be directly monomorphized and extracted as a
+/// Profile v2 verified body (`Program.bodies` / `TraitCalleeLinkedV2`).
+///
+/// Admits:
+/// 1. The 5 core combinators (`Result::map`, `Result::map_err`, `Option::map`,
+///    `Option::is_some_and`, `Result::from_residual`), and
+/// 2. Any safe, non-intrinsic, non-variadic `extern "Rust"`, non-`#[track_caller]`
+///    sysroot `core` function outside low-level/unsafe/panicking/formatting
+///    modules whose MIR body contains zero `InlineAsm`, zero `RawPtr` locals/rvalues,
+///    zero `Transmute`/pointer-provenance casts, and zero calls to `unsafe fn`,
+///    intrinsics, or foreign items.
+///
+/// Every monomorphized body still passes full Profile v2 extraction and
+/// verification (`extract_instantiated_body_with_aliasing`); this predicate
+/// only gates whether capture attempts MIR extraction on a sysroot `core` item.
 pub(crate) fn is_admitted_core_combinator(tcx: TyCtxt<'_>, def: DefId) -> bool {
-    matches!(
-        core_def_path(tcx, def).as_deref(),
-        Some(
-            "core::result::Result::<T, E>::map"
-                | "core::result::Result::<T, E>::map_err"
-                | "core::option::Option::<T>::map"
-                | "core::option::Option::<T>::is_some_and"
-                | "<core::result::Result<T, F> as core::ops::try_trait::FromResidual<core::result::Result<core::convert::Infallible, E>>>::from_residual"
-        )
-    )
+    let Some(path) = core_def_path(tcx, def) else {
+        return false;
+    };
+    if matches!(
+        path.as_str(),
+        "core::result::Result::<T, E>::map"
+            | "core::result::Result::<T, E>::map_err"
+            | "core::option::Option::<T>::map"
+            | "core::option::Option::<T>::is_some_and"
+            | "<core::result::Result<T, F> as core::ops::try_trait::FromResidual<core::result::Result<core::convert::Infallible, E>>>::from_residual"
+    ) {
+        return true;
+    }
+    is_pure_safe_core_fn(tcx, def, &path)
+}
+
+fn is_pure_safe_core_fn(tcx: TyCtxt<'_>, def: DefId, path: &str) -> bool {
+    if def.is_local()
+        || !matches!(tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
+        || tcx.is_foreign_item(def)
+        || tcx.intrinsic(def).is_some()
+        || !tcx.is_mir_available(def)
+        || tcx
+            .codegen_fn_attrs(def)
+            .flags
+            .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::TRACK_CALLER)
+    {
+        return false;
+    }
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "core::ptr::",
+        "core::mem::",
+        "core::intrinsics::",
+        "core::arch::",
+        "core::ffi::",
+        "core::panicking::",
+        "core::panic::",
+        "core::fmt::",
+        "core::sync::",
+        "core::cell::",
+        "core::hint::",
+        "core::alloc::",
+        "core::task::",
+        "core::future::",
+        "core::pin::",
+        "core::simd::",
+        "core::any::",
+        "core::marker::",
+        "core::ub_checks::",
+        "core::str::",
+        "core::slice::",
+        "core::num::",
+        "core::f32::",
+        "core::f64::",
+        "core::ops::function::",
+        "core::ops::deref::",
+        "core::ops::index::",
+        "core::ops::drop::",
+    ];
+    if EXCLUDED_PREFIXES.iter().any(|p| path.starts_with(p)) {
+        return false;
+    }
+    // Never hijack trait methods (`Ord::clamp`, `PartialEq::ne`, etc.) — those
+    // have dedicated `CoreCallOp` / `CallVia` / `TraitMethod` lowering paths.
+    if tcx.trait_of_assoc(def).is_some() {
+        return false;
+    }
+    let sig = tcx.fn_sig(def).skip_binder().skip_binder();
+    if sig.abi() != rustc_abi::ExternAbi::Rust || sig.c_variadic() || sig.safety().is_unsafe() {
+        return false;
+    }
+    let body = tcx.optimized_mir(def);
+    if body.tainted_by_errors.is_some() || body.coroutine.is_some() || body.spread_arg.is_some() {
+        return false;
+    }
+    for decl in body.local_decls.iter() {
+        if decl.ty.walk().any(|arg| {
+            arg.as_type().is_some_and(|t| matches!(t.kind(), ty::RawPtr(..)))
+        }) {
+            return false;
+        }
+    }
+    for bb in body.basic_blocks.iter() {
+        for stmt in &bb.statements {
+            if let mir::StatementKind::Assign(assign) = &stmt.kind {
+                match &assign.1 {
+                    mir::Rvalue::RawPtr(..) => return false,
+                    mir::Rvalue::Cast(
+                        mir::CastKind::Transmute
+                        | mir::CastKind::PointerExposeProvenance
+                        | mir::CastKind::PointerWithExposedProvenance
+                        | mir::CastKind::PtrToPtr
+                        | mir::CastKind::FnPtrToPtr,
+                        _,
+                        _,
+                    ) => return false,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(term) = &bb.terminator {
+            match &term.kind {
+                mir::TerminatorKind::InlineAsm { .. } => return false,
+                mir::TerminatorKind::Call { func, .. } => {
+                    let func_ty = func.ty(&body.local_decls, tcx);
+                    if let ty::FnDef(callee_did, _) = *func_ty.kind() {
+                        if tcx.is_foreign_item(callee_did) || tcx.intrinsic(callee_did).is_some() {
+                            return false;
+                        }
+                        let callee_sig = tcx.fn_sig(callee_did).skip_binder().skip_binder();
+                        if callee_sig.safety().is_unsafe() {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 /// Return `true` when `alloc_ty` is the sysroot `alloc::alloc::Global` ZST.
