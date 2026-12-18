@@ -538,11 +538,162 @@ private theorem sliceNonIntBody_allocations_eq {m1 m2 : MemoryState}
                 (m2.allocations.length + 2) vis elem v)
               [a.allocId] vs]
 
+private theorem checkAllValsWith_congr {f g : Val → Except FaultKind Unit}
+    (hfg : ∀ v, f v = g v) :
+    ∀ vs, checkAllValsWith f vs = checkAllValsWith g vs
+  | [] => rfl
+  | v :: vs => by
+    unfold checkAllValsWith
+    rw [hfg v]
+    cases g v with
+    | error _ => rfl
+    | ok _ => exact checkAllValsWith_congr hfg vs
+
+private theorem checkAllFieldsWith_congr {f g : MirTy → Val → Except FaultKind Unit}
+    (hfg : ∀ t v, f t v = g t v) :
+    ∀ ts vs, checkAllFieldsWith f ts vs = checkAllFieldsWith g ts vs
+  | [], [] => rfl
+  | t :: ts, v :: vs => by
+    unfold checkAllFieldsWith
+    rw [hfg t v]
+    cases g t v with
+    | error _ => rfl
+    | ok _ => exact checkAllFieldsWith_congr hfg ts vs
+  | [], _ :: _ => rfl
+  | _ :: _, [] => rfl
+
+private theorem sharedRefValValidInMem_allocations_eq {m1 m2 : MemoryState}
+    (hEq : m1.allocations = m2.allocations) :
+    ∀ fuel ty v, sharedRefValValidInMem m1 fuel ty v = sharedRefValValidInMem m2 fuel ty v
+  | 0, _, _ => rfl
+  | fuel + 1, ty, v => by
+    cases ty with
+    | ref mKind pt =>
+      cases mKind with
+      | «mut» => rfl
+      | shared =>
+        cases v with
+        | slicePtr p len =>
+          cases pt with
+          | str =>
+            unfold sharedRefValValidInMem
+            rw [sliceFromRawPartsCheck_allocations_eq hEq]
+          | slice elem =>
+            unfold sharedRefValValidInMem
+            cases layoutOfTyV2 elem with
+            | none => rfl
+            | some lay =>
+              dsimp only
+              rw [sliceRefRawCheck_allocations_eq hEq]
+              cases sliceRefRawCheck m2 false lay.size lay.alignLog2 p len with
+              | error _ => rfl
+              | ok optAlloc =>
+                dsimp only
+                split
+                · rfl
+                · cases optAlloc with
+                  | none => rfl
+                  | some a =>
+                    dsimp only
+                    split
+                    · cases decodeElemsV2 elem a.bytes lay.size p.offsetBytes.toNat len.toNat with
+                      | error _ => rfl
+                      | ok vs => exact checkAllValsWith_congr (fun v => sharedRefValValidInMem_allocations_eq hEq fuel elem v) vs
+                    · rfl
+          | _ => rfl
+        | ptr p =>
+          change (if isSharedRefStructOrEnumTy pt then
+              match layoutOfTyV2 pt, p.allocId with
+              | some lay, some aid =>
+                match findAllocation aid m1.allocations with
+                | none => .error .undefined
+                | some a =>
+                  if !a.live || !isInBounds a p.offsetBytes.toNat lay.size ||
+                      !isAligned a p.offsetBytes.toNat lay.alignLog2 then
+                    .error .undefined
+                  else
+                    match decodeValV2 profileV2TargetEndian pt
+                        ((a.bytes.drop p.offsetBytes.toNat).take lay.size) with
+                    | .ok (some dv) => sharedRefValValidInMem m1 fuel pt dv
+                    | .ok none => .error .undefined
+                    | .error k => .error k
+              | _, _ => .error .undefined
+            else ptrValidInMemFromV2 m1 false [] pt p) =
+            (if isSharedRefStructOrEnumTy pt then
+              match layoutOfTyV2 pt, p.allocId with
+              | some lay, some aid =>
+                match findAllocation aid m2.allocations with
+                | none => .error .undefined
+                | some a =>
+                  if !a.live || !isInBounds a p.offsetBytes.toNat lay.size ||
+                      !isAligned a p.offsetBytes.toNat lay.alignLog2 then
+                    .error .undefined
+                  else
+                    match decodeValV2 profileV2TargetEndian pt
+                        ((a.bytes.drop p.offsetBytes.toNat).take lay.size) with
+                    | .ok (some dv) => sharedRefValValidInMem m2 fuel pt dv
+                    | .ok none => .error .undefined
+                    | .error k => .error k
+              | _, _ => .error .undefined
+            else ptrValidInMemFromV2 m2 false [] pt p)
+          cases isSharedRefStructOrEnumTy pt with
+          | false =>
+            rw [ite_bool_false rfl, ite_bool_false rfl]
+            exact ptrValidInMemFromV2_allocations_eq hEq false [] pt p
+          | true =>
+            rw [ite_bool_true rfl, ite_bool_true rfl]
+            cases layoutOfTyV2 pt with
+            | none => rfl
+            | some lay =>
+              cases p.allocId with
+              | none => rfl
+              | some aid =>
+                dsimp only
+                rw [hEq]
+                cases findAllocation aid m2.allocations with
+                | none => rfl
+                | some a =>
+                  dsimp only
+                  split
+                  · rfl
+                  · cases decodeValV2 profileV2TargetEndian pt ((a.bytes.drop p.offsetBytes.toNat).take lay.size) with
+                    | error _ => rfl
+                    | ok o =>
+                      cases o with
+                      | none => rfl
+                      | some dv => exact sharedRefValValidInMem_allocations_eq hEq fuel pt dv
+        | _ =>
+          cases pt <;> rfl
+    | struct_ _ fs =>
+      cases v with
+      | tuple vs =>
+        exact checkAllFieldsWith_congr (fun ft fv => sharedRefValValidInMem_allocations_eq hEq fuel ft fv) fs vs
+      | _ => rfl
+    | adtEnum _ vs =>
+      cases v with
+      | adtVal i pv =>
+        unfold sharedRefValValidInMem
+        cases Trusted.MirSemantics.getElem? vs i with
+        | none => rfl
+        | some vt => exact sharedRefValValidInMem_allocations_eq hEq fuel vt pv
+      | _ => rfl
+    | array elem _ =>
+      cases v with
+      | array vs =>
+        exact checkAllValsWith_congr (fun v => sharedRefValValidInMem_allocations_eq hEq fuel elem v) vs
+      | _ => rfl
+    | _ => rfl
+
 private theorem refPtrBody_allocations_eq {m1 m2 : MemoryState}
     (hEq : m1.allocations = m2.allocations) (reqMut : Mutability) (pt : MirTy)
     (p : PtrVal) :
     refPtrBody m1 reqMut pt p = refPtrBody m2 reqMut pt p := by
   unfold refPtrBody
+  split
+  · split
+    · rw [hEq]
+      exact sharedRefValValidInMem_allocations_eq hEq _ _ _
+    · rfl
   rw [hEq]
   cases layoutOfTyV2 pt with
   | none => rfl
@@ -865,6 +1016,11 @@ private theorem refValidInMem_allocations_eq {m1 m2 : MemoryState}
         | false =>
           rw [refValidInMem_slice_nonint_eq m1 reqMut elem p len hInt,
               refValidInMem_slice_nonint_eq m2 reqMut elem p len hInt]
+          split
+          · split
+            · rw [hEq]
+              exact sharedRefValValidInMem_allocations_eq hEq _ _ _
+            · rfl
           cases layoutOfTyV2 elem with
           | none => rfl
           | some lay =>

@@ -2285,6 +2285,81 @@ the pointee span, so gating on the pointee span also accepts a zero-sized `&mut`
 pointing into a non-zero-sized `.shared` allocation; in `ValidEntryArgsV2`,
 accepting more zero-byte `.shared` callers strictly widens the quantified caller
 domain. -/
+noncomputable def checkAllValsWith (f : Val → Except FaultKind Unit) :
+    List Val → Except FaultKind Unit
+  | [] => .ok ()
+  | v :: vs =>
+    match f v with
+    | .error k => .error k
+    | .ok () => checkAllValsWith f vs
+
+noncomputable def checkAllFieldsWith (f : MirTy → Val → Except FaultKind Unit) :
+    List MirTy → List Val → Except FaultKind Unit
+  | [], [] => .ok ()
+  | ft :: fts, fv :: fvs =>
+    match f ft fv with
+    | .error k => .error k
+    | .ok () => checkAllFieldsWith f fts fvs
+  | _, _ => .error .undefined
+
+/-- Validate inner `.shared` references carried by a decoded read-only
+`isSharedRefStructOrEnumTy` value against memory `m`. -/
+noncomputable def sharedRefValValidInMem (m : MemoryState) :
+    Nat → MirTy → Val → Except FaultKind Unit
+  | 0, _, _ => .error .unsupported
+  | fuel + 1, .ref .shared pt, .ptr p =>
+    if isSharedRefStructOrEnumTy pt then
+      match layoutOfTyV2 pt, p.allocId with
+      | some lay, some aid =>
+        match findAllocation aid m.allocations with
+        | none => .error .undefined
+        | some a =>
+          if !a.live || !isInBounds a p.offsetBytes.toNat lay.size ||
+              !isAligned a p.offsetBytes.toNat lay.alignLog2 then
+            .error .undefined
+          else
+            match decodeValV2 profileV2TargetEndian pt
+                ((a.bytes.drop p.offsetBytes.toNat).take lay.size) with
+            | .ok (some dv) => sharedRefValValidInMem m fuel pt dv
+            | .ok none => .error .undefined
+            | .error k => .error k
+      | _, _ => .error .undefined
+    else
+      ptrValidInMemFromV2 m false [] pt p
+  | fuel + 1, .ref .shared .str, .slicePtr p len =>
+    match sliceFromRawPartsCheck m false 1 0 p len with
+    | .ok _ => .ok ()
+    | .error k => .error k
+  | fuel + 1, .ref .shared (.slice elem), .slicePtr p len =>
+    match layoutOfTyV2 elem with
+    | none => .error .unsupported
+    | some lay =>
+      match sliceRefRawCheck m false lay.size lay.alignLog2 p len with
+      | .error k => .error k
+      | .ok optAlloc =>
+        if Nat.beq len.toNat 0 || Nat.beq lay.size 0 then .ok ()
+        else
+          match optAlloc with
+          | none => .error .undefined
+          | some a =>
+            if isSharedRefStructOrEnumTy elem then
+              match decodeElemsV2 elem a.bytes lay.size
+                  p.offsetBytes.toNat len.toNat with
+              | .error k => .error k
+              | .ok vs => checkAllValsWith (sharedRefValValidInMem m fuel elem) vs
+            else
+              validateSliceElemsV2 elem a.bytes lay.size
+                p.offsetBytes.toNat len.toNat
+  | fuel + 1, .struct_ _ fs, .tuple vs =>
+    checkAllFieldsWith (sharedRefValValidInMem m fuel) fs vs
+  | fuel + 1, .adtEnum _ vs, .adtVal i pv =>
+    match getElem? vs i with
+    | some vt => sharedRefValValidInMem m fuel vt pv
+    | none => .error .undefined
+  | fuel + 1, .array elem _, .array vs =>
+    checkAllValsWith (sharedRefValValidInMem m fuel elem) vs
+  | _ + 1, _, _ => .ok ()
+
 noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (v : Val) : Except FaultKind Unit :=
   match pointee, v with
@@ -2294,7 +2369,10 @@ noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
     | .error k => .error k
   | .slice elem, .slicePtr p len =>
     if !isSizedNoRefV2Ty elem && !isOwnedDataTyV2 elem then
-      .error .unsupported
+      if isSharedRefStructOrEnumTy elem && Mutability.beq reqMut .shared then
+        sharedRefValValidInMem m (m.allocations.length + 4) (.ref .shared (.slice elem)) (.slicePtr p len)
+      else
+        .error .unsupported
     else
       match layoutOfTyV2 elem with
       | none => .error .unsupported
@@ -2486,7 +2564,10 @@ noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
             | .error k => .error k
   | _, .ptr p =>
     if !isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee then
-      .error .unsupported
+      if isSharedRefStructOrEnumTy pointee && Mutability.beq reqMut .shared then
+        sharedRefValValidInMem m (m.allocations.length + 4) (.ref .shared pointee) (.ptr p)
+      else
+        .error .unsupported
     else
       match layoutOfTyV2 pointee with
       | none => .error .unsupported

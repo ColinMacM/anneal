@@ -2008,17 +2008,40 @@ impl Ty {
     pub fn is_ref_enum_field_v2(&self) -> bool {
         match self {
             Self::Ref { mutability: Mutability::Shared, pointee } => match &**pointee {
-                Self::Slice { elem } => elem.is_sized_no_ref() || elem.is_owned_data(),
+                Self::Slice { elem } => {
+                    elem.is_sized_no_ref()
+                        || elem.is_owned_data()
+                        || elem.is_shared_ref_struct_or_enum()
+                }
                 Self::Str => true,
                 Self::FmtFormatter
                 | Self::Ref { .. }
                 | Self::RawPtr { .. }
                 | Self::DynTrait { .. } => false,
-                _ => self.is_supported_v2_local(),
+                other => {
+                    other.is_supported_v2_pointee()
+                        || other.is_owned_data()
+                        || other.is_shared_ref_struct_or_enum()
+                }
             },
             Self::Struct(sty) => sty.fields().iter().all(Self::is_ref_enum_field_v2),
             Self::AdtEnum(aty) => aty.variants().iter().all(Self::is_ref_enum_field_v2),
+            Self::Array { elem, .. } => elem.is_ref_enum_field_v2(),
             _ => self.is_owned_data() && !self.has_heap_handle_v2(),
+        }
+    }
+
+    /// Whether this type is a non-recursive struct or enum whose only
+    /// references are read-only `Shared` references (no `Mut` refs, no
+    /// `RawPtr`, no `UnsafeCell`, no heap handles) and that contains at least
+    /// one `Shared` reference.
+    pub fn is_shared_ref_struct_or_enum(&self) -> bool {
+        match self {
+            Self::Struct(sty) => {
+                sty.fields().iter().all(Self::is_ref_enum_field_v2) && self.has_ref_v2()
+            }
+            Self::AdtEnum(_) => self.is_ref_enum_v2(),
+            _ => false,
         }
     }
 
@@ -2187,7 +2210,12 @@ impl Ty {
             // could reinterpret the handle's bytes in a way the model's
             // encoding (`Trusted.MirSemantics.encodeValV2`) does not match.
             Self::Ref { mutability, pointee } => match &**pointee {
-                Self::Slice { elem } => elem.is_sized_no_ref() || elem.is_owned_data(),
+                Self::Slice { elem } => {
+                    elem.is_sized_no_ref()
+                        || elem.is_owned_data()
+                        || (*mutability == Mutability::Shared
+                            && elem.is_shared_ref_struct_or_enum())
+                }
                 Self::Str => true,
                 Self::DynTrait { .. } => true,
                 Self::FmtFormatter if *mutability == Mutability::Mut => true,
@@ -2213,7 +2241,12 @@ impl Ty {
                             | Self::FmtFormatter
                     ) && pointee.is_supported_v2_local()
                 }
-                other => other.is_supported_v2_pointee() || other.is_owned_data(),
+                other => {
+                    other.is_supported_v2_pointee()
+                        || other.is_owned_data()
+                        || (*mutability == Mutability::Shared
+                            && other.is_shared_ref_struct_or_enum())
+                }
             },
             Self::RawPtr { pointee, .. } => match &**pointee {
                 Self::Slice { elem } => elem.is_supported_v2_pointee(),
@@ -2231,6 +2264,7 @@ impl Ty {
             Self::Option { elem } => {
                 elem.is_supported_v2_local() && elem.is_option_payload_supported_v2()
                     || self.is_owned_data()
+                    || elem.is_shared_ref_struct_or_enum()
             }
             // A recursive struct is owned data
             // (`Trusted.MirSemantics.isOwnedDataTyV2`); an inline back edge

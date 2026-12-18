@@ -248,6 +248,9 @@ private theorem refPtrBody_shared_of_mut
     (h : refPtrBody m .mut pointee p = .ok ()) :
     refPtrBody m .shared pointee p = .ok () := by
   unfold refPtrBody at h; unfold refPtrBody
+  have hMutF : (isSharedRefStructOrEnumTy pointee && Mutability.beq .mut .shared) = false := by
+    simp [Mutability.beq]
+  rw [ite_bool_false hMutF] at h
   let ⟨hSup, h0⟩ := ite_err_eq_ok h
   rw [ite_bool_false hSup]
   cases hLay : layoutOfTyV2 pointee with
@@ -380,6 +383,9 @@ theorem refValid_shared_of_mut {m : MemoryState} {pointee : MirTy} {v : Val}
         | false =>
           rw [refValidInMem_slice_nonint_eq m .mut elem p len hInt] at h
           rw [refValidInMem_slice_nonint_eq m .shared elem p len hInt]
+          have hMutF : (isSharedRefStructOrEnumTy elem && Mutability.beq .mut .shared) = false := by
+            simp [Mutability.beq]
+          rw [ite_bool_false hMutF] at h
           let ⟨hSz, h1⟩ := ite_err_eq_ok h
           rw [ite_bool_false hSz]
           cases hLay : layoutOfTyV2 elem with
@@ -561,14 +567,31 @@ theorem refsStayInCallerMem_of_refValid {cm : CallerMemory}
               | false =>
                 rw [refValidInMem_ptr_eq _ reqMut pt ⟨some aid, pOff, pW⟩ hRS hFmt] at h
                 unfold refPtrBody entryMemoryWithCaller at h
-                let ⟨_, h0⟩ := ite_err_eq_ok h
-                cases hLay : layoutOfTyV2 pt with
-                | none => rw [hLay] at h0; dsimp only at h0; cases h0
-                | some lay =>
-                  rw [hLay] at h0; dsimp only at h0
-                  cases hF : findAllocation aid cm.allocations with
-                  | none => rw [hF] at h0; dsimp only at h0; cases h0
-                  | some a => exact ⟨a, rfl⟩
+                split at h
+                · split at h
+                  · rename_i hSh
+                    have hSh1 : isSharedRefStructOrEnumTy pt = true := (Bool.and_eq_true _ _ |>.mp hSh).1
+                    cases pt with
+                    | str | slice _ => cases hSh1
+                    | _ =>
+                      unfold sharedRefValValidInMem at h
+                      rw [ite_bool_true hSh1] at h
+                      cases hLay : layoutOfTyV2 _ with
+                      | none => rw [hLay] at h; cases h
+                      | some lay =>
+                        rw [hLay] at h; dsimp only at h
+                        cases hF : findAllocation aid cm.allocations with
+                        | none => rw [hF] at h; cases h
+                        | some a => exact ⟨a, rfl⟩
+                  · cases h
+                · rename_i _
+                  cases hLay : layoutOfTyV2 pt with
+                  | none => rw [hLay] at h; dsimp only at h; cases h
+                  | some lay =>
+                    rw [hLay] at h; dsimp only at h
+                    cases hF : findAllocation aid cm.allocations with
+                    | none => rw [hF] at h; dsimp only at h; cases h
+                    | some a => exact ⟨a, rfl⟩
             | true =>
               cases eq_ref_or_str_of_isRefOrStrTy hRS with
               | inl hStr => subst hStr; unfold refValidInMem at h; cases h
@@ -669,24 +692,42 @@ theorem refsStayInCallerMem_of_refValid {cm : CallerMemory}
               | false =>
                 rw [refValidInMem_slice_nonint_eq _ reqMut elem
                   ⟨some aid, pOff, pW⟩ len hInt] at h
-                let ⟨_, h1⟩ := ite_err_eq_ok h
-                cases hLay : layoutOfTyV2 elem with
-                | none => rw [hLay] at h1; cases h1
-                | some lay =>
-                  rw [hLay] at h1; dsimp only at h1
-                  unfold sliceNonIntBody at h1
-                  let ⟨_, h1b⟩ := ite_err_eq_ok h1
-                  cases hRes : sliceRefRawCheck (entryMemoryWithCaller cm)
-                      (Mutability.beq reqMut .mut) lay.size lay.alignLog2
-                      ⟨some aid, pOff, pW⟩ len with
-                  | error k => rw [hRes] at h1b; cases h1b
-                  | ok _ =>
-                    unfold sliceRefRawCheck entryMemoryWithCaller at hRes
-                    let ⟨_, h2⟩ := ite_err_eq_ok hRes
-                    dsimp only at h2
-                    cases hF : findAllocation aid cm.allocations with
-                    | none => rw [hF] at h2; dsimp only at h2; cases h2
-                    | some a => exact ⟨a, rfl⟩
+                split at h
+                · split at h
+                  · unfold sharedRefValValidInMem at h
+                    cases hLay : layoutOfTyV2 elem with
+                    | none => rw [hLay] at h; cases h
+                    | some lay =>
+                      rw [hLay] at h; dsimp only at h
+                      cases hRes : sliceRefRawCheck (entryMemoryWithCaller cm)
+                          false lay.size lay.alignLog2
+                          ⟨some aid, pOff, pW⟩ len with
+                      | error k => rw [hRes] at h; cases h
+                      | ok _ =>
+                        unfold sliceRefRawCheck entryMemoryWithCaller at hRes
+                        let ⟨_, h2⟩ := ite_err_eq_ok hRes
+                        dsimp only at h2
+                        cases hF : findAllocation aid cm.allocations with
+                        | none => rw [hF] at h2; dsimp only at h2; cases h2
+                        | some a => exact ⟨a, rfl⟩
+                  · cases h
+                · cases hLay : layoutOfTyV2 elem with
+                  | none => rw [hLay] at h; cases h
+                  | some lay =>
+                    rw [hLay] at h; dsimp only at h
+                    unfold sliceNonIntBody at h
+                    let ⟨_, h1b⟩ := ite_err_eq_ok h
+                    cases hRes : sliceRefRawCheck (entryMemoryWithCaller cm)
+                        (Mutability.beq reqMut .mut) lay.size lay.alignLog2
+                        ⟨some aid, pOff, pW⟩ len with
+                    | error k => rw [hRes] at h1b; cases h1b
+                    | ok _ =>
+                      unfold sliceRefRawCheck entryMemoryWithCaller at hRes
+                      let ⟨_, h2⟩ := ite_err_eq_ok hRes
+                      dsimp only at h2
+                      cases hF : findAllocation aid cm.allocations with
+                      | none => rw [hF] at h2; dsimp only at h2; cases h2
+                      | some a => exact ⟨a, rfl⟩
             | false =>
               cases pt with
               | str =>

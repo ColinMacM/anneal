@@ -849,11 +849,22 @@ mutual
   a non-recursive struct whose fields all satisfy `isRefEnumFieldTyV2`, or
   owned data that owns no heap buffer. -/
   noncomputable def isRefEnumFieldTyV2 : MirTy → Bool
-    | .ref .shared (.slice elemTy) => isSizedNoRefV2Ty elemTy || isOwnedDataTyV2 elemTy
+    | .ref .shared (.slice elemTy) =>
+      isSizedNoRefV2Ty elemTy || isOwnedDataTyV2 elemTy ||
+        match elemTy with
+        | .struct_ _ fs => isRefEnumFieldsV2 fs
+        | .adtEnum _ vs => isRefEnumVariantsV2 vs
+        | _ => false
     | .ref .shared .str => true
-    | .ref .shared pt => isNestedRefInnerPointeeV2 pt
+    | .ref .shared pt =>
+      isNestedRefInnerPointeeV2 pt ||
+        match pt with
+        | .struct_ _ fs => isRefEnumFieldsV2 fs
+        | .adtEnum _ vs => isRefEnumVariantsV2 vs
+        | _ => false
     | .struct_ _ fs => isRefEnumFieldsV2 fs
     | .adtEnum _ vs => isRefEnumVariantsV2 vs
+    | .array elem _ => isRefEnumFieldTyV2 elem
     | ty => isOwnedDataTyV2 ty && !tyHasHeapHandleV2 ty
 
   /-- Every variant in `vs` is a payload struct whose fields all satisfy
@@ -899,6 +910,15 @@ element, an array element, a struct field, an `Option` payload, or a pointee,
 so every reference in it is visible to the 1-level reference checks
 (`refsValidInMem`, `refAccessSpans`, `refAllocIds`, `ptrOrRefAllocIds`). -/
 noncomputable def isRefEnumTyV2 : MirTy → Bool
+  | .adtEnum _ vs => isRefEnumVariantsV2 vs && variantsHaveRefFieldV2 vs
+  | _ => false
+
+/-- Return `true` when `ty` is a non-recursive struct or payload enum whose
+only references are read-only `.shared` references (no `.mut` refs, no raw
+pointers, no `UnsafeCell`, no heap handles) and that carries at least one
+`.shared` reference. -/
+noncomputable def isSharedRefStructOrEnumTy : MirTy → Bool
+  | .struct_ _ fs => isRefEnumFieldsV2 fs && fieldsHaveRefV2 fs
   | .adtEnum _ vs => isRefEnumVariantsV2 vs && variantsHaveRefFieldV2 vs
   | _ => false
 
@@ -1041,7 +1061,9 @@ mutual
     | .vec elem => isOwnedDataTyV2 elem
     | .box (.slice elem) => isOwnedDataTyV2 elem
     | .box pt => isOwnedDataTyV2 pt
-    | .ref _ (.slice elem) => isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem
+    | .ref m (.slice elem) =>
+      isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem ||
+        (isSharedRefStructOrEnumTy elem && Mutability.beq m .shared)
     | .rawPtr _ (.slice elem) => isSupportedV2PointeeTy elem
     | .ref _ .str => true
     | .ref _ (.dynTrait _) => true
@@ -1061,7 +1083,9 @@ mutual
       isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem
     | .ref .shared (.ref _ .str) => true
     | .ref .shared (.ref _ pt) => isNestedRefInnerPointeeV2 pt
-    | .ref _ pt => isSupportedV2PointeeTy pt || isOwnedDataTyV2 pt
+    | .ref m pt =>
+      isSupportedV2PointeeTy pt || isOwnedDataTyV2 pt ||
+        (isSharedRefStructOrEnumTy pt && Mutability.beq m .shared)
     -- A raw `*const str` / `*mut str` is a wide `(ptr, byte_len)` pointer
     -- with no validity invariant on its target: unlike `&str` / `&mut str`,
     -- neither dereferenceability nor initialization is required, so both
@@ -1072,7 +1096,8 @@ mutual
     | .range (.int .isize false) => true
     | .option inner =>
       isSupportedV2LocalTy inner && isOptionPayloadSupportedV2 inner ||
-        isOwnedDataTyV2 (.option inner)
+        isOwnedDataTyV2 (.option inner) ||
+        isSharedRefStructOrEnumTy inner
     | .struct_ l fs =>
       isOwnedDataTyV2 (.struct_ l fs) || isPtrOrRefStructTyV2 (.struct_ l fs)
     | .union_ l fs => isSupportedV2DataTy (.union_ l fs)

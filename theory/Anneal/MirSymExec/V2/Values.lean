@@ -283,7 +283,10 @@ private noncomputable def sliceNonIntBody (m : MemoryState) (isMut : Bool)
 private noncomputable def refPtrBody (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (p : PtrVal) : Except FaultKind Unit :=
   if !isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee then
-    .error .unsupported
+    if isSharedRefStructOrEnumTy pointee && Mutability.beq reqMut .shared then
+      sharedRefValValidInMem m (m.allocations.length + 4) (.ref .shared pointee) (.ptr p)
+    else
+      .error .unsupported
   else
     match layoutOfTyV2 pointee with
     | none => .error .unsupported
@@ -375,7 +378,10 @@ private theorem refValidInMem_slice_nonint_eq (m : MemoryState)
     (hNotInt : isIntMirTy elem = false) :
     refValidInMem m reqMut (.slice elem) (.slicePtr p len) =
       if !isSizedNoRefV2Ty elem && !isOwnedDataTyV2 elem then
-        .error .unsupported
+        if isSharedRefStructOrEnumTy elem && Mutability.beq reqMut .shared then
+          sharedRefValValidInMem m (m.allocations.length + 4) (.ref .shared (.slice elem)) (.slicePtr p len)
+        else
+          .error .unsupported
       else match layoutOfTyV2 elem with
         | none => .error .unsupported
         | some lay =>
@@ -652,14 +658,30 @@ private theorem refsStay_of_refValid_callerScope {cm : CallerMemory}
               | false =>
                 rw [refValidInMem_ptr_eq mem reqMut pt ⟨some aid, pOff, pW⟩ hRS hFmt] at hOk
                 unfold refPtrBody at hOk
-                let ⟨_, h0⟩ := ite_err_eq_ok hOk
-                cases hLay : layoutOfTyV2 pt with
-                | none => rw [hLay] at h0; dsimp only at h0; cases h0
-                | some lay =>
-                  rw [hLay] at h0; dsimp only at h0
-                  cases hF : findAllocation aid mem.allocations with
-                  | none => rw [hF] at h0; dsimp only at h0; cases h0
-                  | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
+                split at hOk
+                · split at hOk
+                  · rename_i hSh
+                    have hSh1 : isSharedRefStructOrEnumTy pt = true := (Bool.and_eq_true _ _ |>.mp hSh).1
+                    cases pt with
+                    | str | slice _ => cases hSh1
+                    | _ =>
+                      unfold sharedRefValValidInMem at hOk
+                      rw [ite_bool_true hSh1] at hOk
+                      cases hLay : layoutOfTyV2 _ with
+                      | none => rw [hLay] at hOk; cases hOk
+                      | some lay =>
+                        rw [hLay] at hOk; dsimp only at hOk
+                        cases hF : findAllocation aid mem.allocations with
+                        | none => rw [hF] at hOk; cases hOk
+                        | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
+                  · cases hOk
+                · cases hLay : layoutOfTyV2 pt with
+                  | none => rw [hLay] at hOk; dsimp only at hOk; cases hOk
+                  | some lay =>
+                    rw [hLay] at hOk; dsimp only at hOk
+                    cases hF : findAllocation aid mem.allocations with
+                    | none => rw [hF] at hOk; dsimp only at hOk; cases hOk
+                    | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
             | true =>
               cases eq_ref_or_str_of_isRefOrStrTy hRS with
               | inl hStr => subst hStr; unfold refValidInMem at hOk; cases hOk
@@ -759,24 +781,42 @@ private theorem refsStay_of_refValid_callerScope {cm : CallerMemory}
               | false =>
                 rw [refValidInMem_slice_nonint_eq mem reqMut elem
                   ⟨some aid, pOff, pW⟩ len hInt] at hOk
-                let ⟨_, h1⟩ := ite_err_eq_ok hOk
-                cases hLay : layoutOfTyV2 elem with
-                | none => rw [hLay] at h1; cases h1
-                | some lay =>
-                  rw [hLay] at h1; dsimp only at h1
-                  unfold sliceNonIntBody at h1
-                  let ⟨_, h1b⟩ := ite_err_eq_ok h1
-                  cases hRes : sliceRefRawCheck mem
-                      (Mutability.beq reqMut .mut) lay.size lay.alignLog2
-                      ⟨some aid, pOff, pW⟩ len with
-                  | error k => rw [hRes] at h1b; cases h1b
-                  | ok _ =>
-                    unfold sliceRefRawCheck at hRes
-                    let ⟨_, h2⟩ := ite_err_eq_ok hRes
-                    dsimp only at h2
-                    cases hF : findAllocation aid mem.allocations with
-                    | none => rw [hF] at h2; dsimp only at h2; cases h2
-                    | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
+                split at hOk
+                · split at hOk
+                  · unfold sharedRefValValidInMem at hOk
+                    cases hLay : layoutOfTyV2 elem with
+                    | none => rw [hLay] at hOk; cases hOk
+                    | some lay =>
+                      rw [hLay] at hOk; dsimp only at hOk
+                      cases hRes : sliceRefRawCheck mem
+                          false lay.size lay.alignLog2
+                          ⟨some aid, pOff, pW⟩ len with
+                      | error k => rw [hRes] at hOk; cases hOk
+                      | ok _ =>
+                        unfold sliceRefRawCheck at hRes
+                        let ⟨_, h2⟩ := ite_err_eq_ok hRes
+                        dsimp only at h2
+                        cases hF : findAllocation aid mem.allocations with
+                        | none => rw [hF] at h2; dsimp only at h2; cases h2
+                        | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
+                  · cases hOk
+                · cases hLay : layoutOfTyV2 elem with
+                  | none => rw [hLay] at hOk; cases hOk
+                  | some lay =>
+                    rw [hLay] at hOk; dsimp only at hOk
+                    unfold sliceNonIntBody at hOk
+                    let ⟨_, h1b⟩ := ite_err_eq_ok hOk
+                    cases hRes : sliceRefRawCheck mem
+                        (Mutability.beq reqMut .mut) lay.size lay.alignLog2
+                        ⟨some aid, pOff, pW⟩ len with
+                    | error k => rw [hRes] at h1b; cases h1b
+                    | ok _ =>
+                      unfold sliceRefRawCheck at hRes
+                      let ⟨_, h2⟩ := ite_err_eq_ok hRes
+                      dsimp only at h2
+                      cases hF : findAllocation aid mem.allocations with
+                      | none => rw [hF] at h2; dsimp only at h2; cases h2
+                      | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
             | false =>
               cases pt with
               | str =>

@@ -2235,10 +2235,14 @@ impl Body {
                     // returns shared integer slices; a `&mut [Int]` receiver
                     // reaches the call through a shared reborrow.
                     match (op, arg_tys.as_slice()) {
-                        (CoreCallOp::SliceLen, [Ty::Ref { pointee, .. }])
+                        (CoreCallOp::SliceLen, [Ty::Ref { mutability, pointee }])
                             if matches!(
                                 &**pointee,
-                                Ty::Slice { elem: e } if e.is_sized_no_ref() || e.is_owned_data()
+                                Ty::Slice { elem: e }
+                                    if e.is_sized_no_ref()
+                                        || e.is_owned_data()
+                                        || (*mutability == Mutability::Shared
+                                            && e.is_shared_ref_struct_or_enum())
                             ) && dst_ty == usize_ty => {}
                         (CoreCallOp::SliceLen, [Ty::RawPtr { pointee, .. }])
                             if matches!(

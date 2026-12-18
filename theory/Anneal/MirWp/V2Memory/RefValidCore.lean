@@ -318,7 +318,10 @@ theorem eq_shared_str_ref_of_isSharedStrRef {rm : Mutability}
 @[expose] noncomputable def refPtrBody (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (p : PtrVal) : Except FaultKind Unit :=
   if !isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee then
-    .error .unsupported
+    if isSharedRefStructOrEnumTy pointee && Mutability.beq reqMut .shared then
+      sharedRefValValidInMem m (m.allocations.length + 4) (.ref .shared pointee) (.ptr p)
+    else
+      .error .unsupported
   else
     match layoutOfTyV2 pointee with
     | none => .error .unsupported
@@ -410,7 +413,10 @@ theorem refValidInMem_slice_nonint_eq (m : MemoryState)
     (hNotInt : v2IsIntMirTy elem = false) :
     refValidInMem m reqMut (.slice elem) (.slicePtr p len) =
       if !isSizedNoRefV2Ty elem && !isOwnedDataTyV2 elem then
-        .error .unsupported
+        if isSharedRefStructOrEnumTy elem && Mutability.beq reqMut .shared then
+          sharedRefValValidInMem m (m.allocations.length + 4) (.ref .shared (.slice elem)) (.slicePtr p len)
+        else
+          .error .unsupported
       else match layoutOfTyV2 elem with
         | none => .error .unsupported
         | some lay =>
