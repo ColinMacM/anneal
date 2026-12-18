@@ -43,8 +43,9 @@ use super::{
         FamilySkelTerm, FamilySkelUnOp, FamilySkelVal,
     },
     ir::{
-        CalleeSlotKind, ConstParamKind, FamilyArrayLen, FamilyBlock, FamilyBody, FamilyConst,
-        FamilyConstVal, FamilyCoreCallOp, FamilyEnumLayoutVal, FamilyGenArgs, FamilyGenericArg,
+        CalleeSlotKind, ConstParamKind, FamilyArrayLen, FamilyBlock, FamilyBody, FamilyCallVia,
+        FamilyConst, FamilyConstVal, FamilyCoreCallOp, FamilyEnumLayoutVal, FamilyGenArgs,
+        FamilyGenericArg,
         FamilyOperand, FamilyPlace, FamilyPlaceElem, FamilyRvalue, FamilyStatement,
         FamilyStructLayoutVal, FamilyTerminator, FamilyTy, StructReprKind,
     },
@@ -589,6 +590,13 @@ pub fn try_emit_lean_family(out: &mut String, slug: &str, body: &FamilyBody) -> 
                       Trusted.MirSemantics.getElem? p.bodies {id_expr} = \
                         some (bodyOf_{safe_callee_slug} calleeArgs) ∧ \
                       Trusted.MirSemantics.bodyCallAdmittedV2 (bodyOf_{safe_callee_slug} calleeArgs) = true)"
+                ));
+            }
+            CalleeSlotKind::TraitMethod { param_tys, ret_ty, .. } => {
+                let params_expr = try_balanced_list(param_tys, render_family_ty)?;
+                let ret_expr = render_family_ty(ret_ty)?;
+                conjuncts.push(format!(
+                    "Anneal.Generics.TraitCalleeLinkedV2 p {id_expr} {params_expr} {ret_expr}"
                 ));
             }
         }
@@ -1421,9 +1429,56 @@ fn render_core_call_op(op: &FamilyCoreCallOp) -> Result<String, String> {
             render_family_ty(elem)?,
             render_array_len(*len)
         ),
+        FamilyCoreCallOp::StructuralArrayEq { elem, len } => format!(
+            "(Trusted.MirAst.CoreCallOp.structuralArrayEq {} {})",
+            render_family_ty(elem)?,
+            render_array_len(*len)
+        ),
         FamilyCoreCallOp::ScalarClone { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.scalarClone {})", render_family_ty(ty)?)
         }
+        FamilyCoreCallOp::OptionOkOr { ok, err } => format!(
+            "(Trusted.MirAst.CoreCallOp.optionOkOr {} {})",
+            render_family_ty(ok)?,
+            render_family_ty(err)?
+        ),
+        FamilyCoreCallOp::NumCheckedAdd(ity) => format!(
+            "(Trusted.MirAst.CoreCallOp.numCheckedAdd Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(ity.width)?,
+            bool_lit(ity.signed)
+        ),
+        FamilyCoreCallOp::NumCheckedSub(ity) => format!(
+            "(Trusted.MirAst.CoreCallOp.numCheckedSub Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(ity.width)?,
+            bool_lit(ity.signed)
+        ),
+        FamilyCoreCallOp::NumCheckedMul(ity) => format!(
+            "(Trusted.MirAst.CoreCallOp.numCheckedMul Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(ity.width)?,
+            bool_lit(ity.signed)
+        ),
+        FamilyCoreCallOp::IntFromInt { src, dst } => format!(
+            "(Trusted.MirAst.CoreCallOp.intFromInt Trusted.MirAst.IntWidth.{} {} Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(src.width)?,
+            bool_lit(src.signed),
+            int_width_name(dst.width)?,
+            bool_lit(dst.signed)
+        ),
+        FamilyCoreCallOp::IntFromBool { dst } => format!(
+            "(Trusted.MirAst.CoreCallOp.intFromBool Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(dst.width)?,
+            bool_lit(dst.signed)
+        ),
+        FamilyCoreCallOp::CmpMin(ity) => format!(
+            "(Trusted.MirAst.CoreCallOp.cmpMin Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(ity.width)?,
+            bool_lit(ity.signed)
+        ),
+        FamilyCoreCallOp::CmpMax(ity) => format!(
+            "(Trusted.MirAst.CoreCallOp.cmpMax Trusted.MirAst.IntWidth.{} {})",
+            int_width_name(ity.width)?,
+            bool_lit(ity.signed)
+        ),
     })
 }
 
@@ -1717,12 +1772,53 @@ fn render_terminator(term: &FamilyTerminator) -> Result<String, String> {
             render_opt_u32(*target),
             render_unwind(*unwind)?
         ),
+        FamilyTerminator::CallNe { callee_slot, args, dst, target, unwind } => format!(
+            "(Trusted.MirAst.TerminatorKind.callNe (a.callees[{callee_slot}]?.getD (0 : Trusted.MirAst.DefId)) {} (Trusted.MirAst.Place.mk {dst} []) {} {})",
+            try_balanced_list(args, render_operand)?,
+            render_opt_u32(*target),
+            render_unwind(*unwind)?
+        ),
+        FamilyTerminator::CallVia { via, callee_slot, args, dst, target, unwind } => {
+            let via_expr = match via {
+                FamilyCallVia::RefPartialEq { negate } => {
+                    format!("(Trusted.MirAst.CallVia.refPartialEq {})", bool_lit(*negate))
+                }
+                FamilyCallVia::BoxClone { pointee } => {
+                    format!("(Trusted.MirAst.CallVia.boxClone {})", render_family_ty(pointee)?)
+                }
+                FamilyCallVia::PartialOrd { greater, or_equal } => format!(
+                    "(Trusted.MirAst.CallVia.partialOrd {} {})",
+                    bool_lit(*greater),
+                    bool_lit(*or_equal)
+                ),
+                FamilyCallVia::OptionClone { opt_ty, inner } => format!(
+                    "(Trusted.MirAst.CallVia.optionClone {} {})",
+                    render_family_ty(opt_ty)?,
+                    render_family_ty(inner)?
+                ),
+                FamilyCallVia::OptionPartialEq { opt_ty, inner, negate } => format!(
+                    "(Trusted.MirAst.CallVia.optionPartialEq {} {} {})",
+                    render_family_ty(opt_ty)?,
+                    render_family_ty(inner)?,
+                    bool_lit(*negate)
+                ),
+            };
+            format!(
+                "(Trusted.MirAst.TerminatorKind.callVia {via_expr} (a.callees[{callee_slot}]?.getD (0 : Trusted.MirAst.DefId)) {} (Trusted.MirAst.Place.mk {dst} []) {} {})",
+                try_balanced_list(args, render_operand)?,
+                render_opt_u32(*target),
+                render_unwind(*unwind)?
+            )
+        }
         FamilyTerminator::Drop { place, target, unwind } => format!(
             "(Trusted.MirAst.TerminatorKind.drop {} {target} {})",
             render_place(place)?,
             render_unwind(*unwind)?
         ),
         FamilyTerminator::Ret => "Trusted.MirAst.TerminatorKind.return_".to_owned(),
+        FamilyTerminator::UnwindResume => {
+            "Trusted.MirAst.TerminatorKind.unwindResume".to_owned()
+        }
         FamilyTerminator::Unreachable => "Trusted.MirAst.TerminatorKind.unreachable".to_owned(),
         FamilyTerminator::Unsupported => "Trusted.MirAst.TerminatorKind.unsupported".to_owned(),
     })
@@ -1730,9 +1826,10 @@ fn render_terminator(term: &FamilyTerminator) -> Result<String, String> {
 
 fn render_block(blk: &FamilyBlock) -> Result<String, String> {
     Ok(format!(
-        "{{ statements := {}, terminator := {}, cleanup := false }}",
+        "{{ statements := {}, terminator := {}, cleanup := {} }}",
         try_balanced_list(&blk.statements, render_statement)?,
-        render_terminator(&blk.terminator)?
+        render_terminator(&blk.terminator)?,
+        bool_lit(blk.cleanup)
     ))
 }
 
@@ -1740,11 +1837,14 @@ fn render_abi(abi: AbiKind) -> &'static str {
     abi.lean_expr()
 }
 
-fn render_unwind(u: UnwindAction) -> Result<&'static str, String> {
+fn render_unwind(u: UnwindAction) -> Result<String, String> {
     Ok(match u {
-        UnwindAction::Continue => "Trusted.MirAst.UnwindAction.continue_",
-        UnwindAction::Unreachable => "Trusted.MirAst.UnwindAction.unreachable",
-        UnwindAction::Terminate { .. } => "Trusted.MirAst.UnwindAction.terminate",
+        UnwindAction::Continue => "Trusted.MirAst.UnwindAction.continue_".to_owned(),
+        UnwindAction::Unreachable => "Trusted.MirAst.UnwindAction.unreachable".to_owned(),
+        UnwindAction::Terminate { .. } => "Trusted.MirAst.UnwindAction.terminate".to_owned(),
+        UnwindAction::Cleanup { block } => {
+            format!("(Trusted.MirAst.UnwindAction.cleanup {block})")
+        }
         #[allow(unreachable_patterns)]
         other => {
             return Err(format!("unsupported UnwindAction `{other:?}` in family Lean emission"));
@@ -2092,7 +2192,7 @@ mod tests {
             is_unsafe: false,
             abi: AbiKind::Rust,
             local_tys: vec![FamilyTy::Concrete(Ty::Unit)],
-            blocks: vec![FamilyBlock { statements: Vec::new(), terminator: FamilyTerminator::Ret }],
+            blocks: vec![FamilyBlock { statements: Vec::new(), terminator: FamilyTerminator::Ret, cleanup: false }],
             hypotheses: HypSpec::default(),
         };
         let mut out = String::new();
@@ -2184,6 +2284,7 @@ mod tests {
                     target: Some(1),
                     unwind: UnwindAction::Continue,
                 },
+                cleanup: false,
             }],
             hypotheses: HypSpec::default(),
         };
@@ -2306,7 +2407,7 @@ mod tests {
             is_unsafe: false,
             abi: AbiKind::Rust,
             local_tys: vec![FamilyTy::Concrete(Ty::Unit)],
-            blocks: vec![FamilyBlock { statements: Vec::new(), terminator: FamilyTerminator::Ret }],
+            blocks: vec![FamilyBlock { statements: Vec::new(), terminator: FamilyTerminator::Ret, cleanup: false }],
             hypotheses: HypSpec {
                 const_assertions: vec![ConstAssertionHyp {
                     def_path: "const_assert_sample::{constant#0}".to_owned(),

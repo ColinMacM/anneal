@@ -962,7 +962,7 @@ pub(in crate::extract) fn verify_sysroot_ref_forwarding_partial_eq_mir<'tcx>(
 /// `instance_mir` is exactly a call of `expected_trait_method` with
 /// `copy (*_1)` and `copy (*_2)` into `_0`, followed by `return`, and return
 /// the forwarded call's generic arguments instantiated with `impl_args`.
-pub(in crate::extract) fn verify_sysroot_ref_forwarding_shape<'tcx>(
+pub(crate) fn verify_sysroot_ref_forwarding_shape<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     impl_method_did: DefId,

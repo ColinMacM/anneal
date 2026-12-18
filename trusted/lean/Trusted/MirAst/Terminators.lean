@@ -457,6 +457,7 @@ inductive CoreCallOp where
   | intToNeBytes (width : IntWidth) (signed : Bool)
   | intFromNeBytes (width : IntWidth) (signed : Bool)
   | arrayEq (elem : MirTy) (len : Nat)
+  | structuralArrayEq (elem : MirTy) (len : Nat)
   | panicAbort
   | vecNew (elem : MirTy)
   | vecWithCapacity (elem : MirTy)
@@ -602,6 +603,8 @@ inductive CallVia where
   | refPartialEq (negate : Bool)
   | boxClone (pointee : MirTy)
   | partialOrd (greater : Bool) (orEqual : Bool)
+  | optionClone (optTy : MirTy) (inner : MirTy)
+  | optionPartialEq (optTy : MirTy) (inner : MirTy) (negate : Bool)
 
 /-- Call-site calling-convention ABI tag on `TerminatorKind.callIndirect`,
 mirroring `Trusted.MirAst.AbiKind` (`Trusted.MirAst.Body`) so

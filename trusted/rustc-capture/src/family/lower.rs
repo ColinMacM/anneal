@@ -43,10 +43,13 @@ use rustc_ast::Mutability as AstMutability;
 use rustc_hir::def::DefKind;
 use rustc_middle::{
     middle::codegen_fn_attrs::CodegenFnAttrFlags,
-    mir,
+    mir::{self, visit::Visitor as MirVisitor},
     ty::{self, TyCtxt, TypeVisitableExt, TypingEnv},
 };
-use rustc_span::def_id::{DefId, LocalDefId};
+use rustc_span::{
+    Span,
+    def_id::{DefId, LocalDefId},
+};
 use rustc_target::spec::PanicStrategy;
 
 use super::{
@@ -57,7 +60,8 @@ use super::{
     },
     ir::{
         CalleeSlot, CalleeSlotKind, ConstParamKind, ConstParamSlot, EnumLayoutSlot, FamilyArrayLen,
-        FamilyBlock, FamilyBody, FamilyConst, FamilyConstVal, FamilyCoreCallOp, FamilyEnumKind,
+        FamilyBlock, FamilyBody, FamilyCallVia, FamilyConst, FamilyConstVal, FamilyCoreCallOp,
+        FamilyEnumKind,
         FamilyEnumLayoutVal, FamilyGenArgs, FamilyGenericArg, FamilyOperand, FamilyPlace,
         FamilyPlaceElem, FamilyRvalue, FamilySchema, FamilyStatement, FamilyStructLayoutVal,
         FamilyTerminator, FamilyTy, LayoutSlot, LayoutSlotTarget, StructReprKind, TyParamSlot,
@@ -67,8 +71,9 @@ use crate::{
     capture::{finalize_session_ctfe_audit, verify_session_crate_admission},
     ctfe,
     extract::{
-        compute_panic_format_erasure, mentions_core_atomic, ty as extract_any_closed_ty,
-        ty_nested as extract_any_closed_nested_ty, validate_dead_cleanup_blocks,
+        UnwindMode, compute_panic_format_erasure, mentions_core_atomic,
+        ty as extract_any_closed_ty, ty_nested as extract_any_closed_nested_ty,
+        validate_dead_cleanup_blocks, validate_unwind_cleanup_blocks,
     },
     ir::{self, ConstLit, IntTy, IntWidth, StructTy},
     mir_shared::{
@@ -118,11 +123,17 @@ fn refuse_atomic<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<(), String>
 enum CalleeDedupeKey {
     Closed(String),
     OpenFamily { def_id: u32, callee_args: Vec<FamilyGenericArg> },
+    TraitMethod {
+        method_def_path: String,
+        is_local_trait: bool,
+        method_args: Vec<FamilyGenericArg>,
+    },
 }
 
 pub(super) struct LoweringCtx<'tcx> {
     pub(super) tcx: TyCtxt<'tcx>,
     pub(super) typing_env: TypingEnv<'tcx>,
+    def_id: DefId,
     def_path: String,
     tys: Vec<TyParamSlot>,
     consts: Vec<ConstParamSlot>,
@@ -135,6 +146,7 @@ pub(super) struct LoweringCtx<'tcx> {
     callees: Vec<CalleeSlot>,
     callee_dedupe: Vec<(CalleeDedupeKey, usize)>,
     callee_identity_owner: BTreeMap<String, LocalDefId>,
+    called_traits: std::collections::HashSet<DefId>,
     closed_local_callees: Vec<LocalDefId>,
     closed_instance_callees: Vec<ty::Instance<'tcx>>,
     dropped_tys: Vec<FamilyTy>,
@@ -151,7 +163,8 @@ pub(super) struct LoweringCtx<'tcx> {
     address_of_base_tys: Vec<FamilyTy>,
     lowered_unit_consts: Vec<(DefId, ty::GenericArgsRef<'tcx>)>,
     visiting_adt_tys: Vec<ty::Ty<'tcx>>,
-    erased_cleanup_blocks: Option<Vec<bool>>,
+    cleanup_blocks: Option<Vec<bool>>,
+    elide_dead_cleanup_blocks: bool,
 }
 
 impl<'tcx> LoweringCtx<'tcx> {
@@ -220,6 +233,7 @@ impl<'tcx> LoweringCtx<'tcx> {
         Ok(Self {
             tcx,
             typing_env,
+            def_id,
             def_path,
             tys,
             consts,
@@ -232,6 +246,7 @@ impl<'tcx> LoweringCtx<'tcx> {
             callees: Vec::new(),
             callee_dedupe: Vec::new(),
             callee_identity_owner: BTreeMap::new(),
+            called_traits: std::collections::HashSet::new(),
             closed_local_callees: Vec::new(),
             closed_instance_callees: Vec::new(),
             dropped_tys: Vec::new(),
@@ -248,14 +263,95 @@ impl<'tcx> LoweringCtx<'tcx> {
             address_of_base_tys: Vec::new(),
             lowered_unit_consts: Vec::new(),
             visiting_adt_tys: Vec::new(),
-            erased_cleanup_blocks: None,
+            cleanup_blocks: None,
+            elide_dead_cleanup_blocks: false,
         })
+    }
+
+    fn unwind_mode(&self) -> UnwindMode<'_> {
+        match (self.elide_dead_cleanup_blocks, self.cleanup_blocks.as_deref()) {
+            (true, Some(blocks)) => UnwindMode::EraseDeadCleanup(blocks),
+            (false, Some(blocks)) => UnwindMode::LiveCleanup(blocks),
+            _ => UnwindMode::RefuseCleanup,
+        }
     }
 
     pub(super) fn normalize_ty(&self, t: ty::Ty<'tcx>) -> Result<ty::Ty<'tcx>, String> {
         self.tcx
             .try_normalize_erasing_regions(self.typing_env, ty::Unnormalized::new(t))
             .map_err(|_| format!("unnormalizable generic type `{t:?}` in `{}`", self.def_path))
+    }
+
+    pub(super) fn ensure_reconstructible_ty(&self, fty: &FamilyTy) -> Result<(), String> {
+        ensure_reconstructible_family_ty(self.tcx, &self.layouts, &self.enum_layouts, fty)
+    }
+
+    fn try_eval_param_independent_promoted(
+        &self,
+        constant: mir::Const<'tcx>,
+        span: Span,
+    ) -> Result<Option<(ty::Ty<'tcx>, mir::ConstValue)>, String> {
+        let mir::Const::Unevaluated(uv, raw_cty) = constant else {
+            return Ok(None);
+        };
+        let Some(promoted) = uv.promoted else {
+            return Ok(None);
+        };
+        let Ok(norm_ty) = self.normalize_ty(raw_cty) else {
+            return Ok(None);
+        };
+        if norm_ty.has_non_region_param()
+            || norm_ty.has_non_region_infer()
+            || norm_ty.references_error()
+            || norm_ty.has_escaping_bound_vars()
+        {
+            return Ok(None);
+        }
+        if !uv.def.is_local() && !self.tcx.is_mir_available(uv.def) {
+            return Ok(None);
+        }
+        let promoteds = self.tcx.promoted_mir(uv.def);
+        if promoteds.get(promoted).is_none() {
+            return Ok(None);
+        }
+        let mut checker = PromotedParamIndependenceChecker {
+            tcx: self.tcx,
+            typing_env: TypingEnv::non_body_analysis(self.tcx, uv.def),
+            owner_def: uv.def,
+            erased_owner_identity_args: self
+                .tcx
+                .erase_and_anonymize_regions(ty::GenericArgs::identity_for_item(self.tcx, uv.def)),
+            seen_promoteds: BTreeSet::from([promoted]),
+            pending_promoteds: vec![promoted],
+            failed: false,
+        };
+        while let Some(p) = checker.pending_promoteds.pop() {
+            let Some(pbody) = promoteds.get(p) else {
+                return Ok(None);
+            };
+            if pbody.tainted_by_errors.is_some() || pbody.coroutine.is_some() {
+                return Ok(None);
+            }
+            let Some(req_consts) = pbody.required_consts.as_deref() else {
+                return Ok(None);
+            };
+            for decl in pbody.local_decls.iter() {
+                checker.check_ty(decl.ty);
+            }
+            for (bb, data) in pbody.basic_blocks.iter_enumerated() {
+                checker.visit_basic_block_data(bb, data);
+            }
+            for req in req_consts {
+                checker.visit_const_operand(req, mir::Location::START);
+            }
+            if checker.failed {
+                return Ok(None);
+            }
+        }
+        let norm_const = mir::Const::Unevaluated(uv, norm_ty);
+        let cval =
+            ctfe::eval_param_independent_promoted_audited(self.tcx, self.def_id, norm_const, span)?;
+        Ok(Some((norm_ty, cval)))
     }
 
     /// Lower a top-level local, argument, return, `Drop`, `size_of`, or
@@ -606,7 +702,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                         });
                     } else {
                         let fty = self.lower_nested_ty(norm_t)?;
-                        ensure_reconstructible_family_ty(self.tcx, &fty)?;
+                        self.ensure_reconstructible_ty(&fty)?;
                         arg_templates.push(FamilyGenericArg::Type(fty));
                     }
                 }
@@ -795,7 +891,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                         });
                     } else {
                         let fty = self.lower_nested_ty(norm_t)?;
-                        ensure_reconstructible_family_ty(self.tcx, &fty)?;
+                        self.ensure_reconstructible_ty(&fty)?;
                         arg_templates.push(FamilyGenericArg::Type(fty));
                     }
                 }
@@ -1122,6 +1218,19 @@ impl<'tcx> LoweringCtx<'tcx> {
                     }
                 }
                 if constant.const_.has_non_region_param() {
+                    if let Some((raw_ty, cval)) =
+                        self.try_eval_param_independent_promoted(constant.const_, constant.span)?
+                    {
+                        let mono_env = TypingEnv::fully_monomorphized();
+                        let ty_ir = extract_closed_nested_ty(self.tcx, raw_ty)?;
+                        let lit =
+                            decode_closed_const_lit(self.tcx, mono_env, cval, raw_ty, &ty_ir)?;
+                        ir::validate_constant(&ty_ir, &lit)?;
+                        return Ok(FamilyOperand::Constant {
+                            ty: FamilyTy::Concrete(ty_ir),
+                            val: FamilyConst::Concrete(lit),
+                        });
+                    }
                     return Err(format!(
                         "unevaluated generic constant operand `{constant:?}` is unsupported"
                     ));
@@ -1438,6 +1547,8 @@ impl<'tcx> LoweringCtx<'tcx> {
     fn lower_terminator(
         &mut self,
         body: &mir::Body<'tcx>,
+        cur_bb: mir::BasicBlock,
+        in_cleanup: bool,
         term: &mir::TerminatorKind<'tcx>,
     ) -> Result<FamilyTerminator, String> {
         let local_decls = &body.local_decls;
@@ -1445,8 +1556,46 @@ impl<'tcx> LoweringCtx<'tcx> {
             mir::TerminatorKind::Goto { target } => {
                 FamilyTerminator::Goto { block: target.as_u32() }
             }
-            mir::TerminatorKind::Return => FamilyTerminator::Ret,
+            mir::TerminatorKind::Return => {
+                if in_cleanup {
+                    return Err(
+                        "Return terminator in cleanup block is unsupported in family capture"
+                            .into(),
+                    );
+                }
+                FamilyTerminator::Ret
+            }
             mir::TerminatorKind::Unreachable => FamilyTerminator::Unreachable,
+            mir::TerminatorKind::UnwindResume => {
+                if !in_cleanup {
+                    return Err(
+                        "UnwindResume terminator in non-cleanup block is unsupported in family \
+                         capture"
+                            .into(),
+                    );
+                }
+                FamilyTerminator::UnwindResume
+            }
+            mir::TerminatorKind::UnwindTerminate(reason) => {
+                if !in_cleanup {
+                    return Err(
+                        "UnwindTerminate terminator in non-cleanup block is unsupported in family \
+                         capture"
+                            .into(),
+                    );
+                }
+                let reason_ir = translate_unwind_terminate_reason(*reason, "unwind terminate")?;
+                FamilyTerminator::Assert {
+                    cond: FamilyOperand::Constant {
+                        ty: FamilyTy::Concrete(ir::Ty::Bool),
+                        val: FamilyConst::Concrete(ConstLit::Scalar { bits: 0 }),
+                    },
+                    expected: true,
+                    msg: ir::AssertKind::BoundsCheck,
+                    target: cur_bb.as_u32(),
+                    unwind: ir::UnwindAction::Terminate { reason: reason_ir },
+                }
+            }
             mir::TerminatorKind::SwitchInt { discr, targets } => FamilyTerminator::SwitchInt {
                 operand: self.lower_operand(local_decls, discr)?,
                 targets: targets.iter().map(|(val, bb)| (val, bb.as_u32())).collect(),
@@ -1458,11 +1607,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                     expected: *expected,
                     msg: translate_assert_msg(msg)?,
                     target: target.as_u32(),
-                    unwind: translate_unwind(
-                        *unwind,
-                        "assert",
-                        self.erased_cleanup_blocks.as_deref(),
-                    )?,
+                    unwind: translate_unwind(*unwind, "assert", self.unwind_mode())?,
                 }
             }
             mir::TerminatorKind::Drop {
@@ -1479,8 +1624,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                 if !dropped.projection.is_empty() {
                     return Err("projected Drop place is unsupported in family capture".into());
                 }
-                let unwind_ir =
-                    translate_unwind(*unwind, "drop", self.erased_cleanup_blocks.as_deref())?;
+                let unwind_ir = translate_unwind(*unwind, "drop", self.unwind_mode())?;
                 let dropped_ty = self.normalize_ty(dropped.ty(local_decls, self.tcx).ty)?;
                 // Retain Drop on parameter-mentioning places, validating
                 // structural support (refusing custom Drop/ManuallyDrop).
@@ -1542,8 +1686,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                         && destination.projection.is_empty()
                         && local_decls[destination.local].ty.is_never()
                         && args.len() == 1
-                        && let Ok(uw) =
-                            translate_unwind(*unwind, "call", self.erased_cleanup_blocks.as_deref())
+                        && let Ok(uw) = translate_unwind(*unwind, "call", self.unwind_mode())
                         && let mir::Operand::Constant(func_const) = func
                         && matches!(
                             func_const.const_,
@@ -1627,15 +1770,19 @@ impl<'tcx> LoweringCtx<'tcx> {
                 for arg in args.iter() {
                     lowered_args.push(self.lower_operand(local_decls, &arg.node)?);
                 }
-                let unwind_ir =
-                    translate_unwind(*unwind, "call", self.erased_cleanup_blocks.as_deref())?;
+                let unwind_ir = translate_unwind(*unwind, "call", self.unwind_mode())?;
 
-                let is_trait_method = self.tcx.opt_associated_item(callee_did).is_some_and(|item| {
+                let assoc_item = self.tcx.opt_associated_item(callee_did);
+                let is_trait_decl_method =
+                    assoc_item.is_some_and(|item| item.container == ty::AssocContainer::Trait);
+                let is_trait_method = assoc_item.is_some_and(|item| {
                     item.container == ty::AssocContainer::Trait
                         || item.trait_item_def_id().is_some()
                 });
+                let mut call_via: Option<FamilyCallVia> = None;
+                let mut call_ne = false;
                 if let Some(core_path) = core_or_alloc_def_path(self.tcx, callee_did) {
-                    if let Ok(op) = self.lower_core_call(&core_path, fn_args) {
+                    if let Ok(op) = self.lower_core_call(callee_did, &core_path, fn_args) {
                         if !destination.projection.is_empty() {
                             return Err(
                                 "projected destination on core call is unsupported in family \
@@ -1656,49 +1803,189 @@ impl<'tcx> LoweringCtx<'tcx> {
                             .first()
                             .and_then(|a| a.as_type())
                             .is_some_and(|t| matches!(t.kind(), ty::Param(_)));
-                        let resolve_args = if matches!(
-                            core_path.as_str(),
-                            "core::cmp::PartialEq::eq" | "core::cmp::PartialEq::ne"
-                        ) && fn_args.len() == 2
-                            && let (Some(a0), Some(a1)) = (fn_args[0].as_type(), fn_args[1].as_type())
-                            && let (
-                                ty::Ref(_, inner0, rustc_ast::Mutability::Not),
-                                ty::Ref(_, inner1, rustc_ast::Mutability::Not),
-                            ) = (*a0.kind(), *a1.kind())
-                        {
-                            self.tcx.mk_args(&[inner0.into(), inner1.into()])
-                        } else {
-                            fn_args
-                        };
                         if !self_is_bare_param
+                            && let Some((via, impl_did, impl_args)) =
+                                self.resolve_family_ref_partial_eq(&core_path, callee_did, fn_args)?
+                        {
+                            call_via = Some(via);
+                            callee_did = impl_did;
+                            fn_args = impl_args;
+                        } else if !self_is_bare_param
                             && matches!(
                                 core_path.as_str(),
                                 "core::clone::Clone::clone"
                                     | "core::cmp::PartialEq::eq"
                                     | "core::cmp::PartialEq::ne"
+                                    | "core::cmp::PartialOrd::lt"
+                                    | "core::cmp::PartialOrd::le"
+                                    | "core::cmp::PartialOrd::gt"
+                                    | "core::cmp::PartialOrd::ge"
                             )
                             && let Ok(Some(inst)) = ty::Instance::try_resolve(
                                 self.tcx,
                                 self.typing_env,
                                 callee_did,
-                                resolve_args,
+                                fn_args,
                             )
                             && let ty::InstanceKind::Item(impl_did) = inst.def
                             && impl_did.is_local()
                         {
                             callee_did = impl_did;
                             fn_args = inst.args;
+                        } else if !self_is_bare_param
+                            && let Some((eq_impl_did, eq_impl_args)) =
+                                self.resolve_family_default_partial_eq_ne(
+                                    &core_path,
+                                    callee_did,
+                                    fn_args,
+                                )?
+                        {
+                            call_ne = true;
+                            callee_did = eq_impl_did;
+                            fn_args = eq_impl_args;
+                        } else if !self_is_bare_param
+                            && let Some((via, impl_did, impl_args)) =
+                                self.resolve_family_option_clone(&core_path, callee_did, fn_args)?
+                        {
+                            call_via = Some(via);
+                            callee_did = impl_did;
+                            fn_args = impl_args;
+                        } else if !self_is_bare_param
+                            && let Some((via, impl_did, impl_args)) =
+                                self.resolve_family_option_partial_eq(
+                                    &core_path,
+                                    callee_did,
+                                    fn_args,
+                                )?
+                        {
+                            call_via = Some(via);
+                            callee_did = impl_did;
+                            fn_args = impl_args;
+                        } else if !fn_args.has_non_region_param()
+                            && matches!(
+                                core_path.as_str(),
+                                "core::cmp::PartialOrd::lt"
+                                    | "core::cmp::PartialOrd::le"
+                                    | "core::cmp::PartialOrd::gt"
+                                    | "core::cmp::PartialOrd::ge"
+                            )
+                            && let Some((target_callee, greater, or_equal)) =
+                                crate::extract::calls::default_partial_ord(
+                                    self.tcx,
+                                    TypingEnv::fully_monomorphized(),
+                                    callee_did,
+                                    fn_args,
+                                )?
+                        {
+                            call_via = Some(FamilyCallVia::PartialOrd { greater, or_equal });
+                            match target_callee {
+                                crate::extract::generics::LocalCallTarget::Def(local) => {
+                                    callee_did = local.to_def_id();
+                                    fn_args = ty::GenericArgs::empty();
+                                }
+                                crate::extract::generics::LocalCallTarget::Instance(inst) => {
+                                    callee_did = inst.def_id();
+                                    fn_args = inst.args;
+                                }
+                            }
+                        } else if is_trait_decl_method
+                            && self_is_bare_param
+                            && is_allowlisted_core_trait_method(core_path.as_str(), fn_args)
+                        {
+                            let Some(trait_did) = self.tcx.trait_of_assoc(callee_did) else {
+                                return Err(format!(
+                                    "sysroot trait method `{core_path}` lacks parent trait in \
+                                     family capture"
+                                ));
+                            };
+                            return self.lower_trait_method_call(
+                                callee_did,
+                                trait_did,
+                                fn_args,
+                                Some(core_path.as_str()),
+                                destination,
+                                lowered_args,
+                                target.map(|bb| bb.as_u32()),
+                                unwind_ir,
+                            );
                         } else {
-                            return Err(self.lower_core_call(&core_path, fn_args).unwrap_err());
+                            return Err(self
+                                .lower_core_call(callee_did, &core_path, fn_args)
+                                .unwrap_err());
                         }
                     } else {
-                        return Err(self.lower_core_call(&core_path, fn_args).unwrap_err());
+                        return Err(self
+                            .lower_core_call(callee_did, &core_path, fn_args)
+                            .unwrap_err());
                     }
-                } else if is_trait_method {
+                } else if is_trait_decl_method {
                     let path = canonical_def_path(self.tcx, callee_did);
-                    return Err(format!(
-                        "trait-method call `{path}` is unsupported in family capture"
-                    ));
+                    let Some(trait_did) = self.tcx.trait_of_assoc(callee_did) else {
+                        return Err(format!(
+                            "trait-method call `{path}` lacks parent trait in family capture"
+                        ));
+                    };
+                    let Some(trait_local) = trait_did.as_local() else {
+                        return Err(format!(
+                            "external trait-method call `{path}` is unsupported in family capture"
+                        ));
+                    };
+                    check_local_def_not_shadowing_external_crate(
+                        self.tcx,
+                        trait_local,
+                        "local trait callee",
+                    )?;
+                    if self.tcx.trait_def(trait_did).safety != rustc_hir::Safety::Safe {
+                        return Err(format!(
+                            "unsafe trait-method call `{path}` is unsupported in family capture"
+                        ));
+                    }
+                    match ty::Instance::try_resolve(self.tcx, self.typing_env, callee_did, fn_args)
+                    {
+                        Ok(Some(inst)) => match inst.def {
+                            ty::InstanceKind::Item(impl_did)
+                                if impl_did.is_local() && impl_did != callee_did =>
+                            {
+                                callee_did = impl_did;
+                                fn_args = inst.args;
+                            }
+                            ty::InstanceKind::Item(impl_did)
+                                if impl_did == callee_did && !fn_args.has_non_region_param() =>
+                            {
+                                // Concrete call resolving to a crate-local trait's default method body.
+                            }
+                            ty::InstanceKind::Item(_) => {
+                                return self.lower_trait_method_call(
+                                    callee_did,
+                                    trait_did,
+                                    fn_args,
+                                    None,
+                                    destination,
+                                    lowered_args,
+                                    target.map(|bb| bb.as_u32()),
+                                    unwind_ir,
+                                );
+                            }
+                            other => {
+                                return Err(format!(
+                                    "virtual or non-item trait-method call `{path}` ({other:?}) \
+                                     is unsupported in family capture"
+                                ));
+                            }
+                        },
+                        Ok(None) | Err(_) => {
+                            return self.lower_trait_method_call(
+                                callee_did,
+                                trait_did,
+                                fn_args,
+                                None,
+                                destination,
+                                lowered_args,
+                                target.map(|bb| bb.as_u32()),
+                                unwind_ir,
+                            );
+                        }
+                    }
                 }
 
                 let path = canonical_def_path(self.tcx, callee_did);
@@ -1892,20 +2179,591 @@ impl<'tcx> LoweringCtx<'tcx> {
                     self.callees.push(CalleeSlot { slot, def_path: path, kind: slot_kind });
                     slot
                 };
-                FamilyTerminator::Call {
-                    callee_slot,
-                    args: lowered_args,
-                    dst: destination.local.as_u32(),
-                    target: target.map(|bb| bb.as_u32()),
-                    unwind: unwind_ir,
+                if let Some(via) = call_via {
+                    FamilyTerminator::CallVia {
+                        via,
+                        callee_slot,
+                        args: lowered_args,
+                        dst: destination.local.as_u32(),
+                        target: target.map(|bb| bb.as_u32()),
+                        unwind: unwind_ir,
+                    }
+                } else if call_ne {
+                    FamilyTerminator::CallNe {
+                        callee_slot,
+                        args: lowered_args,
+                        dst: destination.local.as_u32(),
+                        target: target.map(|bb| bb.as_u32()),
+                        unwind: unwind_ir,
+                    }
+                } else {
+                    FamilyTerminator::Call {
+                        callee_slot,
+                        args: lowered_args,
+                        dst: destination.local.as_u32(),
+                        target: target.map(|bb| bb.as_u32()),
+                        unwind: unwind_ir,
+                    }
                 }
             }
             other => return Err(format!("unsupported terminator `{other:?}`")),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lower_trait_method_call(
+        &mut self,
+        callee_did: DefId,
+        trait_did: DefId,
+        fn_args: ty::GenericArgsRef<'tcx>,
+        core_method_path: Option<&str>,
+        destination: &mir::Place<'tcx>,
+        lowered_args: Vec<FamilyOperand>,
+        target: Option<u32>,
+        unwind: ir::UnwindAction,
+    ) -> Result<FamilyTerminator, String> {
+        let is_local_trait = core_method_path.is_none();
+        let method_def_path = match core_method_path {
+            Some(p) => p.to_owned(),
+            None => canonical_def_path(self.tcx, callee_did),
+        };
+        let trait_def_path = if is_local_trait {
+            let Some(trait_local) = trait_did.as_local() else {
+                return Err(format!(
+                    "external trait-method call `{method_def_path}` is unsupported in family \
+                     capture"
+                ));
+            };
+            check_local_def_not_shadowing_external_crate(
+                self.tcx,
+                trait_local,
+                "local trait callee",
+            )?;
+            let Some(callee_local) = callee_did.as_local() else {
+                return Err(format!(
+                    "non-local trait-method call `{method_def_path}` is unsupported in family \
+                     capture"
+                ));
+            };
+            check_local_def_not_shadowing_external_crate(
+                self.tcx,
+                callee_local,
+                "local trait method callee",
+            )?;
+            check_unique_local_callable_path(self.tcx, callee_local, &method_def_path)?;
+            canonical_def_path(self.tcx, trait_did)
+        } else {
+            let Some(core_trait_path) = core_def_path(self.tcx, trait_did) else {
+                return Err(format!(
+                    "non-core trait-method call `{method_def_path}` is unsupported in family \
+                     capture"
+                ));
+            };
+            core_trait_path
+        };
+
+        if self.tcx.trait_def(trait_did).safety != rustc_hir::Safety::Safe {
+            return Err(format!(
+                "unsafe trait-method call `{method_def_path}` is unsupported in family capture"
+            ));
+        }
+        if !fn_args.has_non_region_param() {
+            return Err(format!(
+                "unresolved closed trait-method call `{method_def_path}` is unsupported in family \
+                 capture"
+            ));
+        }
+        if self.tcx.is_foreign_item(callee_did)
+            || !matches!(self.tcx.def_kind(callee_did), DefKind::AssocFn)
+        {
+            return Err(format!(
+                "non-method trait callee `{method_def_path}` ({:?}) is unsupported in family \
+                 capture",
+                self.tcx.def_kind(callee_did)
+            ));
+        }
+        if self.tcx.intrinsic(callee_did).is_some() {
+            return Err(format!(
+                "intrinsic trait method `{method_def_path}` is unsupported in family capture"
+            ));
+        }
+        if ctfe::def_requires_caller_location(self.tcx, callee_did) {
+            return Err(format!(
+                "#[track_caller] trait method `{method_def_path}` is unsupported in family capture"
+            ));
+        }
+        if !destination.projection.is_empty() {
+            return Err("projected destination on trait-method call is unsupported".into());
+        }
+        if target.is_none() {
+            return Err(format!(
+                "diverging trait-method call `{method_def_path}` is unsupported in family capture"
+            ));
+        }
+        if let Some((shadow_local, shadow_name)) =
+            find_shadowed_local_def_in_args(self.tcx, fn_args)
+        {
+            return Err(format!(
+                "trait-method call `{method_def_path}` generic args shadow external crate \
+                 `{shadow_name}` via {shadow_local:?}"
+            ));
+        }
+
+        let callee_sig_binder = self.tcx.fn_sig(callee_did).instantiate(self.tcx, fn_args);
+        let callee_sig_norm = self
+            .tcx
+            .try_normalize_erasing_regions(self.typing_env, callee_sig_binder)
+            .map_err(|_| {
+                format!("failed to normalize trait-method `{method_def_path}` signature")
+            })?;
+        let callee_sig = self.tcx.instantiate_bound_regions_with_erased(callee_sig_norm);
+        if callee_sig.abi() != ExternAbi::Rust || callee_sig.c_variadic() {
+            return Err(format!(
+                "only non-variadic `extern \"Rust\"` trait methods are admitted in family \
+                 capture (`{method_def_path}` has {:?}, c_variadic={})",
+                callee_sig.abi(),
+                callee_sig.c_variadic()
+            ));
+        }
+        if callee_sig.safety().is_unsafe() {
+            return Err(format!(
+                "calls to `unsafe fn` trait method `{method_def_path}` are unsupported in family \
+                 capture"
+            ));
+        }
+
+        let method_args = self.lower_generic_args(callee_did, fn_args, &method_def_path)?;
+        let mut param_tys = Vec::with_capacity(callee_sig.inputs().len());
+        for &in_ty in callee_sig.inputs() {
+            param_tys.push(self.lower_ty(in_ty)?);
+        }
+        if param_tys.len() != lowered_args.len() {
+            return Err(format!(
+                "trait-method call `{method_def_path}` argument count mismatch: signature has {}, \
+                 call site has {}",
+                param_tys.len(),
+                lowered_args.len()
+            ));
+        }
+        let ret_ty = self.lower_ty(callee_sig.output())?;
+
+        self.called_traits.insert(trait_did);
+
+        let dedupe_key = CalleeDedupeKey::TraitMethod {
+            method_def_path: method_def_path.clone(),
+            is_local_trait,
+            method_args: method_args.clone(),
+        };
+        let callee_slot = if let Some((_, slot)) =
+            self.callee_dedupe.iter().find(|(k, _)| *k == dedupe_key)
+        {
+            *slot
+        } else {
+            let slot = self.callees.len();
+            self.callee_dedupe.push((dedupe_key, slot));
+            self.callees.push(CalleeSlot {
+                slot,
+                def_path: method_def_path,
+                kind: CalleeSlotKind::TraitMethod {
+                    trait_def_path,
+                    is_local_trait,
+                    method_args,
+                    param_tys,
+                    ret_ty,
+                },
+            });
+            slot
+        };
+
+        Ok(FamilyTerminator::Call {
+            callee_slot,
+            args: lowered_args,
+            dst: destination.local.as_u32(),
+            target,
+            unwind,
+        })
+    }
+
+    fn resolve_family_ref_partial_eq(
+        &mut self,
+        core_path: &str,
+        callee_did: DefId,
+        fn_args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<Option<(FamilyCallVia, DefId, ty::GenericArgsRef<'tcx>)>, String> {
+        let is_ne = match core_path {
+            "core::cmp::PartialEq::eq" => false,
+            "core::cmp::PartialEq::ne" => true,
+            _ => return Ok(None),
+        };
+        let Some(core_crate) = crate::mir_shared::sysroot_core_crate(self.tcx) else {
+            return Ok(None);
+        };
+        let Some(peq_trait) = self.tcx.lang_items().get(rustc_hir::LangItem::PartialEq) else {
+            return Ok(None);
+        };
+        if peq_trait.is_local()
+            || peq_trait.krate != core_crate
+            || self.tcx.parent(callee_did) != peq_trait
+            || fn_args.len() != 2
+        {
+            return Ok(None);
+        }
+        let (Some(a0), Some(a1)) = (fn_args[0].as_type(), fn_args[1].as_type()) else {
+            return Ok(None);
+        };
+        let a0 = self.normalize_ty(a0)?;
+        let a1 = self.normalize_ty(a1)?;
+        let (
+            ty::Ref(_, pointee, AstMutability::Not),
+            ty::Ref(_, rhs_pointee, AstMutability::Not),
+        ) = (*a0.kind(), *a1.kind())
+        else {
+            return Ok(None);
+        };
+        let ty::Adt(adt, _) = *pointee.kind() else {
+            return Ok(None);
+        };
+        if !adt.did().is_local() {
+            return Ok(None);
+        }
+        let context = format!(
+            "family PartialEq::{} on &{pointee:?}",
+            if is_ne { "ne" } else { "eq" }
+        );
+        if pointee != rhs_pointee || adt.variants().is_empty() {
+            return Err(format!("{context} against &{rhs_pointee:?} is unsupported"));
+        }
+        let norm_fn_args = self.tcx.mk_args(&[a0.into(), a1.into()]);
+        let (impl_method_did, impl_args) =
+            match ty::Instance::try_resolve(self.tcx, self.typing_env, callee_did, norm_fn_args) {
+                Ok(Some(ty::Instance { def: ty::InstanceKind::Item(d), args })) => (d, args),
+                _ => return Err(format!("{context} does not resolve to an item")),
+            };
+        if impl_method_did.is_local() || impl_method_did.krate != core_crate {
+            return Err(format!("{context} does not resolve to sysroot core"));
+        }
+        let Some(impl_did) = self.tcx.impl_of_assoc(impl_method_did) else {
+            return Err(format!("{context}: resolved method lacks parent impl"));
+        };
+        if self.tcx.associated_item(impl_method_did).trait_item_def_id() != Some(callee_did)
+            || self.tcx.impl_trait_header(impl_did).trait_ref.skip_binder().def_id != peq_trait
+            || self.tcx.intrinsic(impl_method_did).is_some()
+        {
+            return Err(format!("{context}: resolved method does not implement PartialEq"));
+        }
+        crate::extract::codegen_attrs_for_def(self.tcx, impl_method_did, false)?;
+        let inner_args = crate::extract::calls::verify_sysroot_ref_forwarding_shape(
+            self.tcx,
+            self.typing_env,
+            impl_method_did,
+            impl_args,
+            callee_did,
+            &context,
+        )?;
+        if inner_args.first().and_then(|a| a.as_type()) != Some(pointee)
+            || inner_args.get(1).and_then(|a| a.as_type()) != Some(pointee)
+        {
+            return Err(format!("{context}: forwarded to unexpected arguments {inner_args:?}"));
+        }
+        let inst = match ty::Instance::try_resolve(self.tcx, self.typing_env, callee_did, inner_args)
+        {
+            Ok(Some(inst)) => inst,
+            _ => return Err(format!("{context}: forwarded call does not resolve")),
+        };
+        let ty::InstanceKind::Item(resolved) = inst.def else {
+            return Err(format!("{context}: forwarded call is not an item"));
+        };
+        if is_ne && resolved == callee_did {
+            let eq_did = self
+                .tcx
+                .associated_item_def_ids(peq_trait)
+                .iter()
+                .copied()
+                .find(|did| self.tcx.item_name(*did) == rustc_span::sym::eq)
+                .filter(|did| {
+                    core_def_path(self.tcx, *did).as_deref() == Some("core::cmp::PartialEq::eq")
+                })
+                .ok_or("core::cmp::PartialEq::eq is missing")?;
+            let eq_inst =
+                match ty::Instance::try_resolve(self.tcx, self.typing_env, eq_did, inner_args) {
+                    Ok(Some(i)) => i,
+                    _ => return Err(format!("{context}: PartialEq::eq does not resolve")),
+                };
+            let ty::InstanceKind::Item(eq_impl) = eq_inst.def else {
+                return Err(format!("{context}: PartialEq::eq is not an item"));
+            };
+            if !eq_impl.is_local() {
+                return Err(format!("{context}: PartialEq::eq is not crate-local"));
+            }
+            return Ok(Some((
+                FamilyCallVia::RefPartialEq { negate: true },
+                eq_impl,
+                eq_inst.args,
+            )));
+        }
+        if !resolved.is_local() {
+            return Err(format!("{context}: forwarded call is not crate-local"));
+        }
+        Ok(Some((FamilyCallVia::RefPartialEq { negate: false }, resolved, inst.args)))
+    }
+
+    fn resolve_family_default_partial_eq_ne(
+        &mut self,
+        core_path: &str,
+        callee_did: DefId,
+        fn_args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<Option<(DefId, ty::GenericArgsRef<'tcx>)>, String> {
+        if core_path != "core::cmp::PartialEq::ne" || fn_args.len() != 2 {
+            return Ok(None);
+        }
+        let (Some(a0), Some(a1)) = (fn_args[0].as_type(), fn_args[1].as_type()) else {
+            return Ok(None);
+        };
+        let self_raw = self.normalize_ty(a0)?;
+        let rhs_raw = self.normalize_ty(a1)?;
+        let ty::Adt(adt, _) = *self_raw.kind() else {
+            return Ok(None);
+        };
+        if !adt.did().is_local() {
+            return Ok(None);
+        }
+        if self_raw != rhs_raw || adt.variants().is_empty() {
+            return Err(format!(
+                "family PartialEq::ne between `{self_raw:?}` and `{rhs_raw:?}` is unsupported"
+            ));
+        }
+        let norm_args = self.tcx.mk_args(&[self_raw.into(), rhs_raw.into()]);
+        if !matches!(
+            ty::Instance::try_resolve(self.tcx, self.typing_env, callee_did, norm_args),
+            Ok(Some(ty::Instance { def: ty::InstanceKind::Item(resolved), .. }))
+                if resolved == callee_did
+        ) {
+            return Ok(None);
+        }
+        let eq_did = self
+            .tcx
+            .associated_item_def_ids(self.tcx.parent(callee_did))
+            .iter()
+            .copied()
+            .find(|did| self.tcx.item_name(*did) == rustc_span::sym::eq)
+            .filter(|did| {
+                core_def_path(self.tcx, *did).as_deref() == Some("core::cmp::PartialEq::eq")
+            })
+            .ok_or("core::cmp::PartialEq::eq is missing")?;
+        let eq_inst = match ty::Instance::try_resolve(self.tcx, self.typing_env, eq_did, norm_args)
+        {
+            Ok(Some(i)) => i,
+            _ => {
+                return Err(format!(
+                    "family PartialEq::eq on `{self_raw:?}` does not resolve to an item"
+                ));
+            }
+        };
+        let ty::InstanceKind::Item(eq_impl) = eq_inst.def else {
+            return Err(format!("family PartialEq::eq on `{self_raw:?}` is not an item"));
+        };
+        if !eq_impl.is_local() {
+            return Err(format!(
+                "family PartialEq::eq on `{self_raw:?}` is not a crate-local function"
+            ));
+        }
+        Ok(Some((eq_impl, eq_inst.args)))
+    }
+
+    fn resolve_family_option_clone(
+        &mut self,
+        core_path: &str,
+        callee_did: DefId,
+        fn_args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<Option<(FamilyCallVia, DefId, ty::GenericArgsRef<'tcx>)>, String> {
+        if core_path != "core::clone::Clone::clone" || fn_args.len() != 1 {
+            return Ok(None);
+        }
+        let Some(core_crate) = crate::mir_shared::sysroot_core_crate(self.tcx) else {
+            return Ok(None);
+        };
+        let Some(clone_trait) = self.tcx.lang_items().get(rustc_hir::LangItem::Clone) else {
+            return Ok(None);
+        };
+        if clone_trait.is_local()
+            || clone_trait.krate != core_crate
+            || self.tcx.parent(callee_did) != clone_trait
+        {
+            return Ok(None);
+        }
+        let Some(a0) = fn_args[0].as_type() else {
+            return Ok(None);
+        };
+        let self_raw = self.normalize_ty(a0)?;
+        let ty::Adt(opt_adt, opt_args) = *self_raw.kind() else {
+            return Ok(None);
+        };
+        if self.tcx.lang_items().option_type() != Some(opt_adt.did()) || opt_args.len() != 1 {
+            return Ok(None);
+        }
+        let Some(inner_arg) = opt_args[0].as_type() else {
+            return Ok(None);
+        };
+        let inner_raw = self.normalize_ty(inner_arg)?;
+        let ty::Adt(inner_adt, _) = *inner_raw.kind() else {
+            return Ok(None);
+        };
+        if !inner_adt.did().is_local() || inner_adt.variants().is_empty() {
+            return Ok(None);
+        }
+        let context = format!("family `Option<{inner_raw:?}>::clone`");
+        let norm_fn_args = self.tcx.mk_args(&[self_raw.into()]);
+        let impl_method_did =
+            match ty::Instance::try_resolve(self.tcx, self.typing_env, callee_did, norm_fn_args) {
+                Ok(Some(ty::Instance { def: ty::InstanceKind::Item(d), .. })) => d,
+                _ => return Err(format!("{context} does not resolve to an item")),
+            };
+        if impl_method_did.is_local() || impl_method_did.krate != core_crate {
+            return Err(format!("{context} does not resolve to sysroot core"));
+        }
+        let Some(impl_did) = self.tcx.impl_of_assoc(impl_method_did) else {
+            return Err(format!("{context}: resolved method lacks parent impl"));
+        };
+        if self.tcx.associated_item(impl_method_did).trait_item_def_id() != Some(callee_did)
+            || self.tcx.impl_trait_header(impl_did).trait_ref.skip_binder().def_id != clone_trait
+            || self.tcx.intrinsic(impl_method_did).is_some()
+        {
+            return Err(format!("{context}: resolved method does not implement Clone"));
+        }
+        crate::extract::codegen_attrs_for_def(self.tcx, impl_method_did, false)?;
+        let opt_ty = self.lower_nested_ty(self_raw)?;
+        let inner = self.lower_nested_ty(inner_raw)?;
+        if !is_family_adt_option_of(&opt_ty, &inner) {
+            return Ok(None);
+        }
+        let inner_fn_args = self.tcx.mk_args(&[inner_raw.into()]);
+        let inner_inst =
+            match ty::Instance::try_resolve(self.tcx, self.typing_env, callee_did, inner_fn_args) {
+                Ok(Some(i)) => i,
+                _ => return Err(format!("{context}: `{inner_raw:?}::clone` does not resolve")),
+            };
+        let ty::InstanceKind::Item(inner_impl) = inner_inst.def else {
+            return Err(format!("{context}: `{inner_raw:?}::clone` is not an item"));
+        };
+        if !inner_impl.is_local() {
+            return Err(format!("{context}: `{inner_raw:?}::clone` is not crate-local"));
+        }
+        Ok(Some((FamilyCallVia::OptionClone { opt_ty, inner }, inner_impl, inner_inst.args)))
+    }
+
+    fn resolve_family_option_partial_eq(
+        &mut self,
+        core_path: &str,
+        callee_did: DefId,
+        fn_args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<Option<(FamilyCallVia, DefId, ty::GenericArgsRef<'tcx>)>, String> {
+        let is_ne = match core_path {
+            "core::cmp::PartialEq::eq" => false,
+            "core::cmp::PartialEq::ne" => true,
+            _ => return Ok(None),
+        };
+        let Some(core_crate) = crate::mir_shared::sysroot_core_crate(self.tcx) else {
+            return Ok(None);
+        };
+        let Some(peq_trait) = self.tcx.lang_items().get(rustc_hir::LangItem::PartialEq) else {
+            return Ok(None);
+        };
+        if peq_trait.is_local()
+            || peq_trait.krate != core_crate
+            || self.tcx.parent(callee_did) != peq_trait
+            || fn_args.len() != 2
+        {
+            return Ok(None);
+        }
+        let (Some(a0), Some(a1)) = (fn_args[0].as_type(), fn_args[1].as_type()) else {
+            return Ok(None);
+        };
+        let self_raw = self.normalize_ty(a0)?;
+        let rhs_raw = self.normalize_ty(a1)?;
+        if self_raw != rhs_raw {
+            return Ok(None);
+        }
+        let ty::Adt(opt_adt, opt_args) = *self_raw.kind() else {
+            return Ok(None);
+        };
+        if self.tcx.lang_items().option_type() != Some(opt_adt.did()) || opt_args.len() != 1 {
+            return Ok(None);
+        }
+        let Some(inner_arg) = opt_args[0].as_type() else {
+            return Ok(None);
+        };
+        let inner_raw = self.normalize_ty(inner_arg)?;
+        let ty::Adt(inner_adt, _) = *inner_raw.kind() else {
+            return Ok(None);
+        };
+        if !inner_adt.did().is_local() || inner_adt.variants().is_empty() {
+            return Ok(None);
+        }
+        let context = format!(
+            "family `Option<{inner_raw:?}>::{}`",
+            if is_ne { "ne" } else { "eq" }
+        );
+        let norm_fn_args = self.tcx.mk_args(&[self_raw.into(), rhs_raw.into()]);
+        let resolved_opt =
+            match ty::Instance::try_resolve(self.tcx, self.typing_env, callee_did, norm_fn_args) {
+                Ok(Some(ty::Instance { def: ty::InstanceKind::Item(d), .. })) => d,
+                _ => return Err(format!("{context} does not resolve to an item")),
+            };
+        if resolved_opt.is_local() || resolved_opt.krate != core_crate {
+            return Err(format!("{context} does not resolve to sysroot core"));
+        }
+        if !(is_ne && resolved_opt == callee_did) {
+            let Some(impl_did) = self.tcx.impl_of_assoc(resolved_opt) else {
+                return Err(format!("{context}: resolved method lacks parent impl"));
+            };
+            if self.tcx.associated_item(resolved_opt).trait_item_def_id() != Some(callee_did)
+                || self.tcx.impl_trait_header(impl_did).trait_ref.skip_binder().def_id != peq_trait
+                || self.tcx.intrinsic(resolved_opt).is_some()
+            {
+                return Err(format!("{context}: resolved method does not implement PartialEq"));
+            }
+            crate::extract::codegen_attrs_for_def(self.tcx, resolved_opt, false)?;
+        }
+        let opt_ty = self.lower_nested_ty(self_raw)?;
+        let inner = self.lower_nested_ty(inner_raw)?;
+        if !is_family_adt_option_of(&opt_ty, &inner) {
+            return Ok(None);
+        }
+        let eq_did = if is_ne {
+            self.tcx
+                .associated_item_def_ids(peq_trait)
+                .iter()
+                .copied()
+                .find(|did| self.tcx.item_name(*did) == rustc_span::sym::eq)
+                .filter(|did| {
+                    core_def_path(self.tcx, *did).as_deref() == Some("core::cmp::PartialEq::eq")
+                })
+                .ok_or("core::cmp::PartialEq::eq is missing")?
+        } else {
+            callee_did
+        };
+        let inner_fn_args = self.tcx.mk_args(&[inner_raw.into(), inner_raw.into()]);
+        let inner_inst =
+            match ty::Instance::try_resolve(self.tcx, self.typing_env, eq_did, inner_fn_args) {
+                Ok(Some(i)) => i,
+                _ => return Err(format!("{context}: `{inner_raw:?}::eq` does not resolve")),
+            };
+        let ty::InstanceKind::Item(inner_impl) = inner_inst.def else {
+            return Err(format!("{context}: `{inner_raw:?}::eq` is not an item"));
+        };
+        if !inner_impl.is_local() {
+            return Err(format!("{context}: `{inner_raw:?}::eq` is not crate-local"));
+        }
+        Ok(Some((
+            FamilyCallVia::OptionPartialEq { opt_ty, inner, negate: is_ne },
+            inner_impl,
+            inner_inst.args,
+        )))
+    }
+
     fn lower_core_call(
         &mut self,
+        callee_did: DefId,
         path: &str,
         fn_args: ty::GenericArgsRef<'tcx>,
     ) -> Result<FamilyCoreCallOp, String> {
@@ -1915,7 +2773,135 @@ impl<'tcx> LoweringCtx<'tcx> {
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing type argument {i} in `{path}`"))
         };
+        if let Some((ity, method)) = crate::extract::calls::parse_core_num_impl_method(path) {
+            return match method {
+                "checked_add" => Ok(FamilyCoreCallOp::NumCheckedAdd(ity)),
+                "checked_sub" => Ok(FamilyCoreCallOp::NumCheckedSub(ity)),
+                "checked_mul" => Ok(FamilyCoreCallOp::NumCheckedMul(ity)),
+                _ => Err(format!("unsupported sysroot call `{path}` in family capture")),
+            };
+        }
         match path {
+            "core::option::Option::<T>::ok_or" => {
+                let ok_raw = self.normalize_ty(arg_ty(0)?)?;
+                let err_raw = self.normalize_ty(arg_ty(1)?)?;
+                Ok(FamilyCoreCallOp::OptionOkOr {
+                    ok: self.lower_nested_ty(ok_raw)?,
+                    err: self.lower_nested_ty(err_raw)?,
+                })
+            }
+            "core::cmp::min"
+            | "core::cmp::max"
+            | "core::cmp::Ord::min"
+            | "core::cmp::Ord::max" => {
+                let raw = self.normalize_ty(arg_ty(0)?)?;
+                if raw.has_non_region_param() {
+                    return Err(format!(
+                        "unsupported `{path}` on generic type `{raw:?}` in family capture"
+                    ));
+                }
+                let closed = extract_closed_ty(self.tcx, raw)?;
+                match &closed {
+                    ir::Ty::Int(ity) => Ok(if path.ends_with("::min") {
+                        FamilyCoreCallOp::CmpMin(*ity)
+                    } else {
+                        FamilyCoreCallOp::CmpMax(*ity)
+                    }),
+                    ir::Ty::Struct(sty)
+                        if matches!(sty.fields(), [ir::Ty::Int(_)])
+                            && self
+                                .tcx
+                                .get_diagnostic_item(rustc_span::sym::Ord)
+                                .and_then(|ord_trait| {
+                                    self.tcx
+                                        .associated_items(ord_trait)
+                                        .in_definition_order()
+                                        .find(|it| it.name().as_str() == "cmp")
+                                        .map(|it| it.def_id)
+                                })
+                                .and_then(|cmp_did| {
+                                    ty::Instance::try_resolve(
+                                        self.tcx,
+                                        TypingEnv::fully_monomorphized(),
+                                        cmp_did,
+                                        self.tcx.mk_args(&[raw.into()]),
+                                    )
+                                    .ok()
+                                    .flatten()
+                                })
+                                .and_then(|inst| self.tcx.impl_of_assoc(inst.def_id()))
+                                .is_some_and(|impl_did| {
+                                    self.tcx.is_automatically_derived(impl_did)
+                                }) =>
+                    {
+                        let ir::Ty::Int(ity) = sty.fields()[0] else { unreachable!() };
+                        Ok(if path.ends_with("::min") {
+                            FamilyCoreCallOp::CmpMin(ity)
+                        } else {
+                            FamilyCoreCallOp::CmpMax(ity)
+                        })
+                    }
+                    other => Err(format!(
+                        "unsupported `{path}` integer type `{other:?}` in family capture"
+                    )),
+                }
+            }
+            p if p == "core::convert::From::from"
+                || p == "core::convert::Into::into"
+                || p == "core::convert::<impl core::convert::From<T> for T>::from"
+                || p == "core::convert::<impl core::convert::Into<U> for T>::into"
+                || p == "<T as core::convert::Into<U>>::into"
+                || p.starts_with("core::convert::num::<impl core::convert::From<") =>
+            {
+                if fn_args.has_non_region_param() {
+                    return Err(format!(
+                        "unsupported `{path}` with generic parameters in family capture"
+                    ));
+                }
+                let resolved_path = if self.tcx.trait_of_assoc(callee_did).is_some() {
+                    let Ok(Some(inst)) = ty::Instance::try_resolve(
+                        self.tcx,
+                        TypingEnv::fully_monomorphized(),
+                        callee_did,
+                        fn_args,
+                    ) else {
+                        return Err(format!("unresolvable `{path}` in family capture"));
+                    };
+                    core_or_alloc_def_path(self.tcx, inst.def_id())
+                        .ok_or_else(|| format!("non-core `{path}` impl in family capture"))?
+                } else {
+                    path.to_owned()
+                };
+                if !(resolved_path.starts_with("core::convert::num::<impl core::convert::From<")
+                    || resolved_path == "core::convert::<impl core::convert::From<T> for T>::from"
+                    || resolved_path == "core::convert::<impl core::convert::Into<U> for T>::into"
+                    || resolved_path == "<T as core::convert::Into<U>>::into")
+                {
+                    return Err(format!(
+                        "unsupported `{path}` resolved to `{resolved_path}` in family capture"
+                    ));
+                }
+                let sig = self.tcx.instantiate_bound_regions_with_erased(
+                    self.tcx.normalize_erasing_regions(
+                        TypingEnv::fully_monomorphized(),
+                        self.tcx.fn_sig(callee_did).instantiate(self.tcx, fn_args),
+                    ),
+                );
+                let [src_raw] = sig.inputs() else {
+                    return Err(format!("unexpected arity in `{path}`"));
+                };
+                let src_ir = extract_closed_ty(self.tcx, *src_raw)?;
+                let dst_ir = extract_closed_ty(self.tcx, sig.output())?;
+                match (src_ir, dst_ir) {
+                    (ir::Ty::Int(src), ir::Ty::Int(dst)) => {
+                        Ok(FamilyCoreCallOp::IntFromInt { src, dst })
+                    }
+                    (ir::Ty::Bool, ir::Ty::Int(dst)) => Ok(FamilyCoreCallOp::IntFromBool { dst }),
+                    (src, dst) => {
+                        Err(format!("unsupported `{path}` ({src:?} -> {dst:?}) in family capture"))
+                    }
+                }
+            }
             // Never fold `core::mem::size_of::<T>()`; keep `MemSizeOf`.
             "core::mem::size_of" => {
                 let raw = self.normalize_ty(arg_ty(0)?)?;
@@ -1946,7 +2932,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                     }
                 } else {
                     check_open_size_of_family_ty(&fty)?;
-                    ensure_reconstructible_family_ty(self.tcx, &fty)?;
+                    self.ensure_reconstructible_ty(&fty)?;
                     if !self.size_of_tys.contains(&fty) {
                         self.size_of_tys.push(fty.clone());
                     }
@@ -1987,7 +2973,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                     }
                 } else {
                     check_open_mem_zeroed_family_ty(&fty)?;
-                    ensure_reconstructible_family_ty(self.tcx, &fty)?;
+                    self.ensure_reconstructible_ty(&fty)?;
                     if !self.mem_zeroed_tys.contains(&fty) {
                         self.mem_zeroed_tys.push(fty.clone());
                     }
@@ -2007,7 +2993,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                     )?;
                 } else {
                     check_open_size_of_val_family_ty(&fty)?;
-                    ensure_reconstructible_family_ty(self.tcx, &fty)?;
+                    self.ensure_reconstructible_ty(&fty)?;
                     if !self.size_of_val_tys.contains(&fty) {
                         self.size_of_val_tys.push(fty.clone());
                     }
@@ -2407,10 +3393,21 @@ impl<'tcx> LoweringCtx<'tcx> {
                     if !is_ne
                         && let ty::Array(elem_raw, len_ct) = *self_raw.kind()
                     {
-                        let elem = self.lower_nested_ty(self.normalize_ty(elem_raw)?)?;
+                        let norm_elem = self.normalize_ty(elem_raw)?;
+                        let elem = self.lower_nested_ty(norm_elem)?;
                         let len = self.lower_array_len(len_ct)?;
                         if is_family_array_eq_elem_supported(&elem) {
                             return Ok(FamilyCoreCallOp::ArrayEq { elem, len });
+                        }
+                        if !norm_elem.has_non_region_param()
+                            && crate::extract::calls::verify_structural_partial_eq_ty(
+                                self.tcx,
+                                TypingEnv::fully_monomorphized(),
+                                norm_elem,
+                            )
+                            .is_ok()
+                        {
+                            return Ok(FamilyCoreCallOp::StructuralArrayEq { elem, len });
                         }
                     }
                 }
@@ -2468,7 +3465,7 @@ impl<'tcx> LoweringCtx<'tcx> {
             )?;
         } else {
             check_open_pointee_family_ty(&fty, path)?;
-            ensure_reconstructible_family_ty(self.tcx, &fty)?;
+            self.ensure_reconstructible_ty(&fty)?;
             if !self.pointee_layout_tys.contains(&fty) {
                 self.pointee_layout_tys.push(fty.clone());
             }
@@ -2596,9 +3593,11 @@ pub(crate) fn admit_generic_adt_decl<'tcx>(
 
     let pred_const_map = ctx.const_index_to_slot.clone();
     let pred_typing_env = ctx.typing_env;
+    let empty_called_traits = std::collections::HashSet::new();
     classify_predicates(
         tcx,
         did,
+        &empty_called_traits,
         |pred_ty| ctx.lower_ty(pred_ty),
         |pred_ct| {
             let normalized = tcx
@@ -2680,8 +3679,10 @@ pub(crate) fn lower_family_in_capture<'tcx>(
         ));
     }
     let elide_dead_cleanup_blocks = tcx.sess.panic_strategy() == PanicStrategy::Abort;
-    let erased_cleanup_blocks = if elide_dead_cleanup_blocks {
+    let cleanup_blocks = if elide_dead_cleanup_blocks {
         Some(validate_dead_cleanup_blocks(&body.basic_blocks)?)
+    } else if tcx.sess.panic_strategy().unwinds() {
+        Some(validate_unwind_cleanup_blocks(&body.basic_blocks)?)
     } else {
         if let Some((bb, _)) = body.basic_blocks.iter_enumerated().find(|(_, data)| data.is_cleanup)
         {
@@ -2689,12 +3690,12 @@ pub(crate) fn lower_family_in_capture<'tcx>(
         }
         None
     };
-    let unwind_mode = erased_cleanup_blocks.as_deref().map_or(
-        crate::extract::UnwindMode::RefuseCleanup,
-        crate::extract::UnwindMode::EraseDeadCleanup,
-    );
-    let panic_erasure =
-        compute_panic_format_erasure(tcx, typing_env, &body, unwind_mode)?;
+    let unwind_mode = match (elide_dead_cleanup_blocks, cleanup_blocks.as_deref()) {
+        (true, Some(blocks)) => UnwindMode::EraseDeadCleanup(blocks),
+        (false, Some(blocks)) => UnwindMode::LiveCleanup(blocks),
+        _ => UnwindMode::RefuseCleanup,
+    };
+    let panic_erasure = compute_panic_format_erasure(tcx, typing_env, &body, unwind_mode)?;
     check_nested_mut_ref_copies(&body, &panic_erasure.erased_blocks)?;
 
     // Lower pure generic `required_consts` (`const { assert!(...) }`) into
@@ -2704,7 +3705,8 @@ pub(crate) fn lower_family_in_capture<'tcx>(
         return Err("required constants are unavailable in family capture".into());
     };
     let mut ctx = LoweringCtx::new(tcx, local)?;
-    ctx.erased_cleanup_blocks = erased_cleanup_blocks;
+    ctx.cleanup_blocks = cleanup_blocks;
+    ctx.elide_dead_cleanup_blocks = elide_dead_cleanup_blocks;
     let mono_env = TypingEnv::fully_monomorphized();
     let mut const_assertions = Vec::new();
     for const_op in req_consts {
@@ -2716,6 +3718,12 @@ pub(crate) fn lower_family_in_capture<'tcx>(
             continue;
         }
         if const_op.const_.has_non_region_param() {
+            if ctx
+                .try_eval_param_independent_promoted(const_op.const_, const_op.span)?
+                .is_some()
+            {
+                continue;
+            }
             let (const_did, erased_args, hyp) =
                 lower_generic_required_const(&mut ctx, const_op.const_).map_err(|err| {
                     format!(
@@ -2752,12 +3760,17 @@ pub(crate) fn lower_family_in_capture<'tcx>(
         .basic_blocks
         .iter_enumerated()
         .map(|(bb, data)| {
+            let block_cleanup = if elide_dead_cleanup_blocks { false } else { data.is_cleanup };
             if panic_erasure.erased_blocks[bb.as_usize()] {
                 let terminator = match &panic_erasure.abort_terminators[bb.as_usize()] {
                     Some(abort) => family_terminator_from_panic_abort(abort)?,
                     None => FamilyTerminator::Unsupported,
                 };
-                return Ok(FamilyBlock { statements: Vec::new(), terminator });
+                return Ok(FamilyBlock {
+                    statements: Vec::new(),
+                    terminator,
+                    cleanup: block_cleanup,
+                });
             }
             let statements = data
                 .statements
@@ -2774,9 +3787,9 @@ pub(crate) fn lower_family_in_capture<'tcx>(
             let term =
                 data.terminator.as_ref().ok_or_else(|| format!("{bb:?} missing terminator"))?;
             let terminator = ctx
-                .lower_terminator(&body, &term.kind)
+                .lower_terminator(&body, bb, block_cleanup, &term.kind)
                 .map_err(|err| format!("{bb:?} terminator: {err}"))?;
-            Ok(FamilyBlock { statements, terminator })
+            Ok(FamilyBlock { statements, terminator, cleanup: block_cleanup })
         })
         .collect::<Result<Vec<_>, String>>()?;
 
@@ -2788,6 +3801,7 @@ pub(crate) fn lower_family_in_capture<'tcx>(
     let mut dummy_ctx = LoweringCtx {
         tcx,
         typing_env: pred_typing_env,
+        def_id: ctx.def_id,
         def_path: ctx.def_path.clone(),
         tys: ctx.tys.clone(),
         consts: ctx.consts.clone(),
@@ -2800,6 +3814,7 @@ pub(crate) fn lower_family_in_capture<'tcx>(
         callees: ctx.callees.clone(),
         callee_dedupe: ctx.callee_dedupe.clone(),
         callee_identity_owner: ctx.callee_identity_owner.clone(),
+        called_traits: ctx.called_traits.clone(),
         closed_local_callees: Vec::new(),
         closed_instance_callees: Vec::new(),
         dropped_tys: Vec::new(),
@@ -2816,11 +3831,13 @@ pub(crate) fn lower_family_in_capture<'tcx>(
         address_of_base_tys: Vec::new(),
         lowered_unit_consts: Vec::new(),
         visiting_adt_tys: Vec::new(),
-        erased_cleanup_blocks: None,
+        cleanup_blocks: None,
+        elide_dead_cleanup_blocks: false,
     };
     let mut hypotheses = classify_predicates(
         tcx,
         def_id,
+        &ctx.called_traits,
         |pred_ty| dummy_ctx.lower_ty(pred_ty),
         |pred_ct| {
             let normalized = tcx
@@ -3345,15 +4362,19 @@ pub fn extract_closed_gen_args<'tcx>(
         let _ = ctfe::eval_mir_const_audited(tcx, mono_env, inst_const, const_op.span)?;
     }
     let non_body_env = TypingEnv::non_body_analysis(tcx, def_id);
-    let erased_cleanup_blocks = if tcx.sess.panic_strategy() == PanicStrategy::Abort {
+    let elide_dead_cleanup_blocks = tcx.sess.panic_strategy() == PanicStrategy::Abort;
+    let cleanup_blocks = if elide_dead_cleanup_blocks {
         Some(validate_dead_cleanup_blocks(&mir_body.basic_blocks)?)
+    } else if tcx.sess.panic_strategy().unwinds() {
+        Some(validate_unwind_cleanup_blocks(&mir_body.basic_blocks)?)
     } else {
         None
     };
-    let mir_unwind_mode = erased_cleanup_blocks.as_deref().map_or(
-        crate::extract::UnwindMode::RefuseCleanup,
-        crate::extract::UnwindMode::EraseDeadCleanup,
-    );
+    let mir_unwind_mode = match (elide_dead_cleanup_blocks, cleanup_blocks.as_deref()) {
+        (true, Some(blocks)) => UnwindMode::EraseDeadCleanup(blocks),
+        (false, Some(blocks)) => UnwindMode::LiveCleanup(blocks),
+        _ => UnwindMode::RefuseCleanup,
+    };
     let mir_panic_erasure = compute_panic_format_erasure(
         tcx,
         non_body_env,
@@ -3582,11 +4603,15 @@ pub fn extract_closed_gen_args<'tcx>(
     let mut callees = Vec::with_capacity(family.schema.callees.len());
     let mut seen_callee_body_indices: BTreeMap<usize, String> = BTreeMap::new();
     for slot in &family.schema.callees {
-        let callee_local = find_unique_local_callable_by_path(tcx, &slot.def_path)?;
-        check_local_def_not_shadowing_external_crate(tcx, callee_local, "family callee")?;
         let expected_identity = match &slot.kind {
-            CalleeSlotKind::Closed { expected_identity } => expected_identity.clone(),
+            CalleeSlotKind::Closed { expected_identity } => {
+                let callee_local = find_unique_local_callable_by_path(tcx, &slot.def_path)?;
+                check_local_def_not_shadowing_external_crate(tcx, callee_local, "family callee")?;
+                expected_identity.clone()
+            }
             CalleeSlotKind::OpenFamily { callee_args, .. } => {
+                let callee_local = find_unique_local_callable_by_path(tcx, &slot.def_path)?;
+                check_local_def_not_shadowing_external_crate(tcx, callee_local, "family callee")?;
                 let concrete_args = build_generic_args_from_family_schema(
                     tcx,
                     &family.schema,
@@ -3601,6 +4626,154 @@ pub fn extract_closed_gen_args<'tcx>(
                     &slot.def_path,
                 )?;
                 format!("rust-path-v1::{}", instance_path(tcx, resolved))
+            }
+            CalleeSlotKind::TraitMethod {
+                trait_def_path,
+                is_local_trait,
+                method_args,
+                param_tys,
+                ret_ty,
+            } => {
+                let trait_method_did = if *is_local_trait {
+                    let local = find_unique_local_callable_by_path(tcx, &slot.def_path)?;
+                    check_local_def_not_shadowing_external_crate(
+                        tcx,
+                        local,
+                        "trait method callee",
+                    )?;
+                    let did = local.to_def_id();
+                    let Some(trait_did) = tcx.trait_of_assoc(did) else {
+                        return Err(format!(
+                            "local trait callee `{}` is not a trait associated function",
+                            slot.def_path
+                        ));
+                    };
+                    if !trait_did.is_local()
+                        || canonical_def_path(tcx, trait_did) != *trait_def_path
+                        || tcx.trait_def(trait_did).safety != rustc_hir::Safety::Safe
+                    {
+                        return Err(format!(
+                            "local trait callee `{}` failed trait identity/safety verification",
+                            slot.def_path
+                        ));
+                    }
+                    did
+                } else {
+                    resolve_allowlisted_core_trait_method(tcx, &slot.def_path, trait_def_path)?
+                };
+                let concrete_args = build_generic_args_from_family_schema(
+                    tcx,
+                    &family.schema,
+                    &consts,
+                    instance.args,
+                    method_args,
+                )?;
+                check_args_not_shadowing_external_crate(
+                    tcx,
+                    concrete_args,
+                    &format!("trait method `{}`", slot.def_path),
+                )?;
+                let resolved =
+                    ty::Instance::try_resolve(tcx, mono_env, trait_method_did, concrete_args)
+                        .map_err(|err| {
+                            format!(
+                                "failed to resolve trait method `{}` with args \
+                                 `{concrete_args:?}`: {err:?}",
+                                slot.def_path
+                            )
+                        })?
+                        .ok_or_else(|| {
+                            format!(
+                                "trait method `{}` with args `{concrete_args:?}` did not resolve \
+                                 to a concrete instance",
+                                slot.def_path
+                            )
+                        })?;
+                let ty::InstanceKind::Item(impl_did) = resolved.def else {
+                    return Err(format!(
+                        "trait method `{}` resolved to unsupported non-item instance `{:?}`",
+                        slot.def_path, resolved.def
+                    ));
+                };
+                let Some(impl_local) = impl_did.as_local() else {
+                    return Err(format!(
+                        "trait method `{}` resolved to non-local impl `{}` (requires a \
+                         crate-local body in Program.bodies)",
+                        slot.def_path,
+                        instance_path(tcx, resolved)
+                    ));
+                };
+                let impl_path = canonical_def_path(tcx, impl_did);
+                check_local_def_not_shadowing_external_crate(
+                    tcx,
+                    impl_local,
+                    "resolved trait impl",
+                )?;
+                check_unique_local_callable_path(tcx, impl_local, &impl_path)?;
+                if tcx.is_foreign_item(impl_did)
+                    || !matches!(tcx.def_kind(impl_did), DefKind::Fn | DefKind::AssocFn)
+                    || tcx.intrinsic(impl_did).is_some()
+                    || !tcx.is_mir_available(impl_did)
+                {
+                    return Err(format!(
+                        "resolved trait impl `{impl_path}` is not an admissible crate-local MIR \
+                         function"
+                    ));
+                }
+                codegen_attrs(tcx, impl_local)?;
+                if ctfe::def_requires_caller_location(tcx, impl_did) {
+                    return Err(format!(
+                        "resolved trait impl `{impl_path}` is #[track_caller], unsupported in \
+                         family capture"
+                    ));
+                }
+                let impl_sig_binder = tcx.fn_sig(impl_did).instantiate(tcx, resolved.args);
+                let impl_sig_norm = tcx
+                    .try_normalize_erasing_regions(mono_env, impl_sig_binder)
+                    .map_err(|_| {
+                        format!("failed to normalize resolved trait impl `{impl_path}` signature")
+                    })?;
+                let impl_sig = tcx.instantiate_bound_regions_with_erased(impl_sig_norm);
+                if impl_sig.abi() != ExternAbi::Rust
+                    || impl_sig.c_variadic()
+                    || impl_sig.safety().is_unsafe()
+                {
+                    return Err(format!(
+                        "resolved trait impl `{impl_path}` has unsupported ABI/safety ({:?}, \
+                         unsafe={})",
+                        impl_sig.abi(),
+                        impl_sig.safety().is_unsafe()
+                    ));
+                }
+                let expected_params = param_tys
+                    .iter()
+                    .map(|p| p.instantiate(&partial_ga))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let expected_ret = ret_ty.instantiate(&partial_ga)?;
+                let actual_params = impl_sig
+                    .inputs()
+                    .iter()
+                    .map(|&t| extract_closed_ty(tcx, t))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let actual_ret = extract_closed_ty(tcx, impl_sig.output())?;
+                if actual_params != expected_params || actual_ret != expected_ret {
+                    return Err(format!(
+                        "resolved trait impl `{impl_path}` signature ({actual_params:?} -> \
+                         {actual_ret:?}) disagrees with trait method schema ({expected_params:?} \
+                         -> {expected_ret:?})"
+                    ));
+                }
+                if is_uninstantiated_callable(tcx, impl_did) {
+                    format!("rust-path-v1::{impl_path}")
+                } else {
+                    let verified = crate::mono::resolve_concrete_instance(
+                        tcx,
+                        impl_did,
+                        resolved.args,
+                        &impl_path,
+                    )?;
+                    format!("rust-path-v1::{}", instance_path(tcx, verified))
+                }
             }
         };
         let id = callee_def_ids(&expected_identity).ok_or_else(|| {
@@ -3704,6 +4877,22 @@ fn resolve_family_enum_did(tcx: TyCtxt<'_>, kind: &FamilyEnumKind) -> Result<Def
     }
 }
 
+fn is_family_adt_option_of(opt_ty: &FamilyTy, inner: &FamilyTy) -> bool {
+    match opt_ty {
+        FamilyTy::AdtEnum { variants, .. } => match variants.as_slice() {
+            [FamilyTy::Struct { fields: none_fs, .. }, FamilyTy::Struct { fields: some_fs, .. }] => {
+                none_fs.is_empty() && some_fs.as_slice() == [inner.clone()]
+            }
+            _ => false,
+        },
+        FamilyTy::Concrete(c_opt) => match inner {
+            FamilyTy::Concrete(c_inner) => c_opt.adt_option_payload() == Some(c_inner),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn find_sysroot_core_did(tcx: TyCtxt<'_>, target_path: &str) -> Option<DefId> {
     let core_crate = crate::mir_shared::sysroot_core_crate(tcx)?;
     for item in tcx.all_diagnostic_items(()).name_to_id.values() {
@@ -3712,6 +4901,69 @@ fn find_sysroot_core_did(tcx: TyCtxt<'_>, target_path: &str) -> Option<DefId> {
         }
     }
     None
+}
+
+fn is_allowlisted_core_trait_method(core_path: &str, fn_args: ty::GenericArgsRef<'_>) -> bool {
+    match core_path {
+        "core::cmp::PartialEq::eq" => {
+            fn_args.len() == 2 && fn_args[0].as_type().is_some() && fn_args[1].as_type().is_some()
+        }
+        "core::clone::Clone::clone" => fn_args.len() == 1 && fn_args[0].as_type().is_some(),
+        _ => false,
+    }
+}
+
+fn resolve_allowlisted_core_trait_method(
+    tcx: TyCtxt<'_>,
+    method_path: &str,
+    expected_trait_path: &str,
+) -> Result<DefId, String> {
+    let core_crate = crate::mir_shared::sysroot_core_crate(tcx)
+        .ok_or_else(|| format!("missing sysroot `core` crate while resolving `{method_path}`"))?;
+    let (trait_did, method_did) = match (method_path, expected_trait_path) {
+        ("core::cmp::PartialEq::eq", "core::cmp::PartialEq") => {
+            let trait_did = tcx
+                .lang_items()
+                .get(rustc_hir::LangItem::PartialEq)
+                .ok_or_else(|| "missing `PartialEq` lang item".to_owned())?;
+            let method_did = tcx
+                .get_diagnostic_item(rustc_span::sym::cmp_partialeq_eq)
+                .ok_or_else(|| "missing `core::cmp::PartialEq::eq` diagnostic item".to_owned())?;
+            (trait_did, method_did)
+        }
+        ("core::clone::Clone::clone", "core::clone::Clone") => {
+            let trait_did = tcx
+                .get_diagnostic_item(rustc_span::Symbol::intern("Clone"))
+                .ok_or_else(|| "missing `Clone` diagnostic item".to_owned())?;
+            let method_did = tcx
+                .associated_item_def_ids(trait_did)
+                .iter()
+                .copied()
+                .find(|did| core_def_path(tcx, *did).as_deref() == Some("core::clone::Clone::clone"))
+                .ok_or_else(|| "missing `core::clone::Clone::clone` method".to_owned())?;
+            (trait_did, method_did)
+        }
+        _ => {
+            return Err(format!(
+                "sysroot trait method `{method_path}` (trait `{expected_trait_path}`) is not \
+                 allowlisted in family capture"
+            ));
+        }
+    };
+    if trait_did.is_local()
+        || trait_did.krate != core_crate
+        || method_did.is_local()
+        || method_did.krate != core_crate
+        || tcx.trait_of_assoc(method_did) != Some(trait_did)
+        || core_def_path(tcx, trait_did).as_deref() != Some(expected_trait_path)
+        || core_def_path(tcx, method_did).as_deref() != Some(method_path)
+        || tcx.trait_def(trait_did).safety != rustc_hir::Safety::Safe
+    {
+        return Err(format!(
+            "resolved sysroot trait method `{method_path}` failed sysroot/safety verification"
+        ));
+    }
+    Ok(method_did)
 }
 
 fn build_generic_args_from_family_schema<'tcx>(
@@ -3996,8 +5248,38 @@ fn check_keyed_enums(
     ir::check_enum_instance_ids(keyed_enums, &reserved)
 }
 
+fn ensure_reconstructible_generic_args<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    layouts: &[LayoutSlot],
+    enum_layouts: &[EnumLayoutSlot],
+    generic_args: &[FamilyGenericArg],
+) -> Result<(), String> {
+    for arg in generic_args {
+        match arg {
+            FamilyGenericArg::LifetimeErased => {}
+            FamilyGenericArg::Type(fty) => {
+                ensure_reconstructible_family_ty(tcx, layouts, enum_layouts, fty)?;
+            }
+            FamilyGenericArg::LocalZeroVariantEnum { def_path } => {
+                let _ = find_local_enum_by_path(tcx, def_path)?
+                    .ok_or_else(|| format!("missing local zero-variant enum `{def_path}`"))?;
+            }
+            FamilyGenericArg::CoreEnum { kind, args } => {
+                let _ = resolve_family_enum_did(tcx, kind)?;
+                ensure_reconstructible_generic_args(tcx, layouts, enum_layouts, args)?;
+            }
+            FamilyGenericArg::Const(_, kind) => {
+                let _ = reconstruct_ir_ty(tcx, &kind.to_ir_ty())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_reconstructible_family_ty<'tcx>(
     tcx: TyCtxt<'tcx>,
+    layouts: &[LayoutSlot],
+    enum_layouts: &[EnumLayoutSlot],
     fty: &FamilyTy,
 ) -> Result<(), String> {
     match fty {
@@ -4008,17 +5290,50 @@ pub(super) fn ensure_reconstructible_family_ty<'tcx>(
         FamilyTy::Param(_) => Ok(()),
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
-        | FamilyTy::Box(pointee) => ensure_reconstructible_family_ty(tcx, pointee),
-        FamilyTy::Slice(elem) | FamilyTy::Array { elem, .. } | FamilyTy::Vec(elem) => {
-            ensure_reconstructible_family_ty(tcx, elem)
+        | FamilyTy::Box(pointee) => {
+            ensure_reconstructible_family_ty(tcx, layouts, enum_layouts, pointee)
         }
-        FamilyTy::Tuple(fields)
-        | FamilyTy::Struct { fields, .. }
-        | FamilyTy::AdtEnum { variants: fields, .. } => {
+        FamilyTy::Slice(elem) | FamilyTy::Array { elem, .. } | FamilyTy::Vec(elem) => {
+            ensure_reconstructible_family_ty(tcx, layouts, enum_layouts, elem)
+        }
+        FamilyTy::Tuple(fields) => {
             for field in fields {
-                ensure_reconstructible_family_ty(tcx, field)?;
+                ensure_reconstructible_family_ty(tcx, layouts, enum_layouts, field)?;
             }
             Ok(())
+        }
+        FamilyTy::Struct { layout_slot, fields } => {
+            let slot_decl = layouts.get(*layout_slot).ok_or_else(|| {
+                format!("layout slot {layout_slot} out of bounds in reconstruction")
+            })?;
+            match &slot_decl.target {
+                LayoutSlotTarget::LocalStruct { def_path, .. } => {
+                    let _ = find_local_struct_by_path(tcx, def_path)?
+                        .ok_or_else(|| format!("missing local struct `{def_path}`"))?;
+                    ensure_reconstructible_generic_args(
+                        tcx,
+                        layouts,
+                        enum_layouts,
+                        &slot_decl.generic_args,
+                    )
+                }
+                LayoutSlotTarget::SyntheticTuple => {
+                    for field in fields {
+                        ensure_reconstructible_family_ty(tcx, layouts, enum_layouts, field)?;
+                    }
+                    Ok(())
+                }
+                LayoutSlotTarget::EnumVariant { .. } => {
+                    Err("enum variant layout slot is not a standalone rustc type".into())
+                }
+            }
+        }
+        FamilyTy::AdtEnum { enum_layout_slot, .. } => {
+            let eslot = enum_layouts.get(*enum_layout_slot).ok_or_else(|| {
+                format!("enum layout slot {enum_layout_slot} out of bounds in reconstruction")
+            })?;
+            let _ = resolve_family_enum_did(tcx, &eslot.kind)?;
+            ensure_reconstructible_generic_args(tcx, layouts, enum_layouts, &eslot.generic_args)
         }
     }
 }
@@ -4186,13 +5501,14 @@ fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'
             ty::Ty::new_adt(tcx, tcx.adt_def(did), ty::List::empty())
         }
         ir::Ty::AdtEnum(aety) => {
-            let mut local_ids = BTreeSet::new();
-            ty_ir.collect_enum_ids(&mut local_ids);
-            if !local_ids.contains(&aety.layout().id()) {
+            if aety.is_instance() {
                 return Err(format!(
-                    "cannot reconstruct non-local or synthetic payload enum id {}",
+                    "cannot reconstruct generic concrete payload enum id {} without substs",
                     aety.layout().id()
                 ));
+            }
+            if !aety.is_local() {
+                return reconstruct_sysroot_adt_enum_ty(tcx, ty_ir, aety);
             }
             let adt_local = find_local_enum_by_id(tcx, aety.layout().id())?.ok_or_else(|| {
                 format!(
@@ -4872,6 +6188,34 @@ fn rvalue_uses_param_nested(rv: &FamilyRvalue, slot: usize) -> bool {
 /// field projection, cast target, or nested core call). Substituting
 /// `core::ptr::NonNull<U>` for such a slot would violate the top-level-only
 /// `NonNull` invariant enforced by concrete extraction.
+fn generic_args_mention_param(args: &[FamilyGenericArg], slot: usize) -> bool {
+    args.iter().any(|arg| match arg {
+        FamilyGenericArg::Type(t) => family_ty_mentions_param(t, slot),
+        FamilyGenericArg::CoreEnum { args, .. } => generic_args_mention_param(args, slot),
+        FamilyGenericArg::LifetimeErased
+        | FamilyGenericArg::LocalZeroVariantEnum { .. }
+        | FamilyGenericArg::Const(..) => false,
+    })
+}
+
+fn visit_concrete_tys_in_family_generic_args<'a>(
+    args: &'a [FamilyGenericArg],
+    f: &mut impl FnMut(&'a ir::Ty) -> Result<(), String>,
+) -> Result<(), String> {
+    for arg in args {
+        match arg {
+            FamilyGenericArg::Type(fty) => visit_concrete_tys_in_family_ty(fty, f)?,
+            FamilyGenericArg::CoreEnum { args, .. } => {
+                visit_concrete_tys_in_family_generic_args(args, f)?;
+            }
+            FamilyGenericArg::LifetimeErased
+            | FamilyGenericArg::LocalZeroVariantEnum { .. }
+            | FamilyGenericArg::Const(..) => {}
+        }
+    }
+    Ok(())
+}
+
 fn family_uses_param_nested(family: &FamilyBody, slot: usize) -> bool {
     if family.local_tys.iter().any(|t| family_ty_mentions_param_nested(t, slot)) {
         return true;
@@ -4880,6 +6224,19 @@ fn family_uses_param_nested(family: &FamilyBody, slot: usize) -> bool {
         layout_slot.generic_args.iter().any(
             |arg| matches!(arg, FamilyGenericArg::Type(t) if family_ty_mentions_param(t, slot)),
         ) || layout_slot.fields.iter().any(|t| family_ty_mentions_param(t, slot))
+    }) {
+        return true;
+    }
+    if family.schema.callees.iter().any(|callee| match &callee.kind {
+        CalleeSlotKind::Closed { .. } => false,
+        CalleeSlotKind::OpenFamily { callee_args, .. } => {
+            generic_args_mention_param(callee_args, slot)
+        }
+        CalleeSlotKind::TraitMethod { method_args, param_tys, ret_ty, .. } => {
+            generic_args_mention_param(method_args, slot)
+                || param_tys.iter().any(|t| family_ty_mentions_param_nested(t, slot))
+                || family_ty_mentions_param_nested(ret_ty, slot)
+        }
     }) {
         return true;
     }
@@ -4952,13 +6309,15 @@ fn family_uses_param_nested(family: &FamilyBody, slot: usize) -> bool {
                     | FamilyCoreCallOp::SliceIsEmpty(t)
                     | FamilyCoreCallOp::SliceSplitAt { elem: t, .. }
                     | FamilyCoreCallOp::ArrayEq { elem: t, .. }
+                    | FamilyCoreCallOp::StructuralArrayEq { elem: t, .. }
                     | FamilyCoreCallOp::ScalarClone { ty: t } => {
                         family_ty_mentions_param(t, slot)
                     }
                     FamilyCoreCallOp::ResultIsOk { ok_ty, err_ty }
                     | FamilyCoreCallOp::ResultIsErr { ok_ty, err_ty }
                     | FamilyCoreCallOp::TryBranchResult { ok: ok_ty, err: err_ty }
-                    | FamilyCoreCallOp::FromResidualResult { ok: ok_ty, err: err_ty } => {
+                    | FamilyCoreCallOp::FromResidualResult { ok: ok_ty, err: err_ty }
+                    | FamilyCoreCallOp::OptionOkOr { ok: ok_ty, err: err_ty } => {
                         family_ty_mentions_param(ok_ty, slot)
                             || family_ty_mentions_param(err_ty, slot)
                     }
@@ -4974,18 +6333,38 @@ fn family_uses_param_nested(family: &FamilyBody, slot: usize) -> bool {
                     | FamilyCoreCallOp::FloatNextDown { .. }
                     | FamilyCoreCallOp::FloatNextUp { .. }
                     | FamilyCoreCallOp::FloatCopysign { .. }
-                    | FamilyCoreCallOp::UnitPartialEq { .. } => false,
+                    | FamilyCoreCallOp::UnitPartialEq { .. }
+                    | FamilyCoreCallOp::NumCheckedAdd(_)
+                    | FamilyCoreCallOp::NumCheckedSub(_)
+                    | FamilyCoreCallOp::NumCheckedMul(_)
+                    | FamilyCoreCallOp::IntFromInt { .. }
+                    | FamilyCoreCallOp::IntFromBool { .. }
+                    | FamilyCoreCallOp::CmpMin(_)
+                    | FamilyCoreCallOp::CmpMax(_) => false,
                 };
                 op_nested
                     || args.iter().any(|a| operand_uses_param_nested(a, slot))
                     || place_uses_param_nested(dst, slot)
             }
-            FamilyTerminator::Call { args, .. } => {
+            FamilyTerminator::Call { args, .. } | FamilyTerminator::CallNe { args, .. } => {
                 args.iter().any(|a| operand_uses_param_nested(a, slot))
+            }
+            FamilyTerminator::CallVia { via, args, .. } => {
+                let via_nested = match via {
+                    FamilyCallVia::RefPartialEq { .. } | FamilyCallVia::PartialOrd { .. } => false,
+                    FamilyCallVia::BoxClone { pointee } => family_ty_mentions_param(pointee, slot),
+                    FamilyCallVia::OptionClone { opt_ty, inner }
+                    | FamilyCallVia::OptionPartialEq { opt_ty, inner, .. } => {
+                        family_ty_mentions_param(opt_ty, slot)
+                            || family_ty_mentions_param(inner, slot)
+                    }
+                };
+                via_nested || args.iter().any(|a| operand_uses_param_nested(a, slot))
             }
             FamilyTerminator::Drop { place, .. } => place_uses_param_nested(place, slot),
             FamilyTerminator::Goto { .. }
             | FamilyTerminator::Ret
+            | FamilyTerminator::UnwindResume
             | FamilyTerminator::Unreachable
             | FamilyTerminator::Unsupported => false,
         }
@@ -5007,6 +6386,21 @@ fn visit_concrete_tys_in_family_body<'a>(
         }
         for fty in &layout_slot.fields {
             visit_concrete_tys_in_family_ty(fty, f)?;
+        }
+    }
+    for callee in &body.schema.callees {
+        match &callee.kind {
+            CalleeSlotKind::Closed { .. } => {}
+            CalleeSlotKind::OpenFamily { callee_args, .. } => {
+                visit_concrete_tys_in_family_generic_args(callee_args, f)?;
+            }
+            CalleeSlotKind::TraitMethod { method_args, param_tys, ret_ty, .. } => {
+                visit_concrete_tys_in_family_generic_args(method_args, f)?;
+                for pty in param_tys {
+                    visit_concrete_tys_in_family_ty(pty, f)?;
+                }
+                visit_concrete_tys_in_family_ty(ret_ty, f)?;
+            }
         }
     }
     for fty in body
@@ -5201,13 +6595,15 @@ fn visit_concrete_tys_in_family_block<'a>(
                 | FamilyCoreCallOp::SliceIsEmpty(ty)
                 | FamilyCoreCallOp::SliceSplitAt { elem: ty, .. }
                 | FamilyCoreCallOp::ArrayEq { elem: ty, .. }
+                | FamilyCoreCallOp::StructuralArrayEq { elem: ty, .. }
                 | FamilyCoreCallOp::ScalarClone { ty } => {
                     visit_concrete_tys_in_family_ty(ty, f)?;
                 }
                 FamilyCoreCallOp::ResultIsOk { ok_ty, err_ty }
                 | FamilyCoreCallOp::ResultIsErr { ok_ty, err_ty }
                 | FamilyCoreCallOp::TryBranchResult { ok: ok_ty, err: err_ty }
-                | FamilyCoreCallOp::FromResidualResult { ok: ok_ty, err: err_ty } => {
+                | FamilyCoreCallOp::FromResidualResult { ok: ok_ty, err: err_ty }
+                | FamilyCoreCallOp::OptionOkOr { ok: ok_ty, err: err_ty } => {
                     visit_concrete_tys_in_family_ty(ok_ty, f)?;
                     visit_concrete_tys_in_family_ty(err_ty, f)?;
                 }
@@ -5223,14 +6619,37 @@ fn visit_concrete_tys_in_family_block<'a>(
                 | FamilyCoreCallOp::FloatNextDown { .. }
                 | FamilyCoreCallOp::FloatNextUp { .. }
                 | FamilyCoreCallOp::FloatCopysign { .. }
-                | FamilyCoreCallOp::UnitPartialEq { .. } => {}
+                | FamilyCoreCallOp::UnitPartialEq { .. }
+                | FamilyCoreCallOp::NumCheckedAdd(_)
+                | FamilyCoreCallOp::NumCheckedSub(_)
+                | FamilyCoreCallOp::NumCheckedMul(_)
+                | FamilyCoreCallOp::IntFromInt { .. }
+                | FamilyCoreCallOp::IntFromBool { .. }
+                | FamilyCoreCallOp::CmpMin(_)
+                | FamilyCoreCallOp::CmpMax(_) => {}
             }
             for a in args {
                 visit_concrete_tys_in_family_operand(a, f)?;
             }
             visit_concrete_tys_in_family_place(dst, f)?;
         }
-        FamilyTerminator::Call { args, .. } => {
+        FamilyTerminator::Call { args, .. } | FamilyTerminator::CallNe { args, .. } => {
+            for a in args {
+                visit_concrete_tys_in_family_operand(a, f)?;
+            }
+        }
+        FamilyTerminator::CallVia { via, args, .. } => {
+            match via {
+                FamilyCallVia::RefPartialEq { .. } | FamilyCallVia::PartialOrd { .. } => {}
+                FamilyCallVia::BoxClone { pointee } => {
+                    visit_concrete_tys_in_family_ty(pointee, f)?;
+                }
+                FamilyCallVia::OptionClone { opt_ty, inner }
+                | FamilyCallVia::OptionPartialEq { opt_ty, inner, .. } => {
+                    visit_concrete_tys_in_family_ty(opt_ty, f)?;
+                    visit_concrete_tys_in_family_ty(inner, f)?;
+                }
+            }
             for a in args {
                 visit_concrete_tys_in_family_operand(a, f)?;
             }
@@ -5240,6 +6659,7 @@ fn visit_concrete_tys_in_family_block<'a>(
         }
         FamilyTerminator::Goto { .. }
         | FamilyTerminator::Ret
+        | FamilyTerminator::UnwindResume
         | FamilyTerminator::Unreachable
         | FamilyTerminator::Unsupported => {}
     }
@@ -5611,36 +7031,44 @@ fn family_terminator_from_panic_abort(term: &ir::Terminator) -> Result<FamilyTer
     })
 }
 
+fn translate_unwind_terminate_reason(
+    reason: mir::UnwindTerminateReason,
+    what: &str,
+) -> Result<ir::UnwindTerminateReason, String> {
+    match reason {
+        mir::UnwindTerminateReason::Abi => Ok(ir::UnwindTerminateReason::Abi),
+        mir::UnwindTerminateReason::InCleanup => Ok(ir::UnwindTerminateReason::InCleanup),
+        #[allow(unreachable_patterns)]
+        other => Err(format!(
+            "unsupported unwind terminate reason `{other:?}` on {what} in family capture"
+        )),
+    }
+}
+
 fn translate_unwind(
     unwind: mir::UnwindAction,
     what: &str,
-    erased_cleanup_blocks: Option<&[bool]>,
+    mode: UnwindMode<'_>,
 ) -> Result<ir::UnwindAction, String> {
     match unwind {
         mir::UnwindAction::Continue => Ok(ir::UnwindAction::Continue),
         mir::UnwindAction::Unreachable => Ok(ir::UnwindAction::Unreachable),
         mir::UnwindAction::Terminate(reason) => Ok(ir::UnwindAction::Terminate {
-            reason: match reason {
-                mir::UnwindTerminateReason::Abi => ir::UnwindTerminateReason::Abi,
-                mir::UnwindTerminateReason::InCleanup => ir::UnwindTerminateReason::InCleanup,
-                #[allow(unreachable_patterns)]
-                other => {
-                    return Err(format!(
-                        "unsupported unwind terminate reason `{other:?}` on {what} in family \
-                         capture"
-                    ));
-                }
-            },
+            reason: translate_unwind_terminate_reason(reason, what)?,
         }),
-        mir::UnwindAction::Cleanup(target) => {
-            if erased_cleanup_blocks
-                .is_some_and(|blocks| blocks.get(target.as_usize()).copied().unwrap_or(false))
+        mir::UnwindAction::Cleanup(target) => match mode {
+            UnwindMode::EraseDeadCleanup(blocks)
+                if blocks.get(target.as_usize()).copied().unwrap_or(false) =>
             {
                 Ok(ir::UnwindAction::Unreachable)
-            } else {
-                Err(format!("cleanup unwinds on {what} are unsupported in family capture"))
             }
-        }
+            UnwindMode::LiveCleanup(blocks)
+                if blocks.get(target.as_usize()).copied().unwrap_or(false) =>
+            {
+                Ok(ir::UnwindAction::Cleanup { block: target.as_u32() })
+            }
+            _ => Err(format!("cleanup unwinds on {what} are unsupported in family capture")),
+        },
         #[allow(unreachable_patterns)]
         other => Err(format!("unsupported unwind action `{other:?}` on {what} in family capture")),
     }
@@ -5805,6 +7233,206 @@ fn decode_closed_const_lit<'tcx>(
     }
 }
 
+fn reconstruct_sysroot_adt_enum_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty_ir: &ir::Ty,
+    aety: &ir::AdtEnumTy,
+) -> Result<ty::Ty<'tcx>, String> {
+    let target_id = aety.layout().id();
+    let err = || format!("cannot reconstruct non-local or synthetic payload enum id {target_id}");
+    let verify = |cand: ty::Ty<'tcx>| -> bool {
+        crate::extract::types::std_adt_id(cand) == target_id
+            && extract_closed_nested_ty(tcx, cand).ok().as_ref() == Some(ty_ir)
+    };
+    let never_candidates = |field_ir: &ir::Ty| -> Result<Vec<ty::Ty<'tcx>>, String> {
+        let primary = reconstruct_ir_ty(tcx, field_ir)?;
+        let mut cands = vec![primary];
+        if matches!(field_ir, ir::Ty::Never)
+            && let Some(inf_did) = find_sysroot_core_did(tcx, "core::convert::Infallible")
+        {
+            cands.push(ty::Ty::new_adt(tcx, tcx.adt_def(inf_did), ty::List::empty()));
+        }
+        Ok(cands)
+    };
+    if aety.variants().len() == 2
+        && let (Some(v0), Some(v1)) = (aety.variant(0), aety.variant(1))
+    {
+        if v0.fields().is_empty()
+            && v1.fields().len() == 1
+            && let Ok(opt_did) = resolve_family_enum_did(tcx, &FamilyEnumKind::CoreOption)
+        {
+            for inner in never_candidates(&v1.fields()[0])? {
+                let cand = ty::Ty::new_adt(tcx, tcx.adt_def(opt_did), tcx.mk_args(&[inner.into()]));
+                if verify(cand) {
+                    return Ok(cand);
+                }
+            }
+        }
+        if v0.fields().len() == 1 && v1.fields().len() == 1 {
+            let f0_cands = never_candidates(&v0.fields()[0])?;
+            let f1_cands = never_candidates(&v1.fields()[0])?;
+            if let Ok(res_did) = resolve_family_enum_did(tcx, &FamilyEnumKind::CoreResult) {
+                for &f0 in &f0_cands {
+                    for &f1 in &f1_cands {
+                        let cand = ty::Ty::new_adt(
+                            tcx,
+                            tcx.adt_def(res_did),
+                            tcx.mk_args(&[f0.into(), f1.into()]),
+                        );
+                        if verify(cand) {
+                            return Ok(cand);
+                        }
+                    }
+                }
+            }
+            if let Ok(cf_did) = resolve_family_enum_did(tcx, &FamilyEnumKind::CoreControlFlow) {
+                for &f0 in &f0_cands {
+                    for &f1 in &f1_cands {
+                        let cand = ty::Ty::new_adt(
+                            tcx,
+                            tcx.adt_def(cf_did),
+                            tcx.mk_args(&[f1.into(), f0.into()]),
+                        );
+                        if verify(cand) {
+                            return Ok(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(err())
+}
+
+struct PromotedParamIndependenceChecker<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    owner_def: DefId,
+    erased_owner_identity_args: ty::GenericArgsRef<'tcx>,
+    seen_promoteds: BTreeSet<mir::Promoted>,
+    pending_promoteds: Vec<mir::Promoted>,
+    failed: bool,
+}
+
+impl<'tcx> PromotedParamIndependenceChecker<'tcx> {
+    fn check_ty(&mut self, ty: ty::Ty<'tcx>) {
+        if self.failed {
+            return;
+        }
+        let Ok(norm) =
+            self.tcx.try_normalize_erasing_regions(self.typing_env, ty::Unnormalized::new(ty))
+        else {
+            self.failed = true;
+            return;
+        };
+        if norm.has_non_region_param()
+            || norm.has_non_region_infer()
+            || norm.references_error()
+            || norm.has_escaping_bound_vars()
+        {
+            self.failed = true;
+        }
+    }
+
+    fn check_ty_const(&mut self, ct: ty::Const<'tcx>) {
+        if self.failed {
+            return;
+        }
+        let Ok(norm) =
+            self.tcx.try_normalize_erasing_regions(self.typing_env, ty::Unnormalized::new(ct))
+        else {
+            self.failed = true;
+            return;
+        };
+        if norm.has_non_region_param()
+            || norm.has_non_region_infer()
+            || norm.references_error()
+            || norm.has_escaping_bound_vars()
+        {
+            self.failed = true;
+        }
+    }
+
+    fn check_args(&mut self, args: ty::GenericArgsRef<'tcx>) {
+        for arg in args.iter() {
+            if self.failed {
+                return;
+            }
+            match arg.kind() {
+                ty::GenericArgKind::Lifetime(_) => {}
+                ty::GenericArgKind::Type(t) => self.check_ty(t),
+                ty::GenericArgKind::Const(c) => self.check_ty_const(c),
+            }
+        }
+    }
+
+    fn check_mir_const(&mut self, constant: mir::Const<'tcx>) {
+        if self.failed {
+            return;
+        }
+        self.check_ty(constant.ty());
+        match constant {
+            mir::Const::Val(_, _) => {}
+            mir::Const::Ty(_, ct) => self.check_ty_const(ct),
+            mir::Const::Unevaluated(nested_uv, _) => {
+                if nested_uv.def == self.owner_def
+                    && let Some(nested_p) = nested_uv.promoted
+                    && self.tcx.erase_and_anonymize_regions(nested_uv.args)
+                        == self.erased_owner_identity_args
+                {
+                    if self.seen_promoteds.insert(nested_p) {
+                        self.pending_promoteds.push(nested_p);
+                    }
+                } else {
+                    self.check_args(nested_uv.args);
+                }
+            }
+        }
+    }
+}
+
+impl<'tcx> MirVisitor<'tcx> for PromotedParamIndependenceChecker<'tcx> {
+    fn visit_ty(&mut self, ty: ty::Ty<'tcx>, _ctx: mir::visit::TyContext) {
+        self.check_ty(ty);
+    }
+
+    fn visit_ty_const(&mut self, ct: ty::Const<'tcx>, _location: mir::Location) {
+        self.check_ty_const(ct);
+    }
+
+    fn visit_args(&mut self, args: &ty::GenericArgsRef<'tcx>, _location: mir::Location) {
+        self.check_args(*args);
+    }
+
+    fn visit_const_operand(
+        &mut self,
+        constant: &mir::ConstOperand<'tcx>,
+        _location: mir::Location,
+    ) {
+        self.check_mir_const(constant.const_);
+    }
+
+    fn visit_statement_debuginfo(
+        &mut self,
+        _stmt_debuginfo: &mir::StmtDebugInfo<'tcx>,
+        _location: mir::Location,
+    ) {
+    }
+
+    fn visit_ascribe_user_ty(
+        &mut self,
+        place: &mir::Place<'tcx>,
+        variance: ty::Variance,
+        _user_ty: &mir::UserTypeProjection,
+        location: mir::Location,
+    ) {
+        self.visit_place(
+            place,
+            mir::visit::PlaceContext::NonUse(mir::visit::NonUseContext::AscribeUserTy(variance)),
+            location,
+        );
+    }
+}
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{path::PathBuf, sync::Mutex};
@@ -5948,7 +7576,7 @@ pub fn core_call_helper<T>(out: &mut usize, pair: (u32, u32)) -> usize {
                 fn_span,
             };
             let call_err = ctx
-                .lower_terminator(&mir_body, &projected_call)
+                .lower_terminator(&mir_body, mir::START_BLOCK, false, &projected_call)
                 .expect_err("returning CoreCall with projected destination must fail closed");
             assert!(
                 call_err.contains("projected destination"),
@@ -5973,7 +7601,7 @@ pub fn core_call_helper<T>(out: &mut usize, pair: (u32, u32)) -> usize {
                 async_fut: None,
             };
             let drop_err = ctx
-                .lower_terminator(&mir_body, &projected_drop)
+                .lower_terminator(&mir_body, mir::START_BLOCK, false, &projected_drop)
                 .expect_err("projected Drop on non-drop place must fail closed");
             assert!(
                 drop_err.contains("projected Drop"),
@@ -6081,7 +7709,7 @@ pub fn unsize_nn<T>(x: NonNull<[u8; 2]>, _y: *const T) -> NonNull<[u8]> {
             let cleanup_err = translate_unwind(
                 mir::UnwindAction::Cleanup(mir::BasicBlock::from_u32(0)),
                 "call",
-                None,
+                UnwindMode::RefuseCleanup,
             )
             .expect_err("cleanup unwind must fail closed");
             assert!(cleanup_err.contains("cleanup unwinds"), "unexpected error: {cleanup_err}");
@@ -6120,7 +7748,7 @@ pub fn unsize_nn<T>(x: NonNull<[u8; 2]>, _y: *const T) -> NonNull<[u8]> {
                 imaginary_target: mir::BasicBlock::from_u32(0),
             };
             let term_err = ctx
-                .lower_terminator(&mir_body, &term)
+                .lower_terminator(&mir_body, mir::START_BLOCK, false, &term)
                 .expect_err("FalseEdge terminator must fail closed");
             assert!(term_err.contains("unsupported terminator"), "unexpected error: {term_err}");
 
@@ -6297,20 +7925,38 @@ pub fn nested_nn_nn<T>(x: NonNull<NonNull<T>>) -> NonNull<NonNull<T>> {
     fn cleanup_unwind_edge_requires_erased_target_in_family() {
         let bb0 = mir::BasicBlock::from_u32(0);
         let bb1 = mir::BasicBlock::from_u32(1);
+        let bb2 = mir::BasicBlock::from_u32(2);
+        let erase = UnwindMode::EraseDeadCleanup(&[false, true]);
         assert_eq!(
-            translate_unwind(mir::UnwindAction::Cleanup(bb1), "drop", Some(&[false, true])),
+            translate_unwind(mir::UnwindAction::Cleanup(bb1), "drop", erase),
             Ok(ir::UnwindAction::Unreachable)
         );
-        let err = translate_unwind(mir::UnwindAction::Cleanup(bb0), "drop", Some(&[false, true]))
+        let err = translate_unwind(mir::UnwindAction::Cleanup(bb0), "drop", erase)
             .expect_err("cleanup unwind targeting non-erased block must fail closed");
         assert!(err.contains("cleanup unwinds"), "unexpected error: {err}");
-        let err = translate_unwind(mir::UnwindAction::Cleanup(bb1), "drop", None)
-            .expect_err("cleanup unwind without erased cleanup map must fail closed");
+        let err = translate_unwind(mir::UnwindAction::Cleanup(bb2), "drop", erase)
+            .expect_err("cleanup unwind targeting out-of-bounds block must fail closed");
+        assert!(err.contains("cleanup unwinds"), "unexpected error: {err}");
+
+        let live = UnwindMode::LiveCleanup(&[false, true]);
+        assert_eq!(
+            translate_unwind(mir::UnwindAction::Cleanup(bb1), "drop", live),
+            Ok(ir::UnwindAction::Cleanup { block: 1 })
+        );
+        let err = translate_unwind(mir::UnwindAction::Cleanup(bb0), "drop", live)
+            .expect_err("live cleanup unwind targeting non-cleanup block must fail closed");
+        assert!(err.contains("cleanup unwinds"), "unexpected error: {err}");
+        let err = translate_unwind(mir::UnwindAction::Cleanup(bb2), "drop", live)
+            .expect_err("live cleanup unwind targeting out-of-bounds block must fail closed");
+        assert!(err.contains("cleanup unwinds"), "unexpected error: {err}");
+
+        let err = translate_unwind(mir::UnwindAction::Cleanup(bb1), "drop", UnwindMode::RefuseCleanup)
+            .expect_err("cleanup unwind under RefuseCleanup must fail closed");
         assert!(err.contains("cleanup unwinds"), "unexpected error: {err}");
     }
 
     #[test]
-    fn unwind_cleanup_block_in_family_fails_closed() {
+    fn unwind_cleanup_block_in_family_preserves_live_cleanup() {
         let _guard = TEST_COMPILER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static USING_INTERNAL_FEATURES: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
@@ -6368,10 +8014,68 @@ pub fn drop_two_boxes<T>(x: Box<T>, y: Box<T>) -> Box<T> {
                     mir_body.basic_blocks.iter().any(|bb| bb.is_cleanup),
                     "expected drop_two_boxes to contain at least one cleanup block"
                 );
+                let mut check_ctx = LoweringCtx::new(tcx, func).expect("init LoweringCtx");
+                let err_resume = check_ctx
+                    .lower_terminator(
+                        &mir_body,
+                        mir::START_BLOCK,
+                        false,
+                        &mir::TerminatorKind::UnwindResume,
+                    )
+                    .expect_err("UnwindResume outside cleanup block must fail closed");
+                assert!(err_resume.contains("UnwindResume"), "unexpected error: {err_resume}");
+                let err_term = check_ctx
+                    .lower_terminator(
+                        &mir_body,
+                        mir::START_BLOCK,
+                        false,
+                        &mir::TerminatorKind::UnwindTerminate(
+                            mir::UnwindTerminateReason::InCleanup,
+                        ),
+                    )
+                    .expect_err("UnwindTerminate outside cleanup block must fail closed");
+                assert!(err_term.contains("UnwindTerminate"), "unexpected error: {err_term}");
+                let err_ret = check_ctx
+                    .lower_terminator(
+                        &mir_body,
+                        mir::BasicBlock::from_u32(1),
+                        true,
+                        &mir::TerminatorKind::Return,
+                    )
+                    .expect_err("Return inside cleanup block must fail closed");
+                assert!(
+                    err_ret.contains("Return terminator in cleanup"),
+                    "unexpected error: {err_ret}"
+                );
                 drop(mir_body);
-                let err = lower_family(tcx, func)
-                    .expect_err("-Cpanic=unwind cleanup blocks must fail closed in lower_family");
-                assert!(err.contains("cleanup block"), "unexpected error: {err}");
+
+                let family = lower_family(tcx, func)
+                    .expect("-Cpanic=unwind cleanup blocks must lower live in lower_family");
+                assert!(
+                    family.blocks.iter().any(|b| b.cleanup),
+                    "expected live cleanup=true block under -Cpanic=unwind"
+                );
+                assert!(
+                    family.blocks.iter().any(|b| {
+                        b.cleanup && matches!(b.terminator, FamilyTerminator::UnwindResume)
+                    }),
+                    "expected UnwindResume terminator in cleanup block under -Cpanic=unwind"
+                );
+
+                let u32_inst = ty::Instance::try_resolve(
+                    tcx,
+                    TypingEnv::fully_monomorphized(),
+                    func.to_def_id(),
+                    tcx.mk_args(&[tcx.types.u32.into()]),
+                )
+                .expect("resolve drop_two_boxes::<u32>")
+                .expect("resolved drop_two_boxes::<u32>");
+                let ga = extract_closed_gen_args(tcx, &family, u32_inst, &|_| None)
+                    .expect("extract GenArgs for drop_two_boxes::<u32>");
+                let concrete = crate::family::parity::extract_concrete_body(tcx, u32_inst, &|_| None)
+                    .expect("extract concrete drop_two_boxes::<u32>");
+                crate::family::parity::check_parity(&family, &ga, &concrete)
+                    .expect("live -Cpanic=unwind cleanup family must match concrete capture");
             });
         });
     }
@@ -6406,7 +8110,7 @@ pub fn zeroed_generic<T>() -> T {
                 })
                 .expect("find core::mem::zeroed call terminator");
             let err = ctx
-                .lower_terminator(&mir_body, &call_term)
+                .lower_terminator(&mir_body, mir::START_BLOCK, false, &call_term)
                 .expect_err("core::mem::zeroed::<NonNull<T>> must fail closed");
             assert!(err.contains("null NonNull"), "unexpected zeroed NonNull error: {err}");
 
@@ -6426,7 +8130,7 @@ pub fn zeroed_generic<T>() -> T {
                 })
                 .expect("find generic core::mem::zeroed call terminator");
             let lowered_term = gen_ctx
-                .lower_terminator(&gen_body, &gen_call)
+                .lower_terminator(&gen_body, mir::START_BLOCK, false, &gen_call)
                 .expect("lower open core::mem::zeroed::<T>");
             assert!(
                 matches!(

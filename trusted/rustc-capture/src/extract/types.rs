@@ -2298,7 +2298,7 @@ pub(super) fn std_adt_key(t: ty::Ty<'_>) -> String {
 /// canonical monomorphic type ([`std_adt_key`]). Such a type is not a
 /// crate-local definition, so no nominal collision check applies; `MirTy.beq`
 /// compares its whole layout and variants.
-pub(super) fn std_adt_id(t: ty::Ty<'_>) -> u32 {
+pub(crate) fn std_adt_id(t: ty::Ty<'_>) -> u32 {
     ir::synthetic_struct_id(&std_adt_key(t))
 }
 

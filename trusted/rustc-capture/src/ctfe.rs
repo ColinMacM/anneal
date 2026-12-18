@@ -1483,6 +1483,61 @@ pub(crate) fn eval_mir_const_audited<'tcx>(
     Ok(val)
 }
 
+/// Evaluate and strictly audit a parameter-independent promoted MIR constant
+/// (`Const::Unevaluated(uv, _)` with `uv.promoted.is_some()`) inside an
+/// uninstantiated generic body, after the caller has verified that the
+/// constant's normalized type and transitive promoted MIR body contain no
+/// non-region generic parameters.
+pub(crate) fn eval_param_independent_promoted_audited<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner_def: DefId,
+    constant: mir::Const<'tcx>,
+    span: Span,
+) -> Result<ConstValue> {
+    let mir::Const::Unevaluated(uv, raw_ty) = constant else {
+        return Err(format!("expected unevaluated promoted constant, got `{constant:?}`"));
+    };
+    if uv.promoted.is_none() {
+        return Err(format!("expected promoted constant, got `{constant:?}`"));
+    }
+    if raw_ty.has_non_region_param()
+        || raw_ty.has_non_region_infer()
+        || raw_ty.references_error()
+        || uv.args.has_non_region_infer()
+        || uv.args.references_error()
+    {
+        return Err(format!("uninstantiated or erroneous promoted constant: {constant:?}"));
+    }
+    let audit_owner = LOCAL_CRATE.as_def_id();
+    let mut ty_summary = CtfeBodySummary::default();
+    scan_ty(tcx, audit_owner, "MIR constant", raw_ty, &mut ty_summary);
+    scan_generic_args(tcx, audit_owner, "MIR constant", uv.args, &mut ty_summary);
+    if let Some(v) = ty_summary.violations.first() {
+        with_state(|s| s.selected_violations.insert(v.message.clone()));
+        return Err(v.message.clone());
+    }
+    if !ty_summary.callees.is_empty() {
+        with_state(|s| s.selected_const_roots.extend(ty_summary.callees));
+    }
+    record_selected_const_root(uv.def, uv.promoted);
+    let eval_env = TypingEnv::post_analysis(tcx, owner_def);
+    let val = tcx
+        .const_eval_resolve(eval_env, uv, span)
+        .map_err(|err| format!("unevaluated promoted constant failed CTFE: {err:?}"))?;
+    let mut val_summary = CtfeBodySummary::default();
+    if !is_rodata_static_ref(tcx, val) {
+        scan_const_val(tcx, audit_owner, "MIR constant", val, false, &mut val_summary);
+    }
+    if let Some(v) = val_summary.violations.first() {
+        with_state(|s| s.selected_violations.insert(v.message.clone()));
+        return Err(v.message.clone());
+    }
+    if !val_summary.callees.is_empty() {
+        with_state(|s| s.selected_const_roots.extend(val_summary.callees));
+    }
+    Ok(val)
+}
+
 fn check_diverging_fndef<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,

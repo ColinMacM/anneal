@@ -1267,6 +1267,14 @@ impl AdtEnumTy {
         &self.layout
     }
 
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
+    pub fn is_instance(&self) -> bool {
+        self.instance.is_some()
+    }
+
     pub fn variants(&self) -> &[Ty] {
         &self.variants
     }
@@ -1757,6 +1765,21 @@ impl Ty {
             | Self::DynMetadata { .. }
             | Self::UnsafeCell { .. }
             | Self::Atomic { .. } => false,
+        }
+    }
+
+    pub fn is_structural_array_eq_elem(&self) -> bool {
+        match self {
+            Self::Bool
+            | Self::Int(_)
+            | Self::Float { .. }
+            | Self::Char
+            | Self::Ordering
+            | Self::Unit
+            | Self::Enum(_) => true,
+            Self::Array { elem, .. } => elem.is_structural_array_eq_elem(),
+            Self::Struct(sty) => sty.fields().iter().all(Self::is_structural_array_eq_elem),
+            _ => false,
         }
     }
 

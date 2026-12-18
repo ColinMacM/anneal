@@ -99,15 +99,9 @@ pub fn extract_concrete_body<'tcx>(
         crate::capture::FeaturePolicy::Normal(&[]),
         false,
     )?;
-    if !extracted.instances().is_empty() {
-        return Err(format!(
-            "concrete instance `{}` unexpectedly requires transitive generic instances",
-            instance_path(tcx, instance)
-        ));
-    }
     let mut body_indices: BTreeMap<u32, usize> = BTreeMap::new();
     let mut seen_callee_identities: BTreeMap<String, LocalDefId> = BTreeMap::new();
-    let mut seen_body_indices: BTreeMap<usize, LocalDefId> = BTreeMap::new();
+    let mut seen_body_indices: BTreeMap<usize, String> = BTreeMap::new();
     for &callee in extracted.local_callees() {
         if body_indices.contains_key(&callee.local_def_index.as_u32()) {
             continue;
@@ -127,17 +121,40 @@ pub fn extract_concrete_body<'tcx>(
         let body_idx = callee_def_ids(&identity).ok_or_else(|| {
             format!("missing DefId mapping for concrete local callee `{identity}`")
         })?;
-        if let Some(prev_callee) = seen_body_indices.insert(body_idx, callee)
-            && prev_callee != callee
+        if let Some(prev_ident) = seen_body_indices.get(&body_idx)
+            && prev_ident != &identity
         {
             return Err(format!(
-                "distinct concrete local callees {prev_callee:?} and {callee:?} mapped to the \
-                 same body index {body_idx}"
+                "distinct concrete callees `{prev_ident}` and `{identity}` mapped to the same \
+                 body index {body_idx}"
             ));
         }
+        seen_body_indices.insert(body_idx, identity);
         body_indices.insert(callee.local_def_index.as_u32(), body_idx);
     }
-    let (body, _) = extracted.resolve(&body_indices, &[])?;
+    let mut instance_body_indices: Vec<usize> = Vec::with_capacity(extracted.instances().len());
+    for &inst in extracted.instances() {
+        check_args_not_shadowing_external_crate(
+            tcx,
+            inst.args,
+            &format!("concrete instance callee `{}`", instance_path(tcx, inst)),
+        )?;
+        let identity = format!("rust-path-v1::{}", instance_path(tcx, inst));
+        let body_idx = callee_def_ids(&identity).ok_or_else(|| {
+            format!("missing DefId mapping for concrete instance callee `{identity}`")
+        })?;
+        if let Some(prev_ident) = seen_body_indices.get(&body_idx)
+            && prev_ident != &identity
+        {
+            return Err(format!(
+                "distinct concrete callees `{prev_ident}` and `{identity}` mapped to the same \
+                 body index {body_idx}"
+            ));
+        }
+        seen_body_indices.insert(body_idx, identity);
+        instance_body_indices.push(body_idx);
+    }
+    let (body, _) = extracted.resolve(&body_indices, &instance_body_indices)?;
     let (local_structs, local_enums) = collect_local_nominal_ids(tcx);
     let mut used_structs = BTreeSet::new();
     let mut used_enums = BTreeSet::new();
@@ -245,6 +262,14 @@ pub fn compare_normalized_bodies(
     }
 
     for (bb, (fb, cb)) in fam_blocks.iter().zip(&con_blocks).enumerate() {
+        if fb.cleanup != cb.cleanup {
+            return Err(format!(
+                "parity cleanup flag mismatch in `{}` bb{bb}: family {} vs concrete {}",
+                concrete.identity(),
+                fb.cleanup,
+                cb.cleanup
+            ));
+        }
         if fb.statements != cb.statements {
             return Err(format!(
                 "parity statement mismatch in `{}` bb{bb}:\n  family:   {:?}\n  concrete: {:?}",
@@ -291,7 +316,7 @@ fn normalize_blocks(body: &ir::Body) -> Result<Vec<ir::Block>, String> {
             .map(|stmt| normalize_statement(local_tys, stmt))
             .collect::<Result<Vec<_>, _>>()?;
         let terminator = normalize_terminator(local_tys, &blk.terminator)?;
-        out.push(ir::Block { statements, terminator, cleanup: false });
+        out.push(ir::Block { statements, terminator, cleanup: blk.cleanup });
     }
     Ok(out)
 }

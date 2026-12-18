@@ -223,7 +223,7 @@ pub struct FamilyEnumLayoutVal {
     pub instance: Option<(String, u32)>,
 }
 
-/// Linking discipline for a crate-local callee slot in `GenArgs.callees`.
+/// Linking discipline for a callee slot in `GenArgs.callees`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CalleeSlotKind {
     /// Non-generic crate-local function or closed concrete instantiation
@@ -235,6 +235,15 @@ pub enum CalleeSlotKind {
         callee_slug: String,
         /// Maps caller's generic args to callee's `ty` and `const` args.
         callee_args: Vec<FamilyGenericArg>,
+    },
+    /// Open call to a safe trait method whose resolved crate-local impl body
+    /// depends on the caller's generic arguments.
+    TraitMethod {
+        trait_def_path: String,
+        is_local_trait: bool,
+        method_args: Vec<FamilyGenericArg>,
+        param_tys: Vec<FamilyTy>,
+        ret_ty: FamilyTy,
     },
 }
 
@@ -741,7 +750,16 @@ pub enum FamilyCoreCallOp {
     TryBranchResult { ok: FamilyTy, err: FamilyTy },
     FromResidualResult { ok: FamilyTy, err: FamilyTy },
     UnitPartialEq { is_ne: bool },
+    OptionOkOr { ok: FamilyTy, err: FamilyTy },
+    NumCheckedAdd(ir::IntTy),
+    NumCheckedSub(ir::IntTy),
+    NumCheckedMul(ir::IntTy),
+    IntFromInt { src: ir::IntTy, dst: ir::IntTy },
+    IntFromBool { dst: ir::IntTy },
+    CmpMin(ir::IntTy),
+    CmpMax(ir::IntTy),
     ArrayEq { elem: FamilyTy, len: FamilyArrayLen },
+    StructuralArrayEq { elem: FamilyTy, len: FamilyArrayLen },
     ScalarClone { ty: FamilyTy },
 }
 
@@ -804,6 +822,17 @@ impl FamilyCoreCallOp {
             Self::FloatNextDown { width } => ir::CoreCallOp::FloatNextDown { width: *width },
             Self::FloatNextUp { width } => ir::CoreCallOp::FloatNextUp { width: *width },
             Self::FloatCopysign { width } => ir::CoreCallOp::FloatCopysign { width: *width },
+            Self::OptionOkOr { ok, err } => ir::CoreCallOp::OptionOkOr {
+                ok: ok.instantiate(args)?,
+                err: err.instantiate(args)?,
+            },
+            Self::NumCheckedAdd(ity) => ir::CoreCallOp::NumCheckedAdd(*ity),
+            Self::NumCheckedSub(ity) => ir::CoreCallOp::NumCheckedSub(*ity),
+            Self::NumCheckedMul(ity) => ir::CoreCallOp::NumCheckedMul(*ity),
+            Self::IntFromInt { src, dst } => ir::CoreCallOp::IntFromInt { src: *src, dst: *dst },
+            Self::IntFromBool { dst } => ir::CoreCallOp::IntFromBool { dst: *dst },
+            Self::CmpMin(ity) => ir::CoreCallOp::CmpMin(*ity),
+            Self::CmpMax(ity) => ir::CoreCallOp::CmpMax(*ity),
             Self::ResultIsOk { ok_ty, err_ty } => ir::CoreCallOp::ResultIsOk {
                 ok_ty: ok_ty.instantiate(args)?,
                 err_ty: err_ty.instantiate(args)?,
@@ -825,7 +854,43 @@ impl FamilyCoreCallOp {
                 elem: elem.instantiate(args)?,
                 len: len.instantiate(args)?,
             },
+            Self::StructuralArrayEq { elem, len } => ir::CoreCallOp::StructuralArrayEq {
+                elem: elem.instantiate(args)?,
+                len: len.instantiate(args)?,
+            },
             Self::ScalarClone { ty } => ir::CoreCallOp::ScalarClone { ty: ty.instantiate(args)? },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilyCallVia {
+    RefPartialEq { negate: bool },
+    BoxClone { pointee: FamilyTy },
+    PartialOrd { greater: bool, or_equal: bool },
+    OptionClone { opt_ty: FamilyTy, inner: FamilyTy },
+    OptionPartialEq { opt_ty: FamilyTy, inner: FamilyTy, negate: bool },
+}
+
+impl FamilyCallVia {
+    pub fn instantiate(&self, args: &FamilyGenArgs) -> Result<ir::CallVia, String> {
+        Ok(match self {
+            Self::RefPartialEq { negate } => ir::CallVia::RefPartialEq { negate: *negate },
+            Self::BoxClone { pointee } => {
+                ir::CallVia::BoxClone { pointee: pointee.instantiate(args)? }
+            }
+            Self::PartialOrd { greater, or_equal } => {
+                ir::CallVia::PartialOrd { greater: *greater, or_equal: *or_equal }
+            }
+            Self::OptionClone { opt_ty, inner } => ir::CallVia::OptionClone {
+                opt_ty: opt_ty.instantiate(args)?,
+                inner: inner.instantiate(args)?,
+            },
+            Self::OptionPartialEq { opt_ty, inner, negate } => ir::CallVia::OptionPartialEq {
+                opt_ty: opt_ty.instantiate(args)?,
+                inner: inner.instantiate(args)?,
+                negate: *negate,
+            },
         })
     }
 }
@@ -861,12 +926,28 @@ pub enum FamilyTerminator {
         target: Option<u32>,
         unwind: ir::UnwindAction,
     },
+    CallNe {
+        callee_slot: usize,
+        args: Vec<FamilyOperand>,
+        dst: u32,
+        target: Option<u32>,
+        unwind: ir::UnwindAction,
+    },
+    CallVia {
+        via: FamilyCallVia,
+        callee_slot: usize,
+        args: Vec<FamilyOperand>,
+        dst: u32,
+        target: Option<u32>,
+        unwind: ir::UnwindAction,
+    },
     Drop {
         place: FamilyPlace,
         target: u32,
         unwind: ir::UnwindAction,
     },
     Ret,
+    UnwindResume,
     Unreachable,
     Unsupported,
 }
@@ -913,12 +994,46 @@ impl FamilyTerminator {
                     unwind: *unwind,
                 }
             }
+            Self::CallNe { callee_slot, args, dst, target, unwind } => {
+                let &eq_callee = gen_args
+                    .callees
+                    .get(*callee_slot)
+                    .ok_or_else(|| format!("missing callee slot {callee_slot} in GenArgs"))?;
+                ir::Terminator::CallNe {
+                    eq_callee,
+                    args: args
+                        .iter()
+                        .map(|a| a.instantiate(gen_args))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    dst: *dst,
+                    target: *target,
+                    unwind: *unwind,
+                }
+            }
+            Self::CallVia { via, callee_slot, args, dst, target, unwind } => {
+                let &callee = gen_args
+                    .callees
+                    .get(*callee_slot)
+                    .ok_or_else(|| format!("missing callee slot {callee_slot} in GenArgs"))?;
+                ir::Terminator::CallVia {
+                    via: via.instantiate(gen_args)?,
+                    callee,
+                    args: args
+                        .iter()
+                        .map(|a| a.instantiate(gen_args))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    dst: *dst,
+                    target: *target,
+                    unwind: *unwind,
+                }
+            }
             Self::Drop { place, target, unwind } => ir::Terminator::Drop {
                 place: place.instantiate(gen_args)?,
                 target: *target,
                 unwind: *unwind,
             },
             Self::Ret => ir::Terminator::Ret,
+            Self::UnwindResume => ir::Terminator::UnwindResume,
             Self::Unreachable => ir::Terminator::Unreachable,
             Self::Unsupported => ir::Terminator::Unsupported,
         })
@@ -929,6 +1044,7 @@ impl FamilyTerminator {
 pub struct FamilyBlock {
     pub statements: Vec<FamilyStatement>,
     pub terminator: FamilyTerminator,
+    pub cleanup: bool,
 }
 
 /// Open `GenArgs`-parameterized MIR body for a crate-local generic item.
@@ -992,7 +1108,7 @@ impl FamilyBody {
                     .map(|stmt| stmt.instantiate(&local_tys, args))
                     .collect::<Result<Vec<_>, _>>()?;
                 let terminator = blk.terminator.instantiate(args)?;
-                Ok(ir::Block { statements, terminator, cleanup: false })
+                Ok(ir::Block { statements, terminator, cleanup: blk.cleanup })
             })
             .collect::<Result<Vec<_>, String>>()?;
 

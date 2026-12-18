@@ -2705,6 +2705,13 @@ impl Body {
                             && **pt2 == (Ty::Array { elem: Box::new(elem.clone()), len: *len })
                             && dst_ty == Ty::Bool => {}
                         (
+                            CoreCallOp::StructuralArrayEq { elem, len },
+                            [Ty::Ref { pointee: pt1, .. }, Ty::Ref { pointee: pt2, .. }],
+                        ) if elem.is_structural_array_eq_elem()
+                            && **pt1 == (Ty::Array { elem: Box::new(elem.clone()), len: *len })
+                            && **pt2 == (Ty::Array { elem: Box::new(elem.clone()), len: *len })
+                            && dst_ty == Ty::Bool => {}
+                        (
                             CoreCallOp::SliceIndexRange { mutability, elem },
                             [Ty::Ref { mutability: in_mut, pointee }, Ty::Range { elem: idx_ty }],
                         ) if **idx_ty == usize_ty
@@ -3910,6 +3917,36 @@ impl Body {
                                 ));
                             }
                         }
+                        CallVia::OptionClone { opt_ty, inner } => {
+                            let self_ty = Ty::Ref {
+                                mutability: Mutability::Shared,
+                                pointee: Box::new(opt_ty.clone()),
+                            };
+                            if opt_ty.adt_option_payload() != Some(inner)
+                                || arg_tys != [self_ty]
+                                || dst_ty != opt_ty
+                                || target.is_none()
+                            {
+                                return Err(format!(
+                                    "invalid Option::clone call {arg_tys:?} -> {dst_ty:?}"
+                                ));
+                            }
+                        }
+                        CallVia::OptionPartialEq { opt_ty, inner, .. } => {
+                            let self_ty = Ty::Ref {
+                                mutability: Mutability::Shared,
+                                pointee: Box::new(opt_ty.clone()),
+                            };
+                            if opt_ty.adt_option_payload() != Some(inner)
+                                || arg_tys != [self_ty.clone(), self_ty]
+                                || *dst_ty != Ty::Bool
+                                || target.is_none()
+                            {
+                                return Err(format!(
+                                    "invalid Option::PartialEq call {arg_tys:?} -> {dst_ty:?}"
+                                ));
+                            }
+                        }
                     }
                     if let Some(target_block) = target {
                         check_normal_edge(block.cleanup, *target_block)?;
@@ -4587,6 +4624,7 @@ impl Body {
                         | CoreCallOp::MemAlignOfVal { pointee: ty }
                         | CoreCallOp::BoxNew { pointee: ty }
                         | CoreCallOp::ArrayEq { elem: ty, .. }
+                        | CoreCallOp::StructuralArrayEq { elem: ty, .. }
                         | CoreCallOp::SliceGet { elem: ty }
                         | CoreCallOp::SliceIterNew { elem: ty }
                         | CoreCallOp::SliceIterNext { elem: ty }
@@ -4759,6 +4797,11 @@ impl Body {
                     match via {
                         CallVia::RefPartialEq { .. } | CallVia::PartialOrd { .. } => {}
                         CallVia::BoxClone { pointee } => f(pointee),
+                        CallVia::OptionClone { opt_ty, inner }
+                        | CallVia::OptionPartialEq { opt_ty, inner, .. } => {
+                            f(opt_ty);
+                            f(inner);
+                        }
                     }
                     for a in args {
                         a.for_each_ty(f);

@@ -1549,6 +1549,20 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                         len: n1,
                     })
                 }
+                (
+                    ir::Ty::Array { elem: e1, len: n1 },
+                    ir::Ty::Array { elem: e2, len: n2 },
+                ) if e1 == e2
+                    && n1 == n2
+                    && e1.is_structural_array_eq_elem()
+                    && let ty::Array(elem_raw, _) = *self_raw.kind()
+                    && super::verify_structural_partial_eq_ty(tcx, typing_env, elem_raw).is_ok() =>
+                {
+                    Ok(ir::CoreCallOp::StructuralArrayEq {
+                        elem: *e1,
+                        len: n1,
+                    })
+                }
                 (s, r) => Err(format!(
                     "unsupported PartialEq::eq types ({s:?}, {r:?})"
                 )),

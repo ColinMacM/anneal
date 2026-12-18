@@ -303,6 +303,51 @@ theorem canary_contradictory_hyp_not_witnessed (family : BodyFamily) :
       | intro _ h3 =>
         exact h3.2.2
 
+/-- `HypClass.programLink` obligation for an open safe trait-method callee slot
+in `GenArgs.callees`: binds `calleeId` to a safe `extern "Rust"`, Profile v2
+call-admitted `Body` in `p.bodies` whose return local (`locals[0]`) and
+parameter locals (`locals[1..=argumentCount]`) match `(retTy, paramTys)`. -/
+def TraitCalleeLinkedV2 (p : Program) (calleeId : DefId)
+    (paramTys : List MirTy) (retTy : MirTy) : Prop :=
+  ∃ calleeBody : Body,
+    Trusted.MirSemantics.getElem? p.bodies calleeId = some calleeBody ∧
+    calleeBody.isUnsafe = false ∧
+    calleeBody.abi = AbiKind.rust ∧
+    calleeBody.argumentCount = paramTys.length ∧
+    Trusted.MirSemantics.getElem? calleeBody.locals 0 = some retTy ∧
+    (calleeBody.locals.drop 1).take calleeBody.argumentCount = paramTys ∧
+    Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true
+
+/-- Every body linked by `TraitCalleeLinkedV2` has an admitted Profile v2 ABI
+and passes `bodyCallAdmittedV2`. -/
+theorem traitCalleeLinkedV2_abi_admitted {p : Program} {cid : DefId}
+    {paramTys : List MirTy} {retTy : MirTy}
+    (h : TraitCalleeLinkedV2 p cid paramTys retTy) :
+    ∃ calleeBody : Body,
+      Trusted.MirSemantics.getElem? p.bodies cid = some calleeBody ∧
+      Trusted.MirSemantics.abiAdmittedV2 calleeBody.abi = true ∧
+      Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true := by
+  cases h with
+  | intro b hb =>
+    refine ⟨b, hb.1, ?_, hb.2.2.2.2.2.2⟩
+    rw [hb.2.2.1]
+    rfl
+
+/-- Negative canary: an `unsafe fn` body cannot satisfy `TraitCalleeLinkedV2`. -/
+theorem canary_traitCalleeLinkedV2_rejects_unsafe
+    {p : Program} {cid : DefId} {b : Body}
+    {paramTys : List MirTy} {retTy : MirTy}
+    (hAt : Trusted.MirSemantics.getElem? p.bodies cid = some b)
+    (hUnsafe : b.isUnsafe = true) :
+    ¬ TraitCalleeLinkedV2 p cid paramTys retTy := by
+  intro h
+  cases h with
+  | intro b' hb' =>
+    have hEq : b' = b := Option.some.inj (Eq.trans hb'.1.symm hAt)
+    have hFalse : b'.isUnsafe = false := hb'.2.1
+    rw [hEq, hUnsafe] at hFalse
+    nomatch hFalse
+
 /-- Negative canary: an instance-scoped claim over `[u32]` cannot be cited at
 `u64`. -/
 theorem canary_unlisted_instance_rejected :

@@ -555,6 +555,10 @@ pub enum CoreCallOp {
         elem: Ty,
         len: usize,
     },
+    StructuralArrayEq {
+        elem: Ty,
+        len: usize,
+    },
     VecNew {
         elem: Ty,
     },
@@ -756,6 +760,8 @@ pub enum CallVia {
     /// with the two arguments unchanged and mapping its `Option<Ordering>` to
     /// a `bool`.
     PartialOrd { greater: bool, or_equal: bool },
+    OptionClone { opt_ty: Ty, inner: Ty },
+    OptionPartialEq { opt_ty: Ty, inner: Ty, negate: bool },
 }
 
 /// A single virtual method slot inside [`VTableDesc`]
@@ -1006,6 +1012,34 @@ pub(super) fn check_call_via_callee(
                 ));
             }
         }
+        CallVia::OptionClone { opt_ty, inner } => {
+            let param =
+                Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(inner.clone()) };
+            let params: Vec<&Ty> = params.collect();
+            if params != [&param]
+                || callee_body.local_tys[0] != *inner
+                || local_tys.get(dst as usize) != Some(opt_ty)
+            {
+                return Err(format!(
+                    "Option::clone call of {} disagrees with its signature",
+                    callee_body.identity
+                ));
+            }
+        }
+        CallVia::OptionPartialEq { inner, .. } => {
+            let param =
+                Ty::Ref { mutability: Mutability::Shared, pointee: Box::new(inner.clone()) };
+            let params: Vec<&Ty> = params.collect();
+            if params != [&param, &param]
+                || callee_body.local_tys[0] != Ty::Bool
+                || local_tys.get(dst as usize) != Some(&Ty::Bool)
+            {
+                return Err(format!(
+                    "Option::eq call of {} disagrees with its signature",
+                    callee_body.identity
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1058,6 +1092,7 @@ impl Terminator {
                     | CoreCallOp::PtrCopy { elem, .. }
                     | CoreCallOp::PtrCopyFrom { elem }
                     | CoreCallOp::ArrayEq { elem, .. }
+                    | CoreCallOp::StructuralArrayEq { elem, .. }
                     | CoreCallOp::RefSlicePartialEq { elem, .. }
                     | CoreCallOp::VecNew { elem }
                     | CoreCallOp::VecWithCapacity { elem } => 1 + elem.ast_nodes(),

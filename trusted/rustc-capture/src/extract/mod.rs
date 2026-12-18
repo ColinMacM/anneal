@@ -14,10 +14,10 @@
 //! simplification.
 
 mod atomic;
-mod calls;
+pub(crate) mod calls;
 mod closures;
 mod drops;
-mod generics;
+pub(crate) mod generics;
 mod places;
 pub(crate) mod rvalues;
 mod tb_meta;
@@ -52,7 +52,9 @@ pub(crate) use generics::{
     untrimmed_visible_def_path,
 };
 pub(crate) use calls::compute_panic_format_erasure;
-pub(crate) use drops::{UnwindMode, validate_dead_cleanup_blocks};
+pub(crate) use drops::{
+    UnwindMode, validate_dead_cleanup_blocks, validate_unwind_cleanup_blocks,
+};
 pub(crate) use types::{ty_nested, with_aliasing_mode};
 pub use types::ty;
 

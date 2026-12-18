@@ -1394,6 +1394,12 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         CoreCallOp::ArrayEq { elem, len } => {
             format!("(Trusted.MirAst.CoreCallOp.arrayEq {} {len})", ty_at(tys, elem, indent))
         }
+        CoreCallOp::StructuralArrayEq { elem, len } => {
+            format!(
+                "(Trusted.MirAst.CoreCallOp.structuralArrayEq {} {len})",
+                ty_at(tys, elem, indent)
+            )
+        }
         CoreCallOp::VecNew { elem } => {
             format!("(Trusted.MirAst.CoreCallOp.vecNew {})", ty_at(tys, elem, indent))
         }
@@ -1524,6 +1530,16 @@ fn terminator_at(tys: &TyDefs, term: &Terminator, indent: usize) -> String {
                 crate::ir::CallVia::PartialOrd { greater, or_equal } => {
                     format!("(Trusted.MirAst.CallVia.partialOrd {greater} {or_equal})")
                 }
+                crate::ir::CallVia::OptionClone { opt_ty, inner } => format!(
+                    "(Trusted.MirAst.CallVia.optionClone {} {})",
+                    ty_at(tys, opt_ty, indent + 2),
+                    ty_at(tys, inner, indent + 2)
+                ),
+                crate::ir::CallVia::OptionPartialEq { opt_ty, inner, negate } => format!(
+                    "(Trusted.MirAst.CallVia.optionPartialEq {} {} {negate})",
+                    ty_at(tys, opt_ty, indent + 2),
+                    ty_at(tys, inner, indent + 2)
+                ),
             };
             format!(
                 "(Trusted.MirAst.TerminatorKind.callVia\n\

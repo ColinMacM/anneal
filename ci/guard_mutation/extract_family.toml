@@ -95,27 +95,37 @@ unit_test_name = "family::lower::tests::non_scalar_const_arg_in_family_fails_clo
 guard_id = "extract_family_unwind_cleanup_block_refused"
 target_file = "trusted/rustc-capture/src/family/lower.rs"
 mode = "unit"
-description = "lower_family only elides dead cleanup blocks under -Cpanic=abort and refuses cleanup blocks under -Cpanic=unwind"
+description = "lower_family only elides dead cleanup blocks under -Cpanic=abort and preserves live cleanup blocks under -Cpanic=unwind"
 anchor = """
     let elide_dead_cleanup_blocks = tcx.sess.panic_strategy() == PanicStrategy::Abort;"""
 replacement = """
     let elide_dead_cleanup_blocks = true || tcx.sess.panic_strategy() == PanicStrategy::Abort;"""
-unit_test_name = "family::lower::tests::unwind_cleanup_block_in_family_fails_closed"
+unit_test_name = "family::lower::tests::unwind_cleanup_block_in_family_preserves_live_cleanup"
 
 [[guards]]
 guard_id = "extract_family_cleanup_unwind_requires_erased_target"
 target_file = "trusted/rustc-capture/src/family/lower.rs"
 mode = "unit"
-description = "translate_unwind refuses UnwindAction::Cleanup unless its target is a validated erased cleanup block"
+description = "translate_unwind refuses UnwindAction::Cleanup unless mode admits the validated cleanup target"
 anchor = """
-        mir::UnwindAction::Cleanup(target) => {
-            if erased_cleanup_blocks
-                .is_some_and(|blocks| blocks.get(target.as_usize()).copied().unwrap_or(false))
-            {"""
+        mir::UnwindAction::Cleanup(target) => match mode {
+            UnwindMode::EraseDeadCleanup(blocks)
+                if blocks.get(target.as_usize()).copied().unwrap_or(false) =>
+            {
+                Ok(ir::UnwindAction::Unreachable)
+            }
+            UnwindMode::LiveCleanup(blocks)
+                if blocks.get(target.as_usize()).copied().unwrap_or(false) =>
+            {
+                Ok(ir::UnwindAction::Cleanup { block: target.as_u32() })
+            }
+            _ => Err(format!("cleanup unwinds on {what} are unsupported in family capture")),
+        },"""
 replacement = """
-        mir::UnwindAction::Cleanup(target) => {
-            let _ = (target, erased_cleanup_blocks);
-            if true {"""
+        mir::UnwindAction::Cleanup(_) => {
+            let _ = (what, mode);
+            Ok(ir::UnwindAction::Unreachable)
+        }"""
 unit_test_name = "family::lower::tests::cleanup_unwind_edge_requires_erased_target_in_family"
 
 [[guards]]

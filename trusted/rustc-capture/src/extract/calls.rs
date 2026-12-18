@@ -51,8 +51,10 @@ pub(crate) use self::core_paths::*;
 pub(crate) use self::non_null::check_non_null_rvalue;
 pub(super) use self::non_null::*;
 pub(crate) use self::panic_format::{PanicFormatErasure, compute_panic_format_erasure};
+pub(crate) use self::partial_eq_ord::{default_partial_ord, verify_structural_partial_eq_ty};
 pub(super) use self::partial_eq_ord::*;
 pub(super) use self::sysroot_num::*;
+pub(crate) use self::sysroot_traits::verify_sysroot_ref_forwarding_shape;
 pub(super) use self::sysroot_traits::*;
 
 // RUSTC-WORKAROUND(#4364): codegen rewrites `Use` calls after capture.
@@ -746,6 +748,28 @@ pub(super) fn terminator<'tcx>(
             {
                 RawTerminator::LocalCallVia {
                     via: ir::CallVia::BoxClone { pointee },
+                    callee: callee_ref(instances, callee),
+                    args,
+                    dst: local(destination)?,
+                    target: Some(target_bb.as_u32()),
+                    unwind: unwind_action(*unwind, "call", call_unwind_mode)?,
+                }
+            } else if let Some((callee, opt_ty, inner)) =
+                local_option_clone(tcx, typing_env, callee_did, generic_args)?
+            {
+                RawTerminator::LocalCallVia {
+                    via: ir::CallVia::OptionClone { opt_ty, inner },
+                    callee: callee_ref(instances, callee),
+                    args,
+                    dst: local(destination)?,
+                    target: Some(target_bb.as_u32()),
+                    unwind: unwind_action(*unwind, "call", call_unwind_mode)?,
+                }
+            } else if let Some((callee, opt_ty, inner, negate)) =
+                local_option_partial_eq(tcx, typing_env, callee_did, generic_args)?
+            {
+                RawTerminator::LocalCallVia {
+                    via: ir::CallVia::OptionPartialEq { opt_ty, inner, negate },
                     callee: callee_ref(instances, callee),
                     args,
                     dst: local(destination)?,

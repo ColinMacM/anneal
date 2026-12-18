@@ -721,7 +721,7 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .atomicFetchOr ty | .atomicFetchXor ty | .atomicFetchMax ty
   | .atomicFetchMin ty | .atomicAsPtr ty | .atomicGetMut ty
   | .atomicIntoInner ty
-  | .arrayEq ty _ | .vecNew ty | .vecWithCapacity ty | .boxNew ty
+  | .arrayEq ty _ | .structuralArrayEq ty _ | .vecNew ty | .vecWithCapacity ty | .boxNew ty
   | .partialEqNe ty | .scalarClone ty
   | .simdSplat ty | .simdFromArray ty | .simdToArray ty =>
     tyDynTraitIdsAdmittedV2 vtables ty
@@ -759,6 +759,8 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
 noncomputable def callViaDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
     CallVia → Bool
   | .boxClone pointee => tyDynTraitIdsAdmittedV2 vtables pointee
+  | .optionClone optTy inner | .optionPartialEq optTy inner _ =>
+    tyDynTraitIdsAdmittedV2 vtables optTy && tyDynTraitIdsAdmittedV2 vtables inner
   | .refPartialEq _ | .partialOrd _ _ => true
 
 /-- Check that every `traitId` referenced in `term` (directly via

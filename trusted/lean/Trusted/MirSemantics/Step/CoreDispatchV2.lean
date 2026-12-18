@@ -161,6 +161,48 @@ noncomputable def arrayValEqV2 : MirTy → Val → Val → Except FaultKind Bool
     valEqListWith (arrayValEqV2 elem) xs ys
   | _, _, _ => .error .unsupported
 
+mutual
+  noncomputable def structuralValEqV2 :
+      MirTy → Val → Val → Except FaultKind Bool
+    | .int _ _, x, y
+    | .bool, x, y
+    | .char, x, y =>
+      match evalBinOp .eq x y with
+      | .ok (.bool b) => .ok b
+      | .ok _ => .error .unsupported
+      | .error k => .error k
+    | .float w, x, y =>
+      match evalFloatBinOp .eq w x y with
+      | .ok (.bool b) => .ok b
+      | .ok _ => .error .unsupported
+      | .error k => .error k
+    | .unit, .unit, .unit => .ok true
+    | .ordering, .ordering .less, .ordering .less
+    | .ordering, .ordering .equal, .ordering .equal
+    | .ordering, .ordering .greater, .ordering .greater => .ok true
+    | .ordering, .ordering _, .ordering _ => .ok false
+    | .enum ety, .enumVal et1 v1, .enumVal et2 v2 =>
+      if EnumTy.beq ety et1 && EnumTy.beq ety et2 then
+        .ok (Nat.beq v1 v2)
+      else
+        .error .unsupported
+    | .array elem _, .array xs, .array ys =>
+      valEqListWith (structuralValEqV2 elem) xs ys
+    | .struct_ _ fs, .tuple xs, .tuple ys =>
+      structuralValEqFieldsV2 fs xs ys
+    | _, _, _ => .error .unsupported
+
+  noncomputable def structuralValEqFieldsV2 :
+      List MirTy → List Val → List Val → Except FaultKind Bool
+    | [], [], [] => .ok true
+    | t :: ts, x :: xs, y :: ys =>
+      match structuralValEqV2 t x y with
+      | .ok true => structuralValEqFieldsV2 ts xs ys
+      | .ok false => .ok false
+      | .error k => .error k
+    | _, _, _ => .error .unsupported
+end
+
 /-- Load the pointee value of type `ty` behind a valid reference pointer `p`
 (a provenance-free pointer addresses a zero-sized value decoded from no
 bytes). -/
@@ -944,6 +986,37 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
           match valEqListWith (arrayValEqV2 elem) vs1 vs2 with
           | .ok b => .ok (.bool b)
           | .error k => .error k
+  | .structuralArrayEq elem len,
+      [(.ref m1 (.array e1 n1), .ptr p1), (.ref m2 (.array e2 n2), .ptr p2)] =>
+    if !MirTy.beq dstTy .bool || !MirTy.beq elem e1 || !MirTy.beq elem e2 ||
+        !Nat.beq len n1 || !Nat.beq len n2 || !isStructuralArrayEqElemV2 elem then
+      .error .unsupported
+    else
+      match refValidInMem m m1 (.array elem len) (.ptr p1),
+          refValidInMem m m2 (.array elem len) (.ptr p2) with
+      | .error k, _ => .error k
+      | _, .error k => .error k
+      | .ok (), .ok () =>
+        let loadArr (p : PtrVal) : Except FaultKind (List Val) :=
+          match p.allocId with
+          | none =>
+            match decodeValV2 profileV2TargetEndian (.array elem len) [] with
+            | .ok (some (.array vs)) => .ok vs
+            | .ok _ => .error .unsupported
+            | .error k => .error k
+          | some aid =>
+            match loadIndirectV2 m (.array elem len) ⟨aid, p.offsetBytes.toNat⟩ with
+            | .ok (some (.array vs)) => .ok vs
+            | .ok none => .error .undefined
+            | .ok (some _) => .error .unsupported
+            | .error k => .error k
+        match loadArr p1, loadArr p2 with
+        | .error k, _ => .error k
+        | _, .error k => .error k
+        | .ok vs1, .ok vs2 =>
+          match valEqListWith (structuralValEqV2 elem) vs1 vs2 with
+          | .ok b => .ok (.bool b)
+          | .error k => .error k
   -- `<T as PartialEq>::ne` on a primitive or fixed array `T` is the negation
   -- of the structural `eq`, as in `core`'s provided method
   -- (`library/core/src/cmp.rs`, `rust-lang/rust`
@@ -1321,6 +1394,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .manuallyDropDeref _ _
   | .usizeUncheckedSub | .intToLeBytes _ _ | .intFromLeBytes _ _ | .memSizeOf _
   | .arrayEq _ _
+  | .structuralArrayEq _ _
   | .refValPartialEq _ _
   | .refSlicePartialEq _ _
   | .optionPartialEq _ _ _

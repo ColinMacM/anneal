@@ -42,7 +42,7 @@ use super::{
     ir::{ConstParamKind, FamilyConstVal, FamilyTy},
     lower::{
         LoweringCtx, check_local_def_not_shadowing_external_crate, check_open_size_of_family_ty,
-        ensure_reconstructible_family_ty, extract_closed_ty,
+        extract_closed_ty,
     },
 };
 use crate::{
@@ -568,7 +568,7 @@ impl<'a, 'tcx> SkelBuilder<'a, 'tcx> {
             }
         } else {
             check_open_size_of_family_ty(&fty)?;
-            ensure_reconstructible_family_ty(tcx, &fty)?;
+            self.ctx.ensure_reconstructible_ty(&fty)?;
             if !self.ctx.size_of_tys.contains(&fty) {
                 self.ctx.size_of_tys.push(fty.clone());
             }

@@ -1526,6 +1526,150 @@ noncomputable def evalCallViaV2 (p : Program) (body : Body) (frame : FrameState)
                         enterCalleeV2 frame callers callerMem callee calleeBody
                           typedArgs locals1 mem1 dst target
                     | _ => .fault .unsupported
+            | .optionClone optTy inner =>
+              let calleeParamTys :=
+                (calleeBody.locals.drop 1).take calleeBody.argumentCount
+              if !dst.projection.isEmpty || !MirTy.beq retTy inner ||
+                  !MirTy.beq dstTy optTy || !Nat.beq args.length 1 ||
+                  !MirTy.beqList calleeParamTys [.ref .shared inner] then
+                .fault .unsupported
+              else
+                match optTy with
+                | .adtEnum _ [.struct_ noneLay [], .struct_ someLay [elemTy]] =>
+                  if !MirTy.beq elemTy inner || !noneLay.fieldOffsets.isEmpty then
+                    .fault .unsupported
+                  else
+                    match someLay.fieldOffsets with
+                    | [payloadOff] =>
+                      match evalArgOperandsV2 body.locals frame.locals mem args with
+                      | .error k => .fault k
+                      | .ok (outerArgs, locals1, mem1) =>
+                        match getElem? locals1 dst.localId with
+                        | none => .fault .unsupported
+                        | some .dead => .fault .undefined
+                        | some _ =>
+                          let outerTys := argTypes outerArgs
+                          let outerVals := argValues outerArgs
+                          if tyListHasDynV2 outerTys then .fault .unsupported
+                          else if !refsValidInMemList mem1 outerTys outerVals ||
+                              !spansPairwiseDisjoint
+                                (refAccessSpansList outerTys outerVals) then
+                            .fault .undefined
+                          else
+                            match outerArgs with
+                            | [(.ref .shared argOptTy, .ptr selfPtr)] =>
+                              if !MirTy.beq argOptTy optTy then
+                                .fault .unsupported
+                              else
+                                match loadRefPointeeV2 mem1 optTy selfPtr with
+                                | .error k => .fault k
+                                | .ok (.adtVal 0 (.tuple [])) =>
+                                  match target with
+                                  | none => .fault .unsupported
+                                  | some tgt =>
+                                    match writePlaceV2 body.locals locals1 mem1 dst
+                                        dstTy (.adtVal 0 (.tuple [])) with
+                                    | .error k => .fault k
+                                    | .ok (locals2, mem2) =>
+                                      attachCallers callers
+                                        (jumpToBlock { frame with locals := locals2 }
+                                          mem2 callerMem tgt)
+                                | .ok (.adtVal 1 (.tuple [_])) =>
+                                  let payloadPtr : PtrVal :=
+                                    { selfPtr with
+                                      offsetBytes := UInt64.ofNat (selfPtr.offsetBytes.toNat + payloadOff) }
+                                  enterCalleeV2 frame callers callerMem callee
+                                    calleeBody
+                                    [(.ref .shared inner, .ptr payloadPtr)]
+                                    locals1 mem1 dst target
+                                | .ok _ => .fault .undefined
+                            | _ => .fault .unsupported
+                    | _ => .fault .unsupported
+                | _ => .fault .unsupported
+            | .optionPartialEq optTy inner negate =>
+              let calleeParamTys :=
+                (calleeBody.locals.drop 1).take calleeBody.argumentCount
+              if !dst.projection.isEmpty || !MirTy.beq retTy .bool ||
+                  !MirTy.beq dstTy .bool || !Nat.beq args.length 2 ||
+                  !MirTy.beqList calleeParamTys
+                    [.ref .shared inner, .ref .shared inner] then
+                .fault .unsupported
+              else
+                match optTy with
+                | .adtEnum _ [.struct_ noneLay [], .struct_ someLay [elemTy]] =>
+                  if !MirTy.beq elemTy inner || !noneLay.fieldOffsets.isEmpty then
+                    .fault .unsupported
+                  else
+                    match someLay.fieldOffsets with
+                    | [payloadOff] =>
+                      match evalArgOperandsV2 body.locals frame.locals mem args with
+                      | .error k => .fault k
+                      | .ok (outerArgs, locals1, mem1) =>
+                        match getElem? locals1 dst.localId with
+                        | none => .fault .unsupported
+                        | some .dead => .fault .undefined
+                        | some _ =>
+                          let outerTys := argTypes outerArgs
+                          let outerVals := argValues outerArgs
+                          if tyListHasDynV2 outerTys then .fault .unsupported
+                          else if !refsValidInMemList mem1 outerTys outerVals ||
+                              !spansPairwiseDisjoint
+                                (refAccessSpansList outerTys outerVals) then
+                            .fault .undefined
+                          else
+                            match outerArgs with
+                            | [(.ref .shared t1, .ptr p1),
+                               (.ref .shared t2, .ptr p2)] =>
+                              if !MirTy.beq t1 optTy || !MirTy.beq t2 optTy then
+                                .fault .unsupported
+                              else
+                                match loadRefPointeeV2 mem1 optTy p1,
+                                    loadRefPointeeV2 mem1 optTy p2 with
+                                | .error k, _ => .fault k
+                                | _, .error k => .fault k
+                                | .ok (.adtVal 0 (.tuple [])),
+                                  .ok (.adtVal 0 (.tuple [])) =>
+                                  match target with
+                                  | none => .fault .unsupported
+                                  | some tgt =>
+                                    match writePlaceV2 body.locals locals1 mem1 dst
+                                        dstTy (.bool !negate) with
+                                    | .error k => .fault k
+                                    | .ok (locals2, mem2) =>
+                                      attachCallers callers
+                                        (jumpToBlock { frame with locals := locals2 }
+                                          mem2 callerMem tgt)
+                                | .ok (.adtVal 0 (.tuple [])),
+                                  .ok (.adtVal 1 (.tuple [_]))
+                                | .ok (.adtVal 1 (.tuple [_])),
+                                  .ok (.adtVal 0 (.tuple [])) =>
+                                  match target with
+                                  | none => .fault .unsupported
+                                  | some tgt =>
+                                    match writePlaceV2 body.locals locals1 mem1 dst
+                                        dstTy (.bool negate) with
+                                    | .error k => .fault k
+                                    | .ok (locals2, mem2) =>
+                                      attachCallers callers
+                                        (jumpToBlock { frame with locals := locals2 }
+                                          mem2 callerMem tgt)
+                                | .ok (.adtVal 1 (.tuple [_])),
+                                  .ok (.adtVal 1 (.tuple [_])) =>
+                                  let p1' : PtrVal :=
+                                    { p1 with
+                                      offsetBytes := UInt64.ofNat (p1.offsetBytes.toNat + payloadOff) }
+                                  let p2' : PtrVal :=
+                                    { p2 with
+                                      offsetBytes := UInt64.ofNat (p2.offsetBytes.toNat + payloadOff) }
+                                  enterCalleeV2 frame callers callerMem callee
+                                    calleeBody
+                                    [(.ref .shared inner, .ptr p1'),
+                                     (.ref .shared inner, .ptr p2')]
+                                    locals1 mem1 dst target
+                                | .ok _, .ok _ => .fault .undefined
+                            | _ => .fault .unsupported
+                    | _ => .fault .unsupported
+                | _ => .fault .unsupported
       | _, _ => .fault .unsupported
 
 /-- Extract the caller call terminator's unwind action and any pending
@@ -1899,6 +2043,10 @@ noncomputable def evalReturnToCallerV2 (p : Program) (body : Body)
                       .ok (.bool (if negate then !b else b))
                     | .callVia (.partialOrd greater orEqual) _ _ _ _ _, v =>
                       partialOrdResultV2 greater orEqual v
+                    | .callVia (.optionClone _ _) _ _ _ _ _, v =>
+                      .ok (.adtVal 1 (.tuple [v]))
+                    | .callVia (.optionPartialEq _ _ negate) _ _ _ _ _, .bool b =>
+                      .ok (.bool (if negate then !b else b))
                     | _, _ => .error .unsupported
                   match resRes, getElem? callerBody.locals dst.localId with
                   | .error k, _ => .fault k

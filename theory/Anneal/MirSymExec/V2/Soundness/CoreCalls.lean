@@ -178,6 +178,7 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .intToNeBytes _ _ => true
   | .intFromNeBytes _ _ => true
   | .arrayEq _ _ => false
+  | .structuralArrayEq _ _ => false
   | .panicAbort => false
   | .vecNew _ => false
   | .vecWithCapacity _ => false
@@ -743,7 +744,7 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | sliceAsMutPtr _
   | sliceFromRawParts _
   | sliceFromRawPartsMut _
-  | usizeUncheckedSub | arrayEq _ _
+  | usizeUncheckedSub | arrayEq _ _ | structuralArrayEq _ _
   | panicAbort | vecNew _ | vecWithCapacity _ | vecLen | vecPush
   | vecResize | vecExtendFromSlice | vecIndex | vecIndexMut | vecDeref
   | vecDerefMut | vecReserve | boxFromVec | boxDeref | boxDerefMut

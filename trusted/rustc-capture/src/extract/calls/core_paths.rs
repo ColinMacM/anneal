@@ -94,7 +94,7 @@ fn parse_prim_int_name(ty_name: &str) -> Option<IntTy> {
     })
 }
 
-pub(in crate::extract) fn parse_core_num_impl_method(path: &str) -> Option<(IntTy, &str)> {
+pub(crate) fn parse_core_num_impl_method(path: &str) -> Option<(IntTy, &str)> {
     let rest = path.strip_prefix("core::num::<impl ")?;
     let (ty_name, method) = rest.split_once(">::")?;
     Some((parse_prim_int_name(ty_name)?, method))

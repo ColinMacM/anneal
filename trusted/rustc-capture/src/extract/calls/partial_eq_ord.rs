@@ -9,10 +9,12 @@
 //! Recognition of crate-local `PartialEq`/`PartialOrd` calls that forward
 //! through references or use provided default methods.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rustc_ast::Mutability;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir;
-use rustc_middle::ty::{self, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::def_id::DefId;
 
 use crate::extract::generics::{
@@ -59,6 +61,723 @@ pub(in crate::extract) enum RefForwardedPartialEq<'tcx> {
 /// instance of a generic impl method) or be the provided `ne`
 /// ([`default_partial_eq_ne`]), whose `eq` the model calls and negates. Any
 /// other reference comparison on a crate-local type is refused.
+/// Recursively verify that `raw_ty` belongs to the capture-verified structural
+/// `PartialEq` fragment (`ir::Ty::is_structural_array_eq_elem`) and that every
+/// crate-local struct or fieldless enum reachable inside `raw_ty` has a
+/// `<T as PartialEq>::eq` MIR body that computes exact structural equality
+/// with zero side effects, panics, or unverified calls.
+pub(crate) fn verify_structural_partial_eq_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    raw_ty: ty::Ty<'tcx>,
+) -> Result<ir::Ty> {
+    let mut visiting = Vec::new();
+    verify_structural_partial_eq_inner(tcx, typing_env, raw_ty, &mut visiting)
+}
+
+fn verify_structural_partial_eq_inner<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    raw_ty: ty::Ty<'tcx>,
+    visiting: &mut Vec<DefId>,
+) -> Result<ir::Ty> {
+    let norm_ty = tcx
+        .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(raw_ty))
+        .map_err(|_| format!("unnormalizable structural PartialEq type `{raw_ty:?}`"))?;
+    if norm_ty.has_non_region_param() {
+        return Err(format!(
+            "open generic type `{norm_ty:?}` is unsupported in structural PartialEq verification"
+        ));
+    }
+    let ir_ty = ty(tcx, norm_ty)?;
+    if ir_ty.is_array_eq_elem_supported() {
+        return Ok(ir_ty);
+    }
+    if !ir_ty.is_structural_array_eq_elem() {
+        return Err(format!(
+            "type `{norm_ty:?}` ({ir_ty:?}) is outside the structural PartialEq fragment"
+        ));
+    }
+    match *norm_ty.kind() {
+        ty::Array(elem_raw, _) => {
+            verify_structural_partial_eq_inner(tcx, typing_env, elem_raw, visiting)?;
+            Ok(ir_ty)
+        }
+        ty::Adt(adt, adt_args) => {
+            if !adt.did().is_local() {
+                return Err(format!(
+                    "non-local ADT `{norm_ty:?}` is unsupported in structural PartialEq"
+                ));
+            }
+            if !adt_args.iter().all(|a| a.as_region().is_some()) {
+                return Err(format!(
+                    "generic ADT `{norm_ty:?}` is unsupported in structural PartialEq"
+                ));
+            }
+            if visiting.contains(&adt.did()) {
+                return Err(format!("recursive ADT `{norm_ty:?}` in structural PartialEq"));
+            }
+            let Some(peq_trait) = tcx.lang_items().get(rustc_hir::LangItem::PartialEq) else {
+                return Err("missing PartialEq lang item".into());
+            };
+            let eq_did = tcx
+                .associated_item_def_ids(peq_trait)
+                .iter()
+                .copied()
+                .find(|did| tcx.item_name(*did) == rustc_span::sym::eq)
+                .filter(|did| {
+                    core_def_path(tcx, *did).as_deref() == Some("core::cmp::PartialEq::eq")
+                })
+                .ok_or("core::cmp::PartialEq::eq is missing")?;
+            let eq_args = tcx.mk_args(&[norm_ty.into(), norm_ty.into()]);
+            let inst = ty::Instance::try_resolve(tcx, typing_env, eq_did, eq_args)
+                .map_err(|_| format!("failed to resolve PartialEq::eq for `{norm_ty:?}`"))?
+                .ok_or_else(|| format!("unresolvable PartialEq::eq for `{norm_ty:?}`"))?;
+            let ty::InstanceKind::Item(impl_did) = inst.def else {
+                return Err(format!(
+                    "non-item PartialEq::eq instance for `{norm_ty:?}`: {:?}",
+                    inst.def
+                ));
+            };
+            let Some(impl_local) = impl_did.as_local() else {
+                return Err(format!(
+                    "non-local PartialEq::eq impl for `{norm_ty:?}`: `{}`",
+                    tcx.def_path_str(impl_did)
+                ));
+            };
+            if !matches!(tcx.def_kind(impl_did), DefKind::AssocFn)
+                || tcx.intrinsic(impl_did).is_some()
+                || !inst.args.iter().all(|a| a.as_region().is_some())
+            {
+                return Err(format!(
+                    "unsupported PartialEq::eq impl `{}` for `{norm_ty:?}`",
+                    tcx.def_path_str(impl_did)
+                ));
+            }
+            codegen_attrs_for_def(tcx, impl_did, false)?;
+            let steal = tcx.mir_drops_elaborated_and_const_checked(impl_local);
+            if steal.is_stolen() {
+                return Err(format!(
+                    "MIR for `{}` was already stolen during structural PartialEq check",
+                    tcx.def_path_str(impl_did)
+                ));
+            }
+            visiting.push(adt.did());
+            let body = steal.borrow();
+            let res = verify_structural_partial_eq_mir(
+                tcx,
+                typing_env,
+                norm_ty,
+                adt,
+                adt_args,
+                &ir_ty,
+                &body,
+                visiting,
+            );
+            visiting.pop();
+            res?;
+            Ok(ir_ty)
+        }
+        _ => Err(format!("unsupported structural PartialEq type `{norm_ty:?}`")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EqAbsVal {
+    SelfRef(u32),
+    FieldRef { arg: u32, field: usize },
+    FieldVal { arg: u32, field: usize },
+    Discr(u32),
+    FieldEq(usize),
+    ConstBool(bool),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_structural_partial_eq_mir<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    adt_ty: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    adt_args: ty::GenericArgsRef<'tcx>,
+    ir_ty: &ir::Ty,
+    body: &mir::Body<'tcx>,
+    visiting: &mut Vec<DefId>,
+) -> Result<()> {
+    let context = format!("structural PartialEq::eq for `{adt_ty:?}`");
+    if body.arg_count != 2
+        || body.tainted_by_errors.is_some()
+        || body.coroutine.is_some()
+        || body.spread_arg.is_some()
+        || body.local_decls.len() < 3
+    {
+        return Err(format!("{context}: unexpected MIR body shape"));
+    }
+    let expected_arg = ir::Ty::Ref {
+        mutability: ir::Mutability::Shared,
+        pointee: Box::new(ir_ty.clone()),
+    };
+    if ty(tcx, body.local_decls[mir::RETURN_PLACE].ty)? != ir::Ty::Bool
+        || ty(tcx, body.local_decls[mir::Local::from_usize(1)].ty)? != expected_arg
+        || ty(tcx, body.local_decls[mir::Local::from_usize(2)].ty)? != expected_arg
+    {
+        return Err(format!("{context}: signature local types disagree"));
+    }
+
+    let is_fieldless_enum = matches!(ir_ty, ir::Ty::Enum(_));
+    let (field_raw_tys, field_ir_tys): (Vec<ty::Ty<'tcx>>, Vec<ir::Ty>) = if is_fieldless_enum {
+        (Vec::new(), Vec::new())
+    } else if adt.is_struct() {
+        let variant = adt.non_enum_variant();
+        let mut raws = Vec::with_capacity(variant.fields.len());
+        let mut irs = Vec::with_capacity(variant.fields.len());
+        for f in &variant.fields {
+            let fraw = tcx
+                .try_normalize_erasing_regions(typing_env, f.ty(tcx, adt_args))
+                .map_err(|_| format!("{context}: unnormalizable field `{}`", f.name))?;
+            let fir = verify_structural_partial_eq_inner(tcx, typing_env, fraw, visiting)?;
+            raws.push(fraw);
+            irs.push(fir);
+        }
+        (raws, irs)
+    } else {
+        return Err(format!("{context}: expected struct or fieldless enum"));
+    };
+
+    let num_preds: usize = if is_fieldless_enum {
+        if adt.variants().len() <= 1 { 0 } else { 1 }
+    } else {
+        field_raw_tys.len()
+    };
+    if num_preds > 64 {
+        return Err(format!("{context}: too many fields ({num_preds} > 64)"));
+    }
+
+    let mut init_env: BTreeMap<usize, bool> = BTreeMap::new();
+    if !is_fieldless_enum {
+        for (idx, fir) in field_ir_tys.iter().enumerate() {
+            if *fir == ir::Ty::Unit {
+                init_env.insert(idx, true);
+            }
+        }
+    }
+
+    let eval_op = |op: &mir::Operand<'tcx>,
+                   locals: &BTreeMap<u32, EqAbsVal>|
+     -> Option<EqAbsVal> {
+        match op {
+            mir::Operand::Copy(p) | mir::Operand::Move(p) => {
+                let lid = p.local.as_u32();
+                match p.projection.as_slice() {
+                    [] if lid == 1 || lid == 2 => Some(EqAbsVal::SelfRef(lid)),
+                    [] => locals.get(&lid).copied(),
+                    [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)]
+                        if !is_fieldless_enum && matches!(lid, 1 | 2) =>
+                    {
+                        let fidx = f.as_usize();
+                        (fidx < num_preds).then_some(EqAbsVal::FieldVal { arg: lid, field: fidx })
+                    }
+                    [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)]
+                        if !is_fieldless_enum =>
+                    {
+                        match locals.get(&lid) {
+                            Some(EqAbsVal::SelfRef(arg)) => {
+                                let fidx = f.as_usize();
+                                (fidx < num_preds)
+                                    .then_some(EqAbsVal::FieldVal { arg: *arg, field: fidx })
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            mir::Operand::Constant(c) => match c.const_ {
+                mir::Const::Val(val, cty) if cty == tcx.types.bool => {
+                    let bits = val.try_to_scalar_int()?.to_bits_unchecked();
+                    match bits {
+                        0 => Some(EqAbsVal::ConstBool(false)),
+                        1 => Some(EqAbsVal::ConstBool(true)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            mir::Operand::RuntimeChecks(_) => None,
+        }
+    };
+
+    const MAX_PATHS: usize = 256;
+    let mut worklist: Vec<(
+        mir::BasicBlock,
+        BTreeSet<mir::BasicBlock>,
+        BTreeMap<usize, bool>,
+        BTreeMap<u32, EqAbsVal>,
+    )> = vec![(mir::START_BLOCK, BTreeSet::new(), init_env, BTreeMap::new())];
+    let mut paths_checked = 0usize;
+
+    while let Some((bb, mut visited_bbs, env, mut locals)) = worklist.pop() {
+        if !visited_bbs.insert(bb) {
+            return Err(format!("{context}: cycle detected in PartialEq::eq CFG"));
+        }
+        let data = &body.basic_blocks[bb];
+        if data.is_cleanup {
+            return Err(format!("{context}: reachable cleanup block in PartialEq::eq"));
+        }
+        for stmt in &data.statements {
+            match &stmt.kind {
+                mir::StatementKind::Nop => {}
+                mir::StatementKind::StorageLive(l) | mir::StatementKind::StorageDead(l)
+                    if l.as_u32() > 2 =>
+                {
+                    locals.remove(&l.as_u32());
+                }
+                mir::StatementKind::PlaceMention(p)
+                    if p.local.as_u32() > 2 || matches!(p.local.as_u32(), 1 | 2) => {}
+                mir::StatementKind::Assign(assign) => {
+                    let (dst, rv) = &**assign;
+                    let dst_id = dst.local.as_u32();
+                    if !dst.projection.is_empty() || matches!(dst_id, 1 | 2) {
+                        return Err(format!("{context}: unexpected assignment target {dst:?}"));
+                    }
+                    let val = match rv {
+                        mir::Rvalue::Use(op, _) => eval_op(op, &locals).ok_or_else(|| {
+                            format!("{context}: unrecognized Use operand {op:?}")
+                        })?,
+                        mir::Rvalue::Ref(_, mir::BorrowKind::Shared, p) => {
+                            let lid = p.local.as_u32();
+                            match p.projection.as_slice() {
+                                [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)]
+                                    if !is_fieldless_enum && matches!(lid, 1 | 2) =>
+                                {
+                                    let fidx = f.as_usize();
+                                    if fidx >= num_preds {
+                                        return Err(format!("{context}: field index out of bounds"));
+                                    }
+                                    EqAbsVal::FieldRef { arg: lid, field: fidx }
+                                }
+                                [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(f, _)]
+                                    if !is_fieldless_enum =>
+                                {
+                                    match locals.get(&lid) {
+                                        Some(EqAbsVal::SelfRef(arg)) if f.as_usize() < num_preds => {
+                                            EqAbsVal::FieldRef { arg: *arg, field: f.as_usize() }
+                                        }
+                                        _ => {
+                                            return Err(format!(
+                                                "{context}: unexpected field ref {p:?}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                [mir::ProjectionElem::Deref] if matches!(lid, 1 | 2) => {
+                                    EqAbsVal::SelfRef(lid)
+                                }
+                                [mir::ProjectionElem::Deref] => match locals.get(&lid) {
+                                    Some(&v @ (EqAbsVal::FieldRef { .. } | EqAbsVal::SelfRef(_))) => {
+                                        v
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "{context}: unexpected deref reborrow {p:?}"
+                                        ));
+                                    }
+                                },
+                                _ => {
+                                    return Err(format!("{context}: unexpected Ref rvalue {p:?}"));
+                                }
+                            }
+                        }
+                        mir::Rvalue::Discriminant(p) if is_fieldless_enum => {
+                            let lid = p.local.as_u32();
+                            if matches!(p.projection.as_slice(), [mir::ProjectionElem::Deref]) {
+                                let arg = if matches!(lid, 1 | 2) {
+                                    lid
+                                } else if let Some(EqAbsVal::SelfRef(a)) = locals.get(&lid) {
+                                    *a
+                                } else {
+                                    return Err(format!("{context}: unexpected Discriminant {p:?}"));
+                                };
+                                EqAbsVal::Discr(arg)
+                            } else {
+                                return Err(format!("{context}: unexpected Discriminant {p:?}"));
+                            }
+                        }
+                        mir::Rvalue::BinaryOp(mir::BinOp::Eq, ops) => {
+                            match (eval_op(&ops.0, &locals), eval_op(&ops.1, &locals)) {
+                                (
+                                    Some(EqAbsVal::FieldVal { arg: a1, field: f1 }),
+                                    Some(EqAbsVal::FieldVal { arg: a2, field: f2 }),
+                                ) if !is_fieldless_enum
+                                    && f1 == f2
+                                    && ((a1 == 1 && a2 == 2) || (a1 == 2 && a2 == 1))
+                                    && matches!(
+                                        field_ir_tys[f1],
+                                        ir::Ty::Bool
+                                            | ir::Ty::Int(_)
+                                            | ir::Ty::Float { .. }
+                                            | ir::Ty::Char
+                                    ) =>
+                                {
+                                    env.get(&f1)
+                                        .copied()
+                                        .map_or(EqAbsVal::FieldEq(f1), EqAbsVal::ConstBool)
+                                }
+                                (Some(EqAbsVal::Discr(a1)), Some(EqAbsVal::Discr(a2)))
+                                    if is_fieldless_enum
+                                        && num_preds == 1
+                                        && ((a1 == 1 && a2 == 2) || (a1 == 2 && a2 == 1)) =>
+                                {
+                                    env.get(&0)
+                                        .copied()
+                                        .map_or(EqAbsVal::FieldEq(0), EqAbsVal::ConstBool)
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "{context}: unexpected BinOp::Eq operands {other:?}"
+                                    ));
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(format!("{context}: unexpected rvalue {other:?}"));
+                        }
+                    };
+                    locals.insert(dst_id, val);
+                }
+                other => {
+                    return Err(format!("{context}: unexpected statement {other:?}"));
+                }
+            }
+        }
+
+        let Some(term) = data.terminator.as_ref() else {
+            return Err(format!("{context}: missing terminator"));
+        };
+        match &term.kind {
+            mir::TerminatorKind::Goto { target } => {
+                worklist.push((*target, visited_bbs, env, locals));
+            }
+            mir::TerminatorKind::SwitchInt { discr, targets } => {
+                let branches: Vec<(u128, mir::BasicBlock)> = targets.iter().collect();
+                let (false_bb, true_bb) = match branches.as_slice() {
+                    [(0, f_bb)] => (*f_bb, targets.otherwise()),
+                    [(1, t_bb)] => (targets.otherwise(), *t_bb),
+                    _ => {
+                        return Err(format!(
+                            "{context}: unexpected SwitchInt targets {branches:?}"
+                        ));
+                    }
+                };
+                match eval_op(discr, &locals) {
+                    Some(EqAbsVal::ConstBool(false)) => {
+                        worklist.push((false_bb, visited_bbs, env, locals));
+                    }
+                    Some(EqAbsVal::ConstBool(true)) => {
+                        worklist.push((true_bb, visited_bbs, env, locals));
+                    }
+                    Some(EqAbsVal::FieldEq(fidx)) => {
+                        let mut env_f = env.clone();
+                        env_f.insert(fidx, false);
+                        worklist.push((false_bb, visited_bbs.clone(), env_f, locals.clone()));
+                        let mut env_t = env;
+                        env_t.insert(fidx, true);
+                        worklist.push((true_bb, visited_bbs, env_t, locals));
+                    }
+                    other => {
+                        return Err(format!(
+                            "{context}: unexpected SwitchInt discriminant {other:?}"
+                        ));
+                    }
+                }
+            }
+            mir::TerminatorKind::Call {
+                func: mir::Operand::Constant(c),
+                args,
+                destination,
+                target: Some(next_bb),
+                unwind,
+                call_source,
+                ..
+            } if !is_fieldless_enum => {
+                check_call_source(*call_source)?;
+                if matches!(unwind, mir::UnwindAction::Cleanup(_)) {
+                    return Err(format!("{context}: cleanup unwind on field PartialEq call"));
+                }
+                let dst_id = destination.local.as_u32();
+                if !destination.projection.is_empty() || matches!(dst_id, 1 | 2) {
+                    return Err(format!("{context}: unexpected call destination {destination:?}"));
+                }
+                let ty::FnDef(call_did, call_args) = *c.const_.ty().kind() else {
+                    return Err(format!("{context}: non-FnDef call in PartialEq::eq"));
+                };
+                let is_peq_eq = core_def_path(tcx, call_did).as_deref()
+                    == Some("core::cmp::PartialEq::eq")
+                    || tcx
+                        .opt_associated_item(call_did)
+                        .and_then(|item| item.trait_item_def_id())
+                        .and_then(|tid| core_def_path(tcx, tid))
+                        .as_deref()
+                        == Some("core::cmp::PartialEq::eq");
+                if !is_peq_eq || args.len() != 2 {
+                    return Err(format!(
+                        "{context}: unexpected call `{}` in PartialEq::eq",
+                        tcx.def_path_str(call_did)
+                    ));
+                }
+                let (
+                    Some(EqAbsVal::FieldRef { arg: 1, field: f1 }),
+                    Some(EqAbsVal::FieldRef { arg: 2, field: f2 }),
+                ) = (eval_op(&args[0].node, &locals), eval_op(&args[1].node, &locals))
+                else {
+                    return Err(format!("{context}: unexpected field PartialEq call args"));
+                };
+                if f1 != f2 || f1 >= num_preds {
+                    return Err(format!("{context}: mismatched field indices ({f1}, {f2})"));
+                }
+                let expected_fraw = field_raw_tys[f1];
+                if core_def_path(tcx, call_did).as_deref() == Some("core::cmp::PartialEq::eq") {
+                    let norm_a0 = call_args.first().and_then(|a| a.as_type()).and_then(|t| {
+                        tcx.try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(t))
+                            .ok()
+                    });
+                    let norm_a1 = call_args.get(1).and_then(|a| a.as_type()).and_then(|t| {
+                        tcx.try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(t))
+                            .ok()
+                    });
+                    if norm_a0 != Some(expected_fraw) || norm_a1 != Some(expected_fraw) {
+                        return Err(format!(
+                            "{context}: field PartialEq args disagree with field {f1} type"
+                        ));
+                    }
+                }
+                let res_val =
+                    env.get(&f1).copied().map_or(EqAbsVal::FieldEq(f1), EqAbsVal::ConstBool);
+                locals.insert(dst_id, res_val);
+                worklist.push((*next_bb, visited_bbs, env, locals));
+            }
+            mir::TerminatorKind::Return => {
+                paths_checked += 1;
+                if paths_checked > MAX_PATHS {
+                    return Err(format!("{context}: exceeded path budget ({MAX_PATHS})"));
+                }
+                match locals.get(&0).copied() {
+                    Some(EqAbsVal::ConstBool(true)) => {
+                        if !(0..num_preds).all(|i| env.get(&i) == Some(&true)) {
+                            return Err(format!(
+                                "{context}: returns true without checking all fields"
+                            ));
+                        }
+                    }
+                    Some(EqAbsVal::ConstBool(false)) => {
+                        if !env.values().any(|&v| !v) {
+                            return Err(format!(
+                                "{context}: returns false when no field compared false"
+                            ));
+                        }
+                    }
+                    Some(EqAbsVal::FieldEq(j)) => {
+                        if !(0..num_preds).all(|i| i == j || env.get(&i) == Some(&true)) {
+                            return Err(format!(
+                                "{context}: returns field {j} eq without checking other fields"
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(format!("{context}: unexpected return value {other:?}"));
+                    }
+                }
+            }
+            other => {
+                return Err(format!("{context}: unexpected terminator {other:?}"));
+            }
+        }
+    }
+
+    if paths_checked == 0 {
+        return Err(format!("{context}: no return paths verified"));
+    }
+    Ok(())
+}
+
+pub(in crate::extract) fn local_option_clone<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    clone_did: DefId,
+    fn_args: ty::GenericArgsRef<'tcx>,
+) -> Result<Option<(LocalCallTarget<'tcx>, ir::Ty, ir::Ty)>> {
+    let Some(core_crate) = sysroot_core_crate(tcx) else {
+        return Ok(None);
+    };
+    let Some(clone_trait) = tcx.lang_items().get(rustc_hir::LangItem::Clone) else {
+        return Ok(None);
+    };
+    if core_def_path(tcx, clone_did).as_deref() != Some("core::clone::Clone::clone")
+        || clone_trait.is_local()
+        || clone_trait.krate != core_crate
+        || tcx.parent(clone_did) != clone_trait
+    {
+        return Ok(None);
+    }
+    let Some(self_raw) = fn_args.first().and_then(|a| a.as_type()) else {
+        return Ok(None);
+    };
+    let ty::Adt(opt_adt, opt_args) = *self_raw.kind() else {
+        return Ok(None);
+    };
+    if tcx.lang_items().option_type() != Some(opt_adt.did()) || opt_args.len() != 1 {
+        return Ok(None);
+    }
+    let Some(inner_raw) = opt_args[0].as_type() else {
+        return Ok(None);
+    };
+    let ty::Adt(inner_adt, _) = *inner_raw.kind() else {
+        return Ok(None);
+    };
+    if !inner_adt.did().is_local() || inner_adt.variants().is_empty() {
+        return Ok(None);
+    }
+    let context = format!("`Option<{inner_raw:?}>::clone`");
+    let impl_method_did = match ty::Instance::try_resolve(tcx, typing_env, clone_did, fn_args) {
+        Ok(Some(ty::Instance { def: ty::InstanceKind::Item(d), .. })) => d,
+        _ => return Err(format!("{context} does not resolve to an item")),
+    };
+    if impl_method_did.is_local() || impl_method_did.krate != core_crate {
+        return Err(format!("{context} does not resolve to sysroot core"));
+    }
+    let Some(impl_did) = tcx.impl_of_assoc(impl_method_did) else {
+        return Err(format!("{context}: resolved method lacks parent impl"));
+    };
+    if tcx.associated_item(impl_method_did).trait_item_def_id() != Some(clone_did)
+        || tcx.impl_trait_header(impl_did).trait_ref.skip_binder().def_id != clone_trait
+        || tcx.intrinsic(impl_method_did).is_some()
+    {
+        return Err(format!("{context}: resolved method does not implement Clone"));
+    }
+    codegen_attrs_for_def(tcx, impl_method_did, false)?;
+    let opt_ty = ty(tcx, self_raw)?;
+    let inner_ty = ty(tcx, inner_raw)?;
+    if opt_ty.adt_option_payload() != Some(&inner_ty) {
+        return Ok(None);
+    }
+    let inner_args = tcx.mk_args(&[inner_raw.into()]);
+    let resolved = match ty::Instance::try_resolve(tcx, typing_env, clone_did, inner_args) {
+        Ok(Some(ty::Instance { def: ty::InstanceKind::Item(d), .. })) => d,
+        _ => return Err(format!("{context}: `{inner_raw:?}::clone` does not resolve to an item")),
+    };
+    let Some(local) = resolved.as_local() else {
+        return Err(format!("{context}: `{inner_raw:?}::clone` is not a crate-local function"));
+    };
+    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) {
+        return Err(format!("{context}: `{inner_raw:?}::clone` is not a method"));
+    }
+    let target = if !is_uninstantiated_callable(tcx, resolved) {
+        let path = item_identity(tcx, resolved);
+        LocalCallTarget::Instance(generic_call_instance(tcx, clone_did, inner_args, &path)?)
+    } else {
+        LocalCallTarget::Def(local)
+    };
+    Ok(Some((target, opt_ty, inner_ty)))
+}
+
+pub(in crate::extract) fn local_option_partial_eq<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    def_id: DefId,
+    fn_args: ty::GenericArgsRef<'tcx>,
+) -> Result<Option<(LocalCallTarget<'tcx>, ir::Ty, ir::Ty, bool)>> {
+    let Some(core_crate) = sysroot_core_crate(tcx) else {
+        return Ok(None);
+    };
+    let Some(peq_trait) = tcx.lang_items().get(rustc_hir::LangItem::PartialEq) else {
+        return Ok(None);
+    };
+    let is_ne = match core_def_path(tcx, def_id).as_deref() {
+        Some("core::cmp::PartialEq::eq") => false,
+        Some("core::cmp::PartialEq::ne") => true,
+        _ => return Ok(None),
+    };
+    if peq_trait.is_local() || peq_trait.krate != core_crate || tcx.parent(def_id) != peq_trait {
+        return Ok(None);
+    }
+    let (Some(self_raw), Some(rhs_raw)) =
+        (fn_args.first().and_then(|a| a.as_type()), fn_args.get(1).and_then(|a| a.as_type()))
+    else {
+        return Ok(None);
+    };
+    if self_raw != rhs_raw {
+        return Ok(None);
+    }
+    let ty::Adt(opt_adt, opt_args) = *self_raw.kind() else {
+        return Ok(None);
+    };
+    if tcx.lang_items().option_type() != Some(opt_adt.did()) || opt_args.len() != 1 {
+        return Ok(None);
+    }
+    let Some(inner_raw) = opt_args[0].as_type() else {
+        return Ok(None);
+    };
+    let ty::Adt(inner_adt, _) = *inner_raw.kind() else {
+        return Ok(None);
+    };
+    if !inner_adt.did().is_local() || inner_adt.variants().is_empty() {
+        return Ok(None);
+    }
+    let method_name = if is_ne { "ne" } else { "eq" };
+    let context = format!("`Option<{inner_raw:?}>::{method_name}`");
+    let resolved_opt = match ty::Instance::try_resolve(tcx, typing_env, def_id, fn_args) {
+        Ok(Some(ty::Instance { def: ty::InstanceKind::Item(d), .. })) => d,
+        _ => return Err(format!("{context} does not resolve to an item")),
+    };
+    if resolved_opt.is_local() || resolved_opt.krate != core_crate {
+        return Err(format!("{context} does not resolve to sysroot core"));
+    }
+    if !(is_ne && resolved_opt == def_id) {
+        let Some(impl_did) = tcx.impl_of_assoc(resolved_opt) else {
+            return Err(format!("{context}: resolved method lacks parent impl"));
+        };
+        if tcx.associated_item(resolved_opt).trait_item_def_id() != Some(def_id)
+            || tcx.impl_trait_header(impl_did).trait_ref.skip_binder().def_id != peq_trait
+            || tcx.intrinsic(resolved_opt).is_some()
+        {
+            return Err(format!("{context}: resolved method does not implement PartialEq"));
+        }
+        codegen_attrs_for_def(tcx, resolved_opt, false)?;
+    }
+    let opt_ty = ty(tcx, self_raw)?;
+    let inner_ty = ty(tcx, inner_raw)?;
+    if opt_ty.adt_option_payload() != Some(&inner_ty) {
+        return Ok(None);
+    }
+    let eq_did = if is_ne {
+        tcx.associated_item_def_ids(peq_trait)
+            .iter()
+            .copied()
+            .find(|did| tcx.item_name(*did) == rustc_span::sym::eq)
+            .filter(|did| core_def_path(tcx, *did).as_deref() == Some("core::cmp::PartialEq::eq"))
+            .ok_or("core::cmp::PartialEq::eq is missing")?
+    } else {
+        def_id
+    };
+    let inner_args = tcx.mk_args(&[inner_raw.into(), inner_raw.into()]);
+    let resolved = match ty::Instance::try_resolve(tcx, typing_env, eq_did, inner_args) {
+        Ok(Some(ty::Instance { def: ty::InstanceKind::Item(d), .. })) => d,
+        _ => return Err(format!("{context}: `{inner_raw:?}::eq` does not resolve to an item")),
+    };
+    let Some(local) = resolved.as_local() else {
+        return Err(format!("{context}: `{inner_raw:?}::eq` is not a crate-local function"));
+    };
+    if !matches!(tcx.def_kind(resolved), DefKind::AssocFn) {
+        return Err(format!("{context}: `{inner_raw:?}::eq` is not a method"));
+    }
+    let target = if !is_uninstantiated_callable(tcx, resolved) {
+        let path = item_identity(tcx, resolved);
+        LocalCallTarget::Instance(generic_call_instance(tcx, eq_did, inner_args, &path)?)
+    } else {
+        LocalCallTarget::Def(local)
+    };
+    Ok(Some((target, opt_ty, inner_ty, is_ne)))
+}
+
 pub(in crate::extract) fn ref_forwarded_local_partial_eq<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -254,7 +973,7 @@ pub(in crate::extract) fn default_partial_eq_ne<'tcx>(
 /// [`verify_provided_partial_ord_mir`] checks the provided body.
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/cmp.rs#L1410-L1466
 /// https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/instance.rs#L471-L476
-pub(in crate::extract) fn default_partial_ord<'tcx>(
+pub(crate) fn default_partial_ord<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     def_id: DefId,

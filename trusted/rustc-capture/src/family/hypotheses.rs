@@ -18,6 +18,8 @@
 //!   https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/queries.rs#L416-L423
 //!   https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_hir/src/lang_items.rs#L20-L29
 
+use std::collections::HashSet;
+
 use rustc_hir::LangItem;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::def_id::DefId;
@@ -250,6 +252,7 @@ fn is_irrelevant_auto_trait(tcx: TyCtxt<'_>, trait_did: DefId) -> bool {
 pub(crate) fn classify_predicates<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
+    called_traits: &HashSet<DefId>,
     mut lower_ty: impl FnMut(ty::Ty<'tcx>) -> Result<FamilyTy, String>,
     mut map_const_param: impl FnMut(ty::Const<'tcx>) -> Result<(usize, ConstParamKind), String>,
 ) -> Result<HypSpec, String> {
@@ -300,15 +303,23 @@ pub(crate) fn classify_predicates<'tcx>(
                 }
                 let trait_did = trait_pred.def_id();
                 let self_ty = trait_pred.self_ty();
-                let is_reflexive_binary_bound = trait_pred.trait_ref.args.len() == 2
-                    && trait_pred.trait_ref.args[1].as_type() == Some(self_ty);
-                if trait_pred.trait_ref.args.len() != 1 && !is_reflexive_binary_bound {
+                let non_region_args: Vec<_> = trait_pred
+                    .trait_ref
+                    .args
+                    .iter()
+                    .filter(|arg| !matches!(arg.kind(), ty::GenericArgKind::Lifetime(_)))
+                    .collect();
+                let is_unary_bound = non_region_args.len() == 1;
+                let is_reflexive_binary_bound =
+                    non_region_args.len() == 2 && non_region_args[1].as_type() == Some(self_ty);
+                if !is_unary_bound && !is_reflexive_binary_bound {
                     return Err(format!(
                         "multi-parameter trait bound `{raw_text}` is unmapped in family capture"
                     ));
                 }
 
-                if tcx.lang_items().copy_trait() == Some(trait_did)
+                if trait_pred.trait_ref.args.len() == 1
+                    && tcx.lang_items().copy_trait() == Some(trait_did)
                     && is_sysroot_core_item(tcx, trait_did)
                 {
                     let lowered = lower_ty(self_ty).map_err(|err| {
@@ -316,7 +327,8 @@ pub(crate) fn classify_predicates<'tcx>(
                     })?;
                     spec.builtins.push(BuiltinHyp::CopyOk(lowered));
                     PredicateDisposition::Mapped(HypClass::BuiltinBound)
-                } else if tcx.lang_items().sized_trait() == Some(trait_did)
+                } else if trait_pred.trait_ref.args.len() == 1
+                    && tcx.lang_items().sized_trait() == Some(trait_did)
                     && is_sysroot_core_item(tcx, trait_did)
                 {
                     let lowered = lower_ty(self_ty).map_err(|err| {
@@ -324,26 +336,33 @@ pub(crate) fn classify_predicates<'tcx>(
                     })?;
                     spec.builtins.push(BuiltinHyp::Sized(lowered));
                     PredicateDisposition::Mapped(HypClass::BuiltinBound)
-                } else if (tcx.lang_items().get(LangItem::MetaSized) == Some(trait_did)
-                    || tcx.lang_items().get(LangItem::PointeeSized) == Some(trait_did))
+                } else if trait_pred.trait_ref.args.len() == 1
+                    && (tcx.lang_items().get(LangItem::MetaSized) == Some(trait_did)
+                        || tcx.lang_items().get(LangItem::PointeeSized) == Some(trait_did))
                     && is_sysroot_core_item(tcx, trait_did)
                 {
                     PredicateDisposition::MaybeSized
-                } else if (tcx.lang_items().sync_trait() == Some(trait_did)
-                    && is_sysroot_core_item(tcx, trait_did))
-                    || core_def_path(tcx, trait_did).as_deref() == Some("core::marker::Send")
-                    || core_def_path(tcx, trait_did).as_deref() == Some("core::marker::Sync")
+                } else if trait_pred.trait_ref.args.len() == 1
+                    && ((tcx.lang_items().sync_trait() == Some(trait_did)
+                        && is_sysroot_core_item(tcx, trait_did))
+                        || core_def_path(tcx, trait_did).as_deref() == Some("core::marker::Send")
+                        || core_def_path(tcx, trait_did).as_deref() == Some("core::marker::Sync"))
                 {
                     PredicateDisposition::ThreadIsolation
-                } else if (tcx.lang_items().unpin_trait() == Some(trait_did)
-                    && is_sysroot_core_item(tcx, trait_did))
-                    || is_irrelevant_auto_trait(tcx, trait_did)
+                } else if trait_pred.trait_ref.args.len() == 1
+                    && ((tcx.lang_items().unpin_trait() == Some(trait_did)
+                        && is_sysroot_core_item(tcx, trait_did))
+                        || is_irrelevant_auto_trait(tcx, trait_did))
                 {
                     PredicateDisposition::UnpinOrAuto
                 } else if tcx.trait_def(trait_did).safety == rustc_hir::Safety::Safe
                     && matches!(self_ty.kind(), ty::Param(_))
                 {
-                    PredicateDisposition::UnusedSafeTraitBound
+                    if called_traits.contains(&trait_did) {
+                        PredicateDisposition::Mapped(HypClass::ProgramLink)
+                    } else {
+                        PredicateDisposition::UnusedSafeTraitBound
+                    }
                 } else {
                     return Err(format!("unmapped trait predicate `{raw_text}` in family capture"));
                 }

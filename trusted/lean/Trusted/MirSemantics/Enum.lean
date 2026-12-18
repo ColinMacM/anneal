@@ -597,6 +597,20 @@ noncomputable def isArrayEqElemSupported : MirTy → Bool
   | .array elem _ => isArrayEqElemSupported elem
   | _ => false
 
+mutual
+  noncomputable def isStructuralArrayEqElemV2 : MirTy → Bool
+    | .bool | .int _ _ | .float _ | .char | .unit | .ordering => true
+    | .enum ety => enumAdmitted ety
+    | .array elem _ => isStructuralArrayEqElemV2 elem
+    | .struct_ _ fs => isStructuralArrayEqElemListV2 fs
+    | _ => false
+
+  noncomputable def isStructuralArrayEqElemListV2 : List MirTy → Bool
+    | [] => true
+    | t :: ts =>
+      isStructuralArrayEqElemV2 t && isStructuralArrayEqElemListV2 ts
+end
+
 /-- Return `true` when `inner` uses `rustc` `TagEncoding::Direct` with fixed
 layout (scalar integers and raw pointers; no niche packing inside
 `Option<inner>`, and no `#[repr(Rust)]` tuple or range reordering). -/
