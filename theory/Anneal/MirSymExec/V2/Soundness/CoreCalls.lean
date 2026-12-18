@@ -54,6 +54,7 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .sliceGetUncheckedRangeFrom => false
   | .sliceGetUncheckedRange => false
   | .sliceGetUncheckedIndex => false
+  | .sliceGet _ => false
   | .sliceIndexRange _ _ => false
   | .sliceIndexRangeFrom _ _ => false
   | .sliceIsEmpty _ => false
@@ -128,9 +129,11 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .floatClamp _ => false
   | .floatNextDown _ => false
   | .floatNextUp _ => false
+  | .floatCopysign _ => false
   | .defaultVal _ => false
   | .refIntPartialEq _ _ _ => false
   | .refValPartialEq _ _ => false
+  | .refSlicePartialEq _ _ => false
   | .optionPartialEq _ _ _ => false
   | .refIntOrdCmp _ _ => false
   | .unitPartialEq _ => false
@@ -672,7 +675,7 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
               rw [hBl]
               rfl
   | sliceGetUncheckedRangeTo | sliceGetUncheckedRangeFrom
-  | sliceGetUncheckedRange | sliceGetUncheckedIndex | sliceIndexRange _ _
+  | sliceGetUncheckedRange | sliceGetUncheckedIndex | sliceGet _ | sliceIndexRange _ _
   | sliceIndexRangeFrom _ _ | sliceIsEmpty _ | sliceSplitAt _ _
   | numIsMultipleOf _ _ | numNextMultipleOf _ _ | numDivCeil _ _
   | numCheckedAdd _ _ | numCheckedMul _ _ | numCheckedSub _ _
@@ -701,8 +704,9 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | intFromInt _ _ _ _ | intFromBool _ _
   | floatAbs _ | floatToBits _ | floatFromBits _
   | floatMin _ | floatMax _ | floatClamp _
-  | floatNextDown _ | floatNextUp _
+  | floatNextDown _ | floatNextUp _ | floatCopysign _
   | defaultVal _ | refIntPartialEq _ _ _ | refValPartialEq _ _
+  | refSlicePartialEq _ _
   | optionPartialEq _ _ _ | refIntOrdCmp _ _
   | unitPartialEq _
   | scalarClone _

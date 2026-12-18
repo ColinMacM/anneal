@@ -662,6 +662,27 @@ pub(crate) fn core_or_alloc_def_path(tcx: TyCtxt<'_>, def: DefId) -> Option<Stri
     Some(canonical_def_path(tcx, def))
 }
 
+/// Return `true` when `def` is one of the 3 pure, monomorphizable sysroot
+/// `core` combinators whose `rustc` `instance_mir` capture directly
+/// monomorphizes and extracts as a verified body:
+/// - `core::result::Result::<T, E>::map`
+/// - `core::result::Result::<T, E>::map_err`
+/// - `core::option::Option::<T>::is_some_and`
+///
+/// Pinned to the authenticated sysroot `core` crate via [`core_def_path`], so
+/// neither a local `mod core` nor `--stdlib-crate` (`--crate-name=core`) can
+/// match.
+pub(crate) fn is_admitted_core_combinator(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    matches!(
+        core_def_path(tcx, def).as_deref(),
+        Some(
+            "core::result::Result::<T, E>::map"
+                | "core::result::Result::<T, E>::map_err"
+                | "core::option::Option::<T>::is_some_and"
+        )
+    )
+}
+
 /// Return `true` when `alloc_ty` is the sysroot `alloc::alloc::Global` ZST.
 pub(crate) fn is_global_allocator(tcx: TyCtxt<'_>, alloc_ty: ty::Ty<'_>) -> bool {
     match *alloc_ty.kind() {

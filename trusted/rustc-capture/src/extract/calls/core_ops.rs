@@ -515,6 +515,28 @@ pub(in crate::extract) fn core_call_op<'tcx>(
         "core::slice::<impl [T]>::len"
         | "core::ptr::const_ptr::<impl *const [T]>::len"
         | "core::ptr::mut_ptr::<impl *mut [T]>::len" => Ok(ir::CoreCallOp::SliceLen),
+        "core::slice::<impl [T]>::get" => {
+            let elem_ty = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing slice element type in {path}"))?;
+            let idx_ty = fn_args
+                .get(1)
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing index type argument in {path}"))?;
+            let elem = ty(tcx, elem_ty)?;
+            if !(elem.is_sized_no_ref()
+                || elem.is_owned_data()
+                || elem.is_shared_ref_struct_or_enum())
+            {
+                return Err(format!("unsupported slice::get element type {elem:?}"));
+            }
+            verify_v2_layout_matches(tcx, typing_env, &path, elem_ty, &elem, "element")?;
+            match ty(tcx, idx_ty)? {
+                ir::Ty::Int(ity) if ity == usize_int => Ok(ir::CoreCallOp::SliceGet { elem }),
+                other => Err(format!("unsupported slice::get index type {other:?}")),
+            }
+        }
         "core::slice::<impl [T]>::get_unchecked" => {
             let idx_ty = fn_args
                 .get(1)
@@ -725,7 +747,7 @@ pub(in crate::extract) fn core_call_op<'tcx>(
             if !ty_ir.is_sized()
                 || !ty_ir.is_supported_v2_local()
                 || (is_zeroed
-                    && (ty_ir.has_heap_handle_v2() || matches!(ty_ir, ir::Ty::OverflowPair(_))))
+                    && (ty_ir.has_heap_handle_v2() || ty_ir.has_overflow_pair_v2()))
             {
                 return Err(format!("unsupported {path} type {ty_ir:?}"));
             }
@@ -1071,6 +1093,12 @@ pub(in crate::extract) fn core_call_op<'tcx>(
         }
         "core::f64::<impl f64>::next_up" => {
             Ok(ir::CoreCallOp::FloatNextUp { width: ir::FloatWidth::F64 })
+        }
+        "core::f32::<impl f32>::copysign" => {
+            Ok(ir::CoreCallOp::FloatCopysign { width: ir::FloatWidth::F32 })
+        }
+        "core::f64::<impl f64>::copysign" => {
+            Ok(ir::CoreCallOp::FloatCopysign { width: ir::FloatWidth::F64 })
         }
         "core::ptr::const_ptr::<impl *const T>::add" => {
             let pt = fn_args

@@ -173,7 +173,7 @@ pub(super) fn fake_address_of_types_match_v2(local_tys: &[Ty], dst_id: u32, src:
     let (Ty::Ref { pointee, .. } | Ty::RawPtr { pointee, .. }) = base_ty else {
         return false;
     };
-    !matches!(&**pointee, Ty::OverflowPair(_))
+    !pointee.has_overflow_pair_v2()
         && *dst_ty == Ty::RawPtr { mutability: Mutability::Shared, pointee: pointee.clone() }
 }
 
@@ -896,7 +896,9 @@ impl Body {
             if let Operand::MovePlace { place } = op
                 && matches!(place.projection.first(), Some(PlaceElem::Field { .. }))
                 && local_tys.get(place.local as usize).is_some_and(|t| {
-                    !matches!(t, Ty::Tuple { .. } | Ty::OverflowPair(_)) && t.v2_layout().is_some()
+                    !matches!(t, Ty::Tuple { .. })
+                        && !t.has_overflow_pair_v2()
+                        && t.v2_layout().is_some()
                 })
             {
                 promoted.insert(place.local);
@@ -1527,11 +1529,11 @@ impl Body {
                     }
                 }
                 Rvalue::Ref { mutability, place } => {
+                    let base = check_local(local_tys, place.local, "ref")?;
                     // `check_place` admits a deref only as the first
                     // projection, so a borrow through a deref reborrows the
                     // base local.
                     if matches!(place.projection.first(), Some(PlaceElem::Deref)) {
-                        let base = check_local(local_tys, place.local, "ref")?;
                         // `&(*p)` for a raw pointer `p` would derive a
                         // reference from a raw pointer, which needs the
                         // aliasing model that Profile v2 lacks. Such a body
@@ -1549,6 +1551,12 @@ impl Body {
                         {
                             return Err("cannot reborrow &mut from shared & reference".into());
                         }
+                    } else if base.has_overflow_pair_v2() {
+                        return Err(
+                            "Rvalue::Ref on a non-addressable local containing an overflow pair \
+                             `(T, bool)` is unsupported"
+                                .into(),
+                        );
                     }
                     let role = if *mutability == Mutability::Mut { "ref_mut" } else { "ref" };
                     let pointee = check_place(local_tys, place, role, true, false, true)?;
@@ -1591,16 +1599,17 @@ impl Body {
                                 "cannot take `&raw mut` through a `*const` raw pointer".into()
                             );
                         }
-                    } else if base.has_raw_ptr_v2() || base.has_ref_v2() {
+                    } else if base.has_raw_ptr_v2()
+                        || base.has_ref_v2()
+                        || base.has_overflow_pair_v2()
+                    {
                         // Mirrors `Trusted.MirSemantics.{evalAddressOfRvalueV2, placeAddrV2}`:
                         // under CTFE `OFFSET_IS_ADDR = false`, promoting a
-                        // pointer-, reference-, or heap-handle-bearing local
-                        // into a raw-pointer-accessible stack allocation would
-                        // allow reading relative-offset pointer bytes back as
-                        // integers.
+                        // pointer-, reference-, heap-handle-, or overflow-pair-bearing
+                        // local into a stack allocation is unsupported.
                         return Err(
-                            "Rvalue::AddressOf on a local containing pointers, references, or \
-                             heap handles is unsupported in Profile v2"
+                            "Rvalue::AddressOf on a local containing pointers, references, \
+                             heap handles, or overflow pairs is unsupported in Profile v2"
                                 .into(),
                         );
                     }
@@ -1754,7 +1763,7 @@ impl Body {
                             "AggregateRawPtr type {expected_dst:?} disagrees with destination {dst_ty:?}"
                         ));
                     }
-                    if matches!(pointee_ty, Ty::OverflowPair(_)) {
+                    if pointee_ty.has_overflow_pair_v2() {
                         return Err(format!(
                             "AggregateRawPtr pointee {pointee_ty:?} is unsupported"
                         ));
@@ -2166,6 +2175,12 @@ impl Body {
                                 }
                             }
                             Ty::AdtEnum(aty) => {
+                                if dst_ty.has_overflow_pair_v2() {
+                                    return Err(format!(
+                                        "SetDiscriminant on non-addressable overflow-pair enum is \
+                                         unsupported: {dst_ty:?}"
+                                    ));
+                                }
                                 if *variant_idx >= aty.variants().len() {
                                     return Err(format!(
                                         "SetDiscriminant variant index {variant_idx} out of \
@@ -2353,6 +2368,21 @@ impl Body {
                                             pointee: e.clone(),
                                         }
                             ) => {}
+                        (
+                            CoreCallOp::SliceGet { elem },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }, idx_ty],
+                        ) if *idx_ty == usize_ty
+                            && (elem.is_sized_no_ref()
+                                || elem.is_owned_data()
+                                || elem.is_shared_ref_struct_or_enum())
+                            && matches!(&**pointee, Ty::Slice { elem: e } if **e == *elem)
+                            && dst_ty
+                                == Ty::Option {
+                                    elem: Box::new(Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee: Box::new(elem.clone()),
+                                    }),
+                                } => {}
                         (
                             CoreCallOp::PtrAdd { mutability, pointee },
                             [Ty::RawPtr { mutability: arg_mut, pointee: arg_pt }, count_ty],
@@ -3029,6 +3059,28 @@ impl Body {
                             )
                             && dst_ty == Ty::Bool => {}
                         (
+                            CoreCallOp::RefSlicePartialEq { elem, .. },
+                            [
+                                Ty::Ref { mutability: Mutability::Shared, pointee: pt1 },
+                                Ty::Ref { mutability: Mutability::Shared, pointee: pt2 },
+                            ],
+                        ) if elem.is_array_eq_elem_supported()
+                            && matches!(
+                                (&**pt1, &**pt2),
+                                (
+                                    Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee: inner1,
+                                    },
+                                    Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee: inner2,
+                                    },
+                                ) if matches!(&**inner1, Ty::Slice { elem: e } if **e == *elem)
+                                    && matches!(&**inner2, Ty::Slice { elem: e } if **e == *elem)
+                            )
+                            && dst_ty == Ty::Bool => {}
+                        (
                             CoreCallOp::OptionPartialEq { opt_ty, elem, .. },
                             [
                                 Ty::Ref { mutability: Mutability::Shared, pointee: pt1 },
@@ -3039,10 +3091,14 @@ impl Body {
                             && **pt1 == *opt_ty
                             && **pt2 == *opt_ty
                             && dst_ty == Ty::Bool => {}
-                        (CoreCallOp::FloatMin { width } | CoreCallOp::FloatMax { width }, [a, b])
-                            if *a == Ty::Float { width: *width }
-                                && *b == Ty::Float { width: *width }
-                                && dst_ty == Ty::Float { width: *width } => {}
+                        (
+                            CoreCallOp::FloatMin { width }
+                            | CoreCallOp::FloatMax { width }
+                            | CoreCallOp::FloatCopysign { width },
+                            [a, b],
+                        ) if *a == Ty::Float { width: *width }
+                            && *b == Ty::Float { width: *width }
+                            && dst_ty == Ty::Float { width: *width } => {}
                         (CoreCallOp::FloatClamp { width }, [v, lo, hi])
                             if *v == Ty::Float { width: *width }
                                 && *lo == Ty::Float { width: *width }
@@ -4488,6 +4544,7 @@ impl Body {
                         | CoreCallOp::MemAlignOfVal { pointee: ty }
                         | CoreCallOp::BoxNew { pointee: ty }
                         | CoreCallOp::ArrayEq { elem: ty, .. }
+                        | CoreCallOp::SliceGet { elem: ty }
                         | CoreCallOp::SliceIndexRange { elem: ty, .. }
                         | CoreCallOp::SliceIndexRangeFrom { elem: ty, .. }
                         | CoreCallOp::SliceIsEmpty { elem: ty }
@@ -4502,6 +4559,7 @@ impl Body {
                         | CoreCallOp::OptionUnwrap { inner: ty }
                         | CoreCallOp::OptionUnwrapOr { inner: ty }
                         | CoreCallOp::RefValPartialEq { ty, .. }
+                        | CoreCallOp::RefSlicePartialEq { elem: ty, .. }
                         | CoreCallOp::OptionPartialEq { opt_ty: ty, .. }
                         | CoreCallOp::TryBranchOption { inner: ty }
                         | CoreCallOp::FromResidualOption { inner: ty }
@@ -4619,6 +4677,7 @@ impl Body {
                         | CoreCallOp::FloatClamp { .. }
                         | CoreCallOp::FloatNextDown { .. }
                         | CoreCallOp::FloatNextUp { .. }
+                        | CoreCallOp::FloatCopysign { .. }
                         | CoreCallOp::RefIntPartialEq { .. }
                         | CoreCallOp::RefIntOrdCmp { .. }
                         | CoreCallOp::UnitPartialEq { .. }

@@ -28,7 +28,7 @@ use crate::ctfe;
 use crate::ir;
 
 use super::atomic::check_core_call;
-use super::closures::{ClosureTemps, closure_call};
+use super::closures::{ClosureTemps, closure_call, fn_def_fn_trait_call};
 use super::drops::{
     UnwindMode, check_drop_glue_tree, elaborate_drop, lower_validated_drop_terminator,
     map_unwind_terminate_reason, model_needs_drop_ignoring_manually_drop, unwind_action,
@@ -561,6 +561,26 @@ pub(super) fn terminator<'tcx>(
                     unwind: unwind_action(*unwind, "call", call_unwind_mode)?,
                 });
             }
+            // A `FnOnce::call_once` call on a concrete crate-local `ty::FnDef`
+            // (e.g. a tuple struct constructor `Position` or local function
+            // passed into `Result::map`) lowers directly with untupled args.
+            if let Some(term) = fn_def_fn_trait_call(
+                tcx,
+                typing_env,
+                body,
+                term,
+                *destination,
+                callee_did,
+                generic_args,
+                args,
+                target_bb.as_u32(),
+                *unwind,
+                call_unwind_mode,
+                instances,
+                closure_temps,
+            )? {
+                return Ok(term);
+            }
             // Sysroot `core::mem::drop::<T>(x)` moves `x` into a fresh local
             // and runs `T`'s drop glue (`bb0: drop(_1) -> bb1; bb1: return`),
             // verified against `tcx.instance_mir`.
@@ -743,14 +763,8 @@ pub(super) fn terminator<'tcx>(
                     target: Some(target_bb.as_u32()),
                     unwind: unwind_action(*unwind, "call", call_unwind_mode)?,
                 })
-            } else if let Some(path) = core_or_alloc_def_path(tcx, callee_did)
-                && matches!(
-                    path.as_str(),
-                    "core::result::Result::<T, E>::map"
-                        | "core::result::Result::<T, E>::map_err"
-                        | "core::option::Option::<T>::is_some_and"
-                )
-            {
+            } else if crate::mir_shared::is_admitted_core_combinator(tcx, callee_did) {
+                let path = canonical_def_path(tcx, callee_did);
                 let instance = crate::mono::resolve_concrete_instance(
                     tcx,
                     callee_did,

@@ -1485,6 +1485,9 @@ noncomputable def planSetDiscriminantV2 (endian : TargetEndian) (dstTy : MirTy)
               ((encodeUInt endian tagSz variantIdx).map
                 (fun b => AllocByte.init b none)))
   | .adtEnum l vs | .recAdt _ (.adtEnum l vs) =>
+    if tyListHasOverflowPairV2 vs then
+      .error .unsupported
+    else
     match layoutOfTyV2 dstTy with
     | none => .error .unsupported
     | some _ =>

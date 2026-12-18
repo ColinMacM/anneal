@@ -732,7 +732,7 @@ pub(super) fn check_unary_types(op: UnOp, op_ty: &Ty, dst_ty: &Ty) -> Result<(),
 /// [`super::body::validate_local_tys`] already refuses every local typed as
 /// such a pointer; this check names the cause at the rvalue or cast.
 pub(super) fn refuse_overflow_pair_pointee(pointee: &Ty, what: &str) -> Result<(), String> {
-    if matches!(pointee, Ty::OverflowPair(_)) {
+    if pointee.has_overflow_pair_v2() {
         return Err(format!(
             "{what} to an overflow pair `(T, bool)` is unsupported: its \
              `#[repr(Rust)]` tuple layout is unchecked, so overflow pairs are not addressable"
@@ -905,12 +905,10 @@ pub(super) fn check_cast_types_for_mode(
             Ty::RawPtr { pointee: src_pt, .. },
             Ty::RawPtr { pointee: dst_pt, .. },
         ) => match (&**src_pt, &**dst_pt) {
-            (pt @ Ty::OverflowPair(_), _) | (_, pt @ Ty::OverflowPair(_)) => {
+            (pt, _) | (_, pt) if pt.has_overflow_pair_v2() => {
                 refuse_overflow_pair_pointee(pt, "PtrToPtr cast")
             }
-            (Ty::Slice { elem }, _) | (_, Ty::Slice { elem })
-                if matches!(elem.as_ref(), Ty::OverflowPair(_)) =>
-            {
+            (Ty::Slice { elem }, _) | (_, Ty::Slice { elem }) if elem.has_overflow_pair_v2() => {
                 refuse_overflow_pair_pointee(elem, "PtrToPtr cast slice element")
             }
             (Ty::Slice { elem: e1 }, Ty::Slice { elem: e2 }) if e1.is_sized() && e2.is_sized() => {
@@ -1015,12 +1013,10 @@ pub(super) fn check_cast_types_for_mode(
             Ty::RawPtr { pointee: src_pt, .. },
             Ty::RawPtr { pointee: dst_pt, .. },
         ) => match (&**src_pt, &**dst_pt) {
-            (pt @ Ty::OverflowPair(_), _) | (_, pt @ Ty::OverflowPair(_)) => {
+            (pt, _) | (_, pt) if pt.has_overflow_pair_v2() => {
                 refuse_overflow_pair_pointee(pt, "Transmute cast")
             }
-            (Ty::Slice { elem }, _) | (_, Ty::Slice { elem })
-                if matches!(elem.as_ref(), Ty::OverflowPair(_)) =>
-            {
+            (Ty::Slice { elem }, _) | (_, Ty::Slice { elem }) if elem.has_overflow_pair_v2() => {
                 refuse_overflow_pair_pointee(elem, "Transmute cast slice element")
             }
             (Ty::Slice { elem: e1 }, Ty::Slice { elem: e2 }) if e1.is_sized() && e2.is_sized() => {

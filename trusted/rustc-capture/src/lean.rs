@@ -747,6 +747,10 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         CoreCallOp::SliceGetUncheckedIndex => {
             "Trusted.MirAst.CoreCallOp.sliceGetUncheckedIndex".into()
         }
+        CoreCallOp::SliceGet { elem } => format!(
+            "(Trusted.MirAst.CoreCallOp.sliceGet {})",
+            ty_at(tys, elem, indent)
+        ),
         CoreCallOp::PtrAdd { mutability, pointee } => format!(
             "(Trusted.MirAst.CoreCallOp.ptrAdd Trusted.MirAst.Mutability.{} {})",
             mutability.lean_name(),
@@ -1190,6 +1194,10 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             "(Trusted.MirAst.CoreCallOp.floatNextUp Trusted.MirAst.FloatWidth.{})",
             width.lean_name()
         ),
+        CoreCallOp::FloatCopysign { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatCopysign Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
         CoreCallOp::TryBranchResult { ok, err } => format!(
             "(Trusted.MirAst.CoreCallOp.tryBranchResult {} {})",
             ty_at(tys, ok, indent),
@@ -1217,6 +1225,10 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         CoreCallOp::RefValPartialEq { ty, is_ne } => format!(
             "(Trusted.MirAst.CoreCallOp.refValPartialEq {} {is_ne})",
             ty_at(tys, ty, indent)
+        ),
+        CoreCallOp::RefSlicePartialEq { elem, is_ne } => format!(
+            "(Trusted.MirAst.CoreCallOp.refSlicePartialEq {} {is_ne})",
+            ty_at(tys, elem, indent)
         ),
         CoreCallOp::OptionPartialEq { opt_ty, elem, is_ne } => format!(
             "(Trusted.MirAst.CoreCallOp.optionPartialEq {} {} {is_ne})",

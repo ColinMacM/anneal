@@ -377,7 +377,7 @@ matching `projectValFieldV2`. -/
       else none
     | _ :: _ => none
   | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
-  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceIndexRange _ _
+  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceGet _ | .sliceIndexRange _ _
   | .sliceIndexRangeFrom _ _ | .sliceIsEmpty _ | .sliceSplitAt _ _
   | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _
@@ -408,8 +408,9 @@ matching `projectValFieldV2`. -/
   | .intFromInt _ _ _ _ | .intFromBool _ _
   | .floatAbs _ | .floatToBits _ | .floatFromBits _
   | .floatMin _ | .floatMax _ | .floatClamp _
-  | .floatNextDown _ | .floatNextUp _
+  | .floatNextDown _ | .floatNextUp _ | .floatCopysign _
   | .defaultVal _ | .refIntPartialEq _ _ _ | .refValPartialEq _ _
+  | .refSlicePartialEq _ _
   | .optionPartialEq _ _ _ | .refIntOrdCmp _ _
   | .unitPartialEq _
   | .scalarClone _

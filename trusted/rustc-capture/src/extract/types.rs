@@ -1082,15 +1082,15 @@ pub(super) fn ty_in<'tcx>(
             {
                 verify_addressable_option_layout(tcx, t, adt, &elem)?;
             }
-            let owned = elem.is_owned_data();
+            let adt_enum_eligible = elem.is_owned_data() || elem.is_shared_ref_struct_or_enum();
             let option = ir::Ty::Option { elem: Box::new(elem) };
             // `Option<T>` is `MirTy.option` when the model gives that a
             // layout (`Trusted.MirSemantics.layoutOfTyV2`, mirrored by
-            // `ir::Ty::v2_layout`) or `T` is not owned data (such as `&T`,
-            // which the `.option` admission then refuses), and otherwise a
+            // `ir::Ty::v2_layout`) or `T` is neither owned data nor a
+            // read-only shared-ref struct/enum (such as `&T`), and otherwise a
             // payload enum with `rustc`'s layout. The choice depends only on
             // `T`, so every occurrence of an `Option<T>` gets the same type.
-            if option.v2_layout().is_some() || !owned {
+            if option.v2_layout().is_some() || !adt_enum_eligible {
                 Ok(option)
             } else {
                 adt_enum_ty(tcx, t, adt, args, std_adt_id(t), false, visiting)

@@ -605,6 +605,9 @@ noncomputable def placeAddrV2 (bodyLocals : List MirTy)
         | .ok (some _) => .error .unsupported
     | _, _ => .error .unsupported
   | projs =>
+    if tyHasOverflowPairV2 ((getElem? bodyLocals localId).getD .unsupported) then
+      .error .unsupported
+    else
     -- Under CTFE `OFFSET_IS_ADDR = false`, promoting a pointer-, reference-,
     -- or heap-handle-bearing local (such as a `isPtrOrRefStructTyV2` struct)
     -- into stack memory via `&raw const`/`&raw mut` would place relative-offset
@@ -665,6 +668,9 @@ noncomputable def evalRefRvalueV2 (bodyLocals : List MirTy)
     Except FaultKind (Val × List LocalSlot × MemoryState) :=
   match place.projection with
   | [] =>
+    if tyHasOverflowPairV2 ((getElem? bodyLocals place.localId).getD .unsupported) then
+      .error .unsupported
+    else
     match promoteLocalToMemory bodyLocals locals mem place.localId with
     | .error k => .error k
     | .ok (localTy, mplace, locals1, mem1) =>
@@ -764,6 +770,8 @@ noncomputable def evalAddressOfRvalueV2 (bodyLocals : List MirTy)
   | [] =>
     let baseTy := (getElem? bodyLocals place.localId).getD .unsupported
     if tyHasPtrOrRefLeafV2 baseTy || tyHasHeapHandleV2 baseTy then
+      .error .unsupported
+    else if tyHasOverflowPairV2 baseTy then
       .error .unsupported
     else
     match promoteLocalToMemory bodyLocals locals mem place.localId with
@@ -937,13 +945,13 @@ noncomputable def isRawPtrTransmutePairV2 (srcTy castTy : MirTy) : Bool :=
       match srcPt, dstPt with
       | .slice sElem, .slice dElem =>
         !isUnsizedTy sElem && !isUnsizedTy dElem &&
-          !isOverflowPairTy sElem && !isOverflowPairTy dElem
-      | .slice sElem, .str => !isUnsizedTy sElem && !isOverflowPairTy sElem
-      | .str, .slice dElem => !isUnsizedTy dElem && !isOverflowPairTy dElem
+          !tyHasOverflowPairV2 sElem && !tyHasOverflowPairV2 dElem
+      | .slice sElem, .str => !isUnsizedTy sElem && !tyHasOverflowPairV2 sElem
+      | .str, .slice dElem => !isUnsizedTy dElem && !tyHasOverflowPairV2 dElem
       | .str, .str => true
       | _, _ =>
         !isUnsizedTy srcPt && !isUnsizedTy dstPt &&
-          !isOverflowPairTy srcPt && !isOverflowPairTy dstPt
+          !tyHasOverflowPairV2 srcPt && !tyHasOverflowPairV2 dstPt
   | _, _ => false
 
 /-- Element byte size of a wide shared-reference pointee admitted for
@@ -2427,7 +2435,7 @@ noncomputable def evalRvalueV2 (bodyLocals : List MirTy) (locals : List LocalSlo
     | _ => .error .unsupported
   | .aggregateRawPtr pointeeTy mutability dataOp metaOp =>
     if !MirTy.beq dstTy (.rawPtr mutability pointeeTy) ||
-        isOverflowPairTy pointeeTy then
+        tyHasOverflowPairV2 pointeeTy then
       .error .unsupported
     else
       match evalOperandToSlotV2 bodyLocals locals mem dataOp with
@@ -2609,6 +2617,9 @@ noncomputable def placeAddrTb (bodyLocals : List MirTy)
           | _ => .error .unsupported
     | _, _ => .error .unsupported
   | _ =>
+    if tyHasOverflowPairV2 ((getElem? bodyLocals localId).getD .unsupported) then
+      .error .unsupported
+    else
     match promoteLocalToMemoryTb bodyLocals locals lTags st localId with
     | .error k => .error k
     | .ok (localTy, mplace, locals1, lTags1, st1) =>
@@ -2645,7 +2656,11 @@ noncomputable def evalRefRvalueTb (tmeta : TbTypeMeta) (dstId : LocalId)
       | .ok () => match tbReborrowVal s Option.none .default_ false dstTy rv pTval facts ptSizeOpt vtables with
         | .error k => .error k | .ok (s', newTv) => .ok (rv, newTv, ls, ts, s')
   match place.projection with
-  | [] => match promoteLocalToMemoryTb bodyLocals locals lTags st place.localId with
+  | [] =>
+    if tyHasOverflowPairV2 ((getElem? bodyLocals place.localId).getD .unsupported) then
+      .error .unsupported
+    else
+    match promoteLocalToMemoryTb bodyLocals locals lTags st place.localId with
     | .error k => .error k
     | .ok (localTy, mp, ls1, ts1, st1) =>
       let rv := .ptr ⟨Option.some mp.allocId, UInt64.ofNat mp.offset, .isize⟩
@@ -2707,7 +2722,11 @@ noncomputable def evalAddressOfRvalueTb (tmeta : TbTypeMeta)
     Except FaultKind (Val × TbTagVal × List LocalSlot × List TbTagVal × StateTb) :=
   let srcFacts := lookupLocalFacts place.localId tmeta.localFacts
   match place.projection with
-  | [] => match promoteLocalToMemoryTb bodyLocals locals lTags st place.localId with
+  | [] =>
+    if tyHasOverflowPairV2 ((getElem? bodyLocals place.localId).getD .unsupported) then
+      .error .unsupported
+    else
+    match promoteLocalToMemoryTb bodyLocals locals lTags st place.localId with
     | .error k => .error k
     | .ok (localTy, mp, ls1, ts1, st1) =>
       if !MirTy.beq dstTy (.rawPtr reqMut localTy) then .error .unsupported
@@ -3505,7 +3524,7 @@ noncomputable def evalRvalueTb (tmeta : TbTypeMeta) (dstIdOpt : Option LocalId)
         | _, _ => .error .unsupported
     | _ => .error .unsupported
   | .aggregateRawPtr pointeeTy mutability dataOp metaOp =>
-    if !MirTy.beq dstTy (.rawPtr mutability pointeeTy) || isOverflowPairTy pointeeTy then .error .unsupported
+    if !MirTy.beq dstTy (.rawPtr mutability pointeeTy) || tyHasOverflowPairV2 pointeeTy then .error .unsupported
     else andThen (evalSomeOp dataOp) fun res => match res with
       | (.rawPtr dataMut dataPt, .ptr p, dataTval, ls1, ts1, st1) =>
         if isUnsizedTy dataPt || !IntWidth.beq p.width .isize ||

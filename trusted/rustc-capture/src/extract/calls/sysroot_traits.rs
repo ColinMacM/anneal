@@ -837,6 +837,41 @@ pub(in crate::extract) fn try_verify_sysroot_partial_eq_call<'tcx>(
                         is_ne,
                     }));
                 }
+                if let (ir::Ty::Slice { elem: e0 }, ir::Ty::Slice { elem: e1 }) =
+                    (&**inner0, &**inner1)
+                    && e0 == e1
+                    && e0.is_array_eq_elem_supported()
+                {
+                    let inner_args = verify_sysroot_ref_forwarding_shape(
+                        tcx,
+                        typing_env,
+                        impl_method_did,
+                        inst.args,
+                        trait_item_did,
+                        context,
+                    )?;
+                    let inner_inst =
+                        ty::Instance::try_resolve(tcx, typing_env, trait_item_did, inner_args)
+                            .map_err(|err| {
+                                format!("{context}: failed to resolve inner PartialEq: {err:?}")
+                            })?
+                            .ok_or_else(|| format!("{context}: unresolvable inner PartialEq"))?;
+                    let ty::InstanceKind::Item(inner_method_did) = inner_inst.def else {
+                        return Err(format!(
+                            "{context}: unexpected non-item inner PartialEq instance"
+                        ));
+                    };
+                    if inner_method_did.is_local() || inner_method_did.krate != core_crate {
+                        return Err(format!(
+                            "{context}: inner PartialEq impl `{}` is outside sysroot core",
+                            tcx.def_path_str(inner_method_did)
+                        ));
+                    }
+                    return Ok(Some(ir::CoreCallOp::RefSlicePartialEq {
+                        elem: (**e0).clone(),
+                        is_ne,
+                    }));
+                }
                 return Err(format!(
                     "unsupported PartialEq::{method_name} types ({pt0:?}, {pt1:?})"
                 ));

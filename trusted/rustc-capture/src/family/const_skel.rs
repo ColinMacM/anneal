@@ -545,7 +545,7 @@ impl<'a, 'tcx> SkelBuilder<'a, 'tcx> {
             let closed = extract_closed_ty(tcx, raw)?;
             if !closed.is_sized()
                 || !closed.is_supported_v2_local()
-                || matches!(closed, ir::Ty::OverflowPair(_))
+                || closed.has_overflow_pair_v2()
             {
                 return Err(format!("unsupported `{path}` type `{closed:?}` in const skeleton"));
             }

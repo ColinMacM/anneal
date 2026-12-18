@@ -1590,6 +1590,15 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
     else
       let bits := floatNextUpBits w sv.bits.toNat
       .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 bits⟩, m)
+  -- `f32`/`f64::copysign`: exact IEEE 754 bitwise `copySign`.
+  | .floatCopysign w, [(.float lw, .scalar lsv), (.float rw, .scalar rsv)] =>
+    if !FloatWidth.beq w lw || !FloatWidth.beq w rw || !MirTy.beq dstTy (.float w) ||
+        !(IntWidth.beq lsv.width w.bitsWidth && !lsv.signed && ScalarVal.wf lsv &&
+          IntWidth.beq rsv.width w.bitsWidth && !rsv.signed && ScalarVal.wf rsv) then
+      .error .unsupported
+    else
+      let bits := floatCopysignBits w lsv.bits.toNat rsv.bits.toNat
+      .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 bits⟩, m)
   -- `FromResidual<Result<Infallible, err>>` for `Result<ok, err>`
   -- (`library/core/src/result.rs:2192-2196`): "Err(e) => Err(From::from(e))",
   -- where `From` is the identity because both error types are `err`.

@@ -337,6 +337,7 @@ inductive CoreCallOp where
   | sliceGetUncheckedRangeFrom
   | sliceGetUncheckedRange
   | sliceGetUncheckedIndex
+  | sliceGet (elem : MirTy)
   | sliceIndexRange (mutability : Mutability) (elem : MirTy)
   | sliceIndexRangeFrom (mutability : Mutability) (elem : MirTy)
   | sliceIsEmpty (elem : MirTy)
@@ -408,6 +409,7 @@ inductive CoreCallOp where
   | floatClamp (width : FloatWidth)
   | floatNextDown (width : FloatWidth)
   | floatNextUp (width : FloatWidth)
+  | floatCopysign (width : FloatWidth)
   | tryBranchResult (ok err : MirTy)
   | tryBranchOption (inner : MirTy)
   | fromResidualResult (ok err : MirTy)
@@ -415,6 +417,7 @@ inductive CoreCallOp where
   | defaultVal (ty : MirTy)
   | refIntPartialEq (width : IntWidth) (signed : Bool) (isNe : Bool)
   | refValPartialEq (ty : MirTy) (isNe : Bool)
+  | refSlicePartialEq (elem : MirTy) (isNe : Bool)
   | optionPartialEq (optTy : MirTy) (elem : MirTy) (isNe : Bool)
   | refIntOrdCmp (width : IntWidth) (signed : Bool)
   | unitPartialEq (isNe : Bool)

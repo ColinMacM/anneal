@@ -1418,7 +1418,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                     if !closed.is_sized()
                         || !closed.is_supported_v2_local()
                         || closed.has_heap_handle_v2()
-                        || matches!(closed, ir::Ty::OverflowPair(_))
+                        || closed.has_overflow_pair_v2()
                     {
                         return Err(format!("unsupported core::mem::zeroed type {closed:?}"));
                     }

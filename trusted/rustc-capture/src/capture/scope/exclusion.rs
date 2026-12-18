@@ -10,11 +10,12 @@
 //! and the local definitions beneath their impls, plus its trait-, type-, and
 //! predicate-level checks.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
+use rustc_abi::ExternAbi;
 use rustc_hir as hir;
-use rustc_hir::def::DefKind;
+use rustc_hir::def::{DefKind, Res};
 use rustc_hir::intravisit;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::traits::ImplSource;
@@ -223,6 +224,332 @@ pub(in crate::capture) fn body_has_user_unsafe_or_asm(tcx: TyCtxt<'_>, def: Loca
 /// diagnostic item must still pass [`admit_safe_impl`]; unsafe, negative,
 /// default, or const impls and impls with unmodeled attributes stay outside the
 /// exclusion set so whole-crate admission refuses them.
+/// Whether `def` is eligible for transitive exclusion as a crate-private
+/// helper of excluded trait impls.
+fn is_eligible_private_helper(
+    tcx: TyCtxt<'_>,
+    def: LocalDefId,
+    has_unexcludable_descendant: &HashSet<LocalDefId>,
+) -> bool {
+    if has_unexcludable_descendant.contains(&def) {
+        return false;
+    }
+    let kind = tcx.def_kind(def);
+    let parent_ok = match kind {
+        DefKind::Fn => {
+            tcx.opt_local_parent(def).is_some_and(|p| tcx.def_kind(p) == DefKind::Mod)
+        }
+        DefKind::AssocFn => tcx.opt_local_parent(def).is_some_and(|p| {
+            tcx.def_kind(p) == (DefKind::Impl { of_trait: false })
+                && admit_safe_impl(tcx, p, false).is_ok()
+        }),
+        _ => false,
+    };
+    if !parent_ok || tcx.hir_maybe_body_owned_by(def).is_none() {
+        return false;
+    }
+    if tcx.visibility(def).is_public() || tcx.effective_visibilities(()).is_exported(def) {
+        return false;
+    }
+    if tcx.intrinsic(def).is_some()
+        || tcx.lang_items().iter().any(|(_, did)| did == def.to_def_id())
+        || tcx.entry_fn(()).is_some_and(|(entry_did, _)| entry_did == def.to_def_id())
+    {
+        return false;
+    }
+    if extract::codegen_attrs(tcx, def).is_err() {
+        return false;
+    }
+    let sig = tcx.fn_sig(def).instantiate_identity().skip_binder();
+    !sig.safety().is_unsafe() && sig.abi() == ExternAbi::Rust && !sig.c_variadic()
+}
+
+fn enclosing_candidate_helper(
+    tcx: TyCtxt<'_>,
+    def: LocalDefId,
+    candidates: &HashSet<LocalDefId>,
+) -> Option<LocalDefId> {
+    let mut cur = Some(def);
+    while let Some(id) = cur {
+        if candidates.contains(&id) {
+            return Some(id);
+        }
+        if is_unexcludable_nested_def(tcx, id, tcx.def_kind(id)) {
+            return None;
+        }
+        cur = tcx.opt_local_parent(id);
+    }
+    None
+}
+
+struct HelperRefVisitor<'a, 'tcx> {
+    typeck: &'tcx ty::TypeckResults<'tcx>,
+    candidates: &'a HashSet<LocalDefId>,
+    direct_call_callees: HashSet<hir::HirId>,
+    referenced: HashSet<LocalDefId>,
+    disqualified: HashSet<LocalDefId>,
+}
+
+impl<'tcx> HelperRefVisitor<'_, 'tcx> {
+    fn record_ty_fndefs(&mut self, t: ty::Ty<'tcx>, skip_outer_fndef: bool) {
+        if skip_outer_fndef && let ty::FnDef(_, args) = *t.kind() {
+            for arg in args.iter() {
+                if let Some(inner) = arg.as_type() {
+                    self.record_ty_fndefs(inner, false);
+                }
+            }
+            return;
+        }
+        for arg in t.walk() {
+            if let Some(nested) = arg.as_type()
+                && let ty::FnDef(did, _) = *nested.kind()
+                && let Some(local) = did.as_local()
+                && self.candidates.contains(&local)
+            {
+                self.referenced.insert(local);
+                self.disqualified.insert(local);
+            }
+        }
+    }
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for HelperRefVisitor<'_, 'tcx> {
+    type Result = ();
+
+    fn visit_path(&mut self, path: &hir::Path<'tcx>, id: hir::HirId) -> Self::Result {
+        if let Some(did) = path.res.opt_def_id()
+            && let Some(local) = did.as_local()
+            && self.candidates.contains(&local)
+        {
+            self.referenced.insert(local);
+            if !self.direct_call_callees.contains(&id) {
+                self.disqualified.insert(local);
+            }
+        }
+        intravisit::walk_path(self, path)
+    }
+
+    fn visit_expr(&mut self, ex: &'tcx hir::Expr<'tcx>) -> Self::Result {
+        if self.typeck.hir_owner == ex.hir_id.owner {
+            match &ex.kind {
+                hir::ExprKind::Call(callee, _) => {
+                    if let hir::ExprKind::Path(qpath) = &callee.kind
+                        && self.typeck.hir_owner == callee.hir_id.owner
+                        && let Res::Def(DefKind::Fn | DefKind::AssocFn, did) =
+                            self.typeck.qpath_res(qpath, callee.hir_id)
+                        && let Some(local) = did.as_local()
+                        && self.candidates.contains(&local)
+                        && self.typeck.expr_adjustments(callee).is_empty()
+                    {
+                        self.direct_call_callees.insert(callee.hir_id);
+                        self.referenced.insert(local);
+                    }
+                }
+                hir::ExprKind::MethodCall(..) => {
+                    if let Some(did) = self.typeck.type_dependent_def_id(ex.hir_id)
+                        && let Some(local) = did.as_local()
+                        && self.candidates.contains(&local)
+                    {
+                        self.referenced.insert(local);
+                    }
+                }
+                hir::ExprKind::Path(qpath) => {
+                    if let Res::Def(_, did) = self.typeck.qpath_res(qpath, ex.hir_id)
+                        && let Some(local) = did.as_local()
+                        && self.candidates.contains(&local)
+                    {
+                        self.referenced.insert(local);
+                        if !self.direct_call_callees.contains(&ex.hir_id) {
+                            self.disqualified.insert(local);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(did) = self.typeck.type_dependent_def_id(ex.hir_id)
+                && let Some(local) = did.as_local()
+                && self.candidates.contains(&local)
+            {
+                self.referenced.insert(local);
+                if !matches!(ex.kind, hir::ExprKind::MethodCall(..))
+                    && !self.direct_call_callees.contains(&ex.hir_id)
+                {
+                    self.disqualified.insert(local);
+                }
+            }
+            if let Some(ty) = self.typeck.expr_ty_opt(ex) {
+                let skip_outer = self.direct_call_callees.contains(&ex.hir_id)
+                    && self.typeck.expr_adjustments(ex).is_empty();
+                self.record_ty_fndefs(ty, skip_outer);
+            }
+            if let Some(args) = self.typeck.node_args_opt(ex.hir_id) {
+                for arg in args.iter() {
+                    if let Some(t) = arg.as_type() {
+                        self.record_ty_fndefs(t, false);
+                    }
+                }
+            }
+        }
+        intravisit::walk_expr(self, ex)
+    }
+}
+
+fn extend_with_private_trait_helpers(
+    tcx: TyCtxt<'_>,
+    excluded_defs: &mut HashMap<LocalDefId, ir::ExcludedTrait>,
+) {
+    if excluded_defs.is_empty() || tcx.dcx().has_errors().is_some() {
+        return;
+    }
+    let mut has_unexcludable_descendant: HashSet<LocalDefId> = HashSet::new();
+    for def in tcx.iter_local_def_id() {
+        let kind = tcx.def_kind(def);
+        if kind == DefKind::GlobalAsm {
+            return;
+        }
+        if is_unexcludable_nested_def(tcx, def, kind)
+            || matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait)
+        {
+            let mut cur = Some(def);
+            while let Some(id) = cur {
+                if !has_unexcludable_descendant.insert(id) {
+                    break;
+                }
+                cur = tcx.opt_local_parent(id);
+            }
+        }
+    }
+
+    let mut candidates: HashSet<LocalDefId> = HashSet::new();
+    for def in tcx.iter_local_def_id() {
+        if excluded_defs.contains_key(&def) {
+            continue;
+        }
+        if is_eligible_private_helper(tcx, def, &has_unexcludable_descendant) {
+            candidates.insert(def);
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    enum Caller {
+        Seed(ir::ExcludedTrait),
+        Candidate(LocalDefId),
+        NonExcluded,
+    }
+
+    let mut seed_calls: HashMap<LocalDefId, BTreeSet<ir::ExcludedTrait>> = HashMap::new();
+    let mut cand_edges: HashMap<LocalDefId, HashSet<LocalDefId>> = HashMap::new();
+    let mut non_excluded_roots: HashSet<LocalDefId> = HashSet::new();
+    let mut all_disqualified: HashSet<LocalDefId> = HashSet::new();
+
+    for owner in tcx.hir_body_owners() {
+        let caller = if let Some(&tr) = excluded_defs.get(&owner) {
+            Caller::Seed(tr)
+        } else if let Some(cand) = enclosing_candidate_helper(tcx, owner, &candidates) {
+            Caller::Candidate(cand)
+        } else {
+            Caller::NonExcluded
+        };
+        let typeck_root = tcx.typeck_root_def_id_local(owner);
+        if !tcx.has_typeck_results(typeck_root) {
+            return;
+        }
+        let typeck = tcx.typeck(typeck_root);
+        let body = tcx.hir_body_owned_by(owner);
+        let mut visitor = HelperRefVisitor {
+            typeck,
+            candidates: &candidates,
+            direct_call_callees: HashSet::new(),
+            referenced: HashSet::new(),
+            disqualified: HashSet::new(),
+        };
+        intravisit::Visitor::visit_body(&mut visitor, body);
+        all_disqualified.extend(visitor.disqualified);
+        for target in visitor.referenced {
+            match caller {
+                Caller::Seed(tr) => {
+                    seed_calls.entry(target).or_default().insert(tr);
+                }
+                Caller::Candidate(src) => {
+                    if src != target {
+                        cand_edges.entry(src).or_default().insert(target);
+                    }
+                }
+                Caller::NonExcluded => {
+                    non_excluded_roots.insert(target);
+                }
+            }
+        }
+    }
+
+    let mut reach_trait: HashMap<LocalDefId, ir::ExcludedTrait> = HashMap::new();
+    let mut queue: VecDeque<LocalDefId> = VecDeque::new();
+    for (&cand, traits) in &seed_calls {
+        if all_disqualified.contains(&cand) {
+            continue;
+        }
+        if let Some(&min_tr) = traits.iter().next() {
+            reach_trait.insert(cand, min_tr);
+            queue.push_back(cand);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        let tr = reach_trait[&u];
+        if let Some(nexts) = cand_edges.get(&u) {
+            for &v in nexts {
+                if all_disqualified.contains(&v) {
+                    continue;
+                }
+                let improved = match reach_trait.get(&v) {
+                    None => true,
+                    Some(&cur) => tr < cur,
+                };
+                if improved {
+                    reach_trait.insert(v, tr);
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+
+    let mut non_excluded: HashSet<LocalDefId> = non_excluded_roots;
+    non_excluded.extend(all_disqualified.iter().copied());
+    for &cand in &candidates {
+        if !reach_trait.contains_key(&cand) {
+            non_excluded.insert(cand);
+        }
+    }
+    let mut ne_queue: VecDeque<LocalDefId> = non_excluded.iter().copied().collect();
+    while let Some(u) = ne_queue.pop_front() {
+        if let Some(nexts) = cand_edges.get(&u) {
+            for &v in nexts {
+                if non_excluded.insert(v) {
+                    ne_queue.push_back(v);
+                }
+            }
+        }
+    }
+
+    let mut excluded_helpers: HashMap<LocalDefId, ir::ExcludedTrait> = HashMap::new();
+    for (cand, tr) in reach_trait {
+        if !non_excluded.contains(&cand) {
+            excluded_helpers.insert(cand, tr);
+        }
+    }
+    if excluded_helpers.is_empty() {
+        return;
+    }
+    for def in tcx.iter_local_def_id() {
+        if !excluded_defs.contains_key(&def)
+            && let Some(tr) = find_excluded_ancestor(tcx, def, &excluded_helpers)
+        {
+            excluded_defs.insert(def, tr);
+        }
+    }
+}
+
 pub(in crate::capture) fn build_exclusion_index(
     tcx: TyCtxt<'_>,
     requested: &BTreeSet<ir::ExcludedTrait>,
@@ -250,6 +577,7 @@ pub(in crate::capture) fn build_exclusion_index(
             excluded_defs.insert(def, tr);
         }
     }
+    extend_with_private_trait_helpers(tcx, &mut excluded_defs);
     Ok(ExclusionIndex { excluded_traits, excluded_defs })
 }
 

@@ -31,8 +31,10 @@
 //!
 //! Every other closure use fails closed ([`check_closure_escapes`]).
 
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
 use rustc_abi::{ExternAbi, FieldIdx, FieldsShape, Variants};
-use rustc_hir::def::DefKind;
+use rustc_hir::def::{CtorKind, CtorOf, DefKind};
 use rustc_middle::{
     middle::codegen_fn_attrs::CodegenFnAttrFlags,
     mir,
@@ -42,12 +44,20 @@ use rustc_span::def_id::{DefId, LocalDefId};
 
 use super::{
     RawTerminator, Result,
-    generics::{is_uninstantiated_callable, item_identity},
-    places::place,
+    calls::local_trait_impl_callee,
+    drops::{UnwindMode, unwind_action},
+    generics::{
+        LocalCallTarget, generic_call_instance, instance_slot, is_uninstantiated_callable,
+        item_identity,
+    },
+    places::{
+        local, mir_operand_mentions_local, mir_place_mentions_local, mir_rvalue_mentions_local,
+        mir_terminator_mentions_local, place,
+    },
     rvalues::operand,
-    types::{RecVisit, ty_in},
+    types::{RecVisit, current_aliasing_mode, ty_in},
 };
-use crate::ir;
+use crate::{ctfe, ir};
 
 /// The number of synthetic type parameters that `generics_of` gives a
 /// closure: "The args are: closure_kind, closure_signature, upvars."
@@ -149,7 +159,7 @@ pub(super) fn closure_ty<'tcx>(
     _args: ty::GenericArgsRef<'tcx>,
     visiting: &mut Vec<RecVisit>,
 ) -> Result<ir::Ty> {
-    check_static_closure_def(tcx, def)?;
+    let local_def = check_static_closure_def(tcx, def)?;
     if t.has_non_region_param() || t.has_non_region_infer() || t.references_error() {
         return Err(format!("generic or erroneous closure type {t:?} is unsupported"));
     }
@@ -252,7 +262,11 @@ pub(super) fn closure_ty<'tcx>(
     // by value).
     let allowed_env = struct_ty.is_owned_data()
         || closure_kind == ty::ClosureKind::FnOnce
-        || (closure_kind == ty::ClosureKind::Fn && struct_ty.is_shared_ref_struct_or_enum());
+        || (closure_kind == ty::ClosureKind::Fn && struct_ty.is_shared_ref_struct_or_enum())
+        || (closure_kind == ty::ClosureKind::FnMut
+            && struct_ty.is_shared_ref_struct_or_enum()
+            && current_aliasing_mode() != ir::AliasingMode::TreeBorrowsV3
+            && closure_fn_mut_body_is_readonly(tcx, local_def)?);
     if !allowed_env {
         return Err(format!(
             "by-reference or raw-pointer upvars are unsupported for {closure_kind:?} closures \
@@ -260,6 +274,426 @@ pub(super) fn closure_ty<'tcx>(
         ));
     }
     Ok(struct_ty)
+}
+
+pub(super) fn closure_env_is_readonly(body: &mir::Body<'_>) -> bool {
+    if body.tainted_by_errors.is_some()
+        || body.coroutine.is_some()
+        || body.spread_arg.is_some()
+        || body.arg_count < 1
+    {
+        return false;
+    }
+    let env = 1usize;
+    let place_is_deref_of_env = |p: &mir::Place<'_>| -> bool {
+        p.local.as_usize() == env
+            && matches!(p.projection.first(), Some(mir::ProjectionElem::Deref))
+            && p.projection
+                .iter()
+                .all(|e| !matches!(e, mir::ProjectionElem::Index(v) if v.as_usize() == env))
+    };
+    let operand_readonly = |op: &mir::Operand<'_>| -> bool {
+        match op {
+            mir::Operand::Copy(p) => {
+                !mir_place_mentions_local(p, env) || place_is_deref_of_env(p)
+            }
+            mir::Operand::Move(p) => !mir_place_mentions_local(p, env),
+            mir::Operand::Constant(_) | mir::Operand::RuntimeChecks(_) => true,
+        }
+    };
+    let rvalue_readonly = |rv: &mir::Rvalue<'_>| -> bool {
+        match rv {
+            mir::Rvalue::Use(op, _)
+            | mir::Rvalue::Repeat(op, _)
+            | mir::Rvalue::Cast(_, op, _)
+            | mir::Rvalue::UnaryOp(_, op)
+            | mir::Rvalue::WrapUnsafeBinder(op, _) => operand_readonly(op),
+            mir::Rvalue::BinaryOp(_, pair) => {
+                operand_readonly(&pair.0) && operand_readonly(&pair.1)
+            }
+            mir::Rvalue::Aggregate(_, ops) => ops.iter().all(operand_readonly),
+            mir::Rvalue::Ref(_, borrow_kind, p) => {
+                !mir_place_mentions_local(p, env)
+                    || (matches!(borrow_kind, mir::BorrowKind::Shared) && place_is_deref_of_env(p))
+            }
+            mir::Rvalue::Discriminant(p) | mir::Rvalue::CopyForDeref(p) => {
+                !mir_place_mentions_local(p, env) || place_is_deref_of_env(p)
+            }
+            mir::Rvalue::RawPtr(_, p) | mir::Rvalue::Reborrow(_, _, p) => {
+                !mir_place_mentions_local(p, env)
+            }
+            mir::Rvalue::ThreadLocalRef(_) => true,
+        }
+    };
+
+    for block in body.basic_blocks.iter() {
+        for stmt in &block.statements {
+            let ok = match &stmt.kind {
+                mir::StatementKind::Assign(assign) => {
+                    !mir_place_mentions_local(&assign.0, env) && rvalue_readonly(&assign.1)
+                }
+                mir::StatementKind::SetDiscriminant { place, .. } => {
+                    !mir_place_mentions_local(place, env)
+                }
+                mir::StatementKind::PlaceMention(p) => {
+                    !mir_place_mentions_local(p, env) || place_is_deref_of_env(p)
+                }
+                mir::StatementKind::StorageLive(_)
+                | mir::StatementKind::StorageDead(_)
+                | mir::StatementKind::Nop
+                | mir::StatementKind::FakeRead(_)
+                | mir::StatementKind::AscribeUserType(..)
+                | mir::StatementKind::Coverage(_)
+                | mir::StatementKind::ConstEvalCounter
+                | mir::StatementKind::BackwardIncompatibleDropHint { .. } => true,
+                mir::StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+                    mir::NonDivergingIntrinsic::Assume(cond) => operand_readonly(cond),
+                    mir::NonDivergingIntrinsic::CopyNonOverlapping(cno) => {
+                        !mir_operand_mentions_local(&cno.src, env)
+                            && !mir_operand_mentions_local(&cno.dst, env)
+                            && !mir_operand_mentions_local(&cno.count, env)
+                    }
+                },
+                #[allow(unreachable_patterns)]
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(term) = &block.terminator {
+            let ok = match &term.kind {
+                mir::TerminatorKind::Goto { .. }
+                | mir::TerminatorKind::FalseEdge { .. }
+                | mir::TerminatorKind::FalseUnwind { .. }
+                | mir::TerminatorKind::Return
+                | mir::TerminatorKind::Unreachable
+                | mir::TerminatorKind::UnwindResume
+                | mir::TerminatorKind::UnwindTerminate(_)
+                | mir::TerminatorKind::CoroutineDrop => true,
+                mir::TerminatorKind::SwitchInt { discr, .. } => operand_readonly(discr),
+                mir::TerminatorKind::Assert { cond, .. } => operand_readonly(cond),
+                mir::TerminatorKind::Call { func, args, destination, .. } => {
+                    operand_readonly(func)
+                        && args.iter().all(|a| operand_readonly(&a.node))
+                        && !mir_place_mentions_local(destination, env)
+                }
+                mir::TerminatorKind::TailCall { func, args, .. } => {
+                    operand_readonly(func) && args.iter().all(|a| operand_readonly(&a.node))
+                }
+                mir::TerminatorKind::Drop { place, .. } => !mir_place_mentions_local(place, env),
+                mir::TerminatorKind::Yield { .. } | mir::TerminatorKind::InlineAsm { .. } => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn closure_fn_mut_body_is_readonly<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    local_def: LocalDefId,
+) -> Result<bool> {
+    let steal = tcx.mir_drops_elaborated_and_const_checked(local_def);
+    if steal.is_stolen() {
+        return Err(format!(
+            "Runtime(PostCleanup) MIR for FnMut closure `{}` was already stolen",
+            super::generics::canonical_def_path(tcx, local_def)
+        ));
+    }
+    let body = steal.borrow();
+    Ok(closure_env_is_readonly(&body))
+}
+
+pub(super) fn is_readonly_shared_ref_fn_mut_closure_body<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: LocalDefId,
+    body: &mir::Body<'tcx>,
+    local_tys: &[ir::Ty],
+    aliasing_mode: ir::AliasingMode,
+) -> Result<bool> {
+    if aliasing_mode == ir::AliasingMode::TreeBorrowsV3 {
+        return Ok(false);
+    }
+    let Some(ir::Ty::Ref { mutability: ir::Mutability::Mut, pointee }) = local_tys.get(1) else {
+        return Ok(false);
+    };
+    if !pointee.is_shared_ref_struct_or_enum() {
+        return Ok(false);
+    }
+    let typing_env = TypingEnv::fully_monomorphized();
+    let c_ty = erase(tcx, typing_env, tcx.type_of(def).instantiate_identity().skip_norm_wip())?;
+    let ty::Closure(_, c_args) = *c_ty.kind() else {
+        return Ok(false);
+    };
+    if c_args.as_closure().kind_ty().to_opt_closure_kind() != Some(ty::ClosureKind::FnMut) {
+        return Ok(false);
+    }
+    Ok(closure_env_is_readonly(body))
+}
+
+pub(super) fn collect_readonly_closure_mut_ref_locals<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    body: &mir::Body<'tcx>,
+    local_tys: &[ir::Ty],
+    erased_blocks: &[bool],
+    aliasing_mode: ir::AliasingMode,
+) -> Result<BTreeSet<usize>> {
+    if aliasing_mode == ir::AliasingMode::TreeBorrowsV3 {
+        return Ok(BTreeSet::new());
+    }
+    let mut candidate_tmps: BTreeMap<usize, ty::Ty<'tcx>> = BTreeMap::new();
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        let idx = local.as_usize();
+        if idx <= body.arg_count {
+            continue;
+        }
+        let Some(ir::Ty::Ref { mutability: ir::Mutability::Mut, pointee }) = local_tys.get(idx)
+        else {
+            continue;
+        };
+        if !pointee.is_shared_ref_struct_or_enum() {
+            continue;
+        }
+        let norm_ty = erase(tcx, typing_env, decl.ty)?;
+        let ty::Ref(_, c_ty, rustc_ast::Mutability::Mut) = *norm_ty.kind() else {
+            continue;
+        };
+        let ty::Closure(c_def, c_args) = *c_ty.kind() else {
+            continue;
+        };
+        let Ok(local_c_def) = check_static_closure_def(tcx, c_def) else {
+            continue;
+        };
+        let Some(kind) = c_args.as_closure().kind_ty().to_opt_closure_kind() else {
+            continue;
+        };
+        let is_readonly = match kind {
+            ty::ClosureKind::Fn => true,
+            ty::ClosureKind::FnMut => closure_fn_mut_body_is_readonly(tcx, local_c_def)?,
+            ty::ClosureKind::FnOnce => false,
+        };
+        if is_readonly {
+            candidate_tmps.insert(idx, c_ty);
+        }
+    }
+    if candidate_tmps.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let mut verified_tmps: Vec<(usize, Vec<(mir::BasicBlock, usize, usize)>)> = Vec::new();
+    for (&tmp_idx, &closure_ty) in &candidate_tmps {
+        let mut assigns: Vec<(mir::BasicBlock, usize, usize)> = Vec::new();
+        let mut valid = true;
+
+        'blocks: for (bb, block) in body.basic_blocks.iter_enumerated() {
+            if erased_blocks[bb.as_usize()] {
+                continue;
+            }
+            let mut block_assign: Option<(usize, usize)> = None;
+            for (stmt_idx, stmt) in block.statements.iter().enumerate() {
+                match &stmt.kind {
+                    mir::StatementKind::Assign(assign) => {
+                        if assign.0.local.as_usize() == tmp_idx {
+                            if !assign.0.projection.is_empty() || block_assign.is_some() {
+                                valid = false;
+                                break 'blocks;
+                            }
+                            let mir::Rvalue::Ref(
+                                _,
+                                mir::BorrowKind::Mut { .. },
+                                target_place,
+                            ) = &assign.1
+                            else {
+                                valid = false;
+                                break 'blocks;
+                            };
+                            let target_idx = target_place.local.as_usize();
+                            if !target_place.projection.is_empty()
+                                || target_idx == tmp_idx
+                                || erase(tcx, typing_env, body.local_decls[target_place.local].ty)?
+                                    != closure_ty
+                            {
+                                valid = false;
+                                break 'blocks;
+                            }
+                            block_assign = Some((stmt_idx, target_idx));
+                        } else {
+                            if mir_place_mentions_local(&assign.0, tmp_idx)
+                                || mir_rvalue_mentions_local(&assign.1, tmp_idx)
+                            {
+                                valid = false;
+                                break 'blocks;
+                            }
+                            if let Some((_, target_idx)) = block_assign
+                                && (mir_place_mentions_local(&assign.0, target_idx)
+                                    || mir_rvalue_mentions_local(&assign.1, target_idx))
+                            {
+                                valid = false;
+                                break 'blocks;
+                            }
+                        }
+                    }
+                    mir::StatementKind::StorageLive(l) | mir::StatementKind::StorageDead(l) => {
+                        if let Some((_, target_idx)) = block_assign
+                            && (l.as_usize() == tmp_idx || l.as_usize() == target_idx)
+                        {
+                            valid = false;
+                            break 'blocks;
+                        }
+                    }
+                    mir::StatementKind::Nop
+                    | mir::StatementKind::FakeRead(_)
+                    | mir::StatementKind::AscribeUserType(..)
+                    | mir::StatementKind::Coverage(_)
+                    | mir::StatementKind::ConstEvalCounter
+                    | mir::StatementKind::BackwardIncompatibleDropHint { .. } => {}
+                    mir::StatementKind::PlaceMention(p)
+                    | mir::StatementKind::SetDiscriminant { place: p, .. } => {
+                        if mir_place_mentions_local(p, tmp_idx)
+                            || block_assign.is_some_and(|(_, target_idx)| {
+                                mir_place_mentions_local(p, target_idx)
+                            })
+                        {
+                            valid = false;
+                            break 'blocks;
+                        }
+                    }
+                    mir::StatementKind::Intrinsic(intrinsic) => {
+                        let mentions = |lid: usize| match &**intrinsic {
+                            mir::NonDivergingIntrinsic::Assume(cond) => {
+                                mir_operand_mentions_local(cond, lid)
+                            }
+                            mir::NonDivergingIntrinsic::CopyNonOverlapping(cno) => {
+                                mir_operand_mentions_local(&cno.src, lid)
+                                    || mir_operand_mentions_local(&cno.dst, lid)
+                                    || mir_operand_mentions_local(&cno.count, lid)
+                            }
+                        };
+                        if mentions(tmp_idx)
+                            || block_assign.is_some_and(|(_, target_idx)| mentions(target_idx))
+                        {
+                            valid = false;
+                            break 'blocks;
+                        }
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => {
+                        valid = false;
+                        break 'blocks;
+                    }
+                }
+            }
+            match (block_assign, &block.terminator) {
+                (
+                    Some((assign_idx, target_idx)),
+                    Some(mir::Terminator {
+                        kind:
+                            mir::TerminatorKind::Call {
+                                func,
+                                args,
+                                destination,
+                                target: Some(_),
+                                ..
+                            },
+                        ..
+                    }),
+                ) => {
+                    let call_ok = match func {
+                        mir::Operand::Constant(const_op) => {
+                            if let ty::FnDef(callee_did, generic_args) =
+                                *const_op.const_.ty().kind()
+                                && let Some((ty::ClosureKind::FnMut, call_c_ty)) =
+                                    fn_trait_call_on_closure(tcx, callee_did, generic_args)
+                                && erase(tcx, typing_env, call_c_ty)? == closure_ty
+                                && args.len() == 2
+                                && matches!(
+                                    &args[0].node,
+                                    mir::Operand::Move(env_p) | mir::Operand::Copy(env_p)
+                                        if env_p.local.as_usize() == tmp_idx
+                                            && env_p.projection.is_empty()
+                                )
+                                && !mir_operand_mentions_local(&args[1].node, tmp_idx)
+                                && !mir_operand_mentions_local(&args[1].node, target_idx)
+                                && !mir_place_mentions_local(destination, tmp_idx)
+                                && !mir_place_mentions_local(destination, target_idx)
+                            {
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !call_ok {
+                        valid = false;
+                        break 'blocks;
+                    }
+                    assigns.push((bb, assign_idx, target_idx));
+                }
+                (Some(_), _) => {
+                    valid = false;
+                    break 'blocks;
+                }
+                (None, Some(term)) => {
+                    if mir_terminator_mentions_local(&term.kind, tmp_idx) {
+                        valid = false;
+                        break 'blocks;
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        if valid && !assigns.is_empty() {
+            verified_tmps.push((tmp_idx, assigns));
+        }
+    }
+
+    if verified_tmps.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let verified_borrow_stmts: HashSet<(mir::BasicBlock, usize)> = verified_tmps
+        .iter()
+        .flat_map(|(_, assigns)| assigns.iter().map(|&(bb, stmt_idx, _)| (bb, stmt_idx)))
+        .collect();
+    let mut disqualified_targets: HashSet<usize> = HashSet::new();
+    for (bb, block) in body.basic_blocks.iter_enumerated() {
+        if erased_blocks[bb.as_usize()] {
+            continue;
+        }
+        for (stmt_idx, stmt) in block.statements.iter().enumerate() {
+            if let mir::StatementKind::Assign(assign) = &stmt.kind
+                && matches!(
+                    assign.1,
+                    mir::Rvalue::Ref(..)
+                        | mir::Rvalue::RawPtr(..)
+                        | mir::Rvalue::Reborrow(..)
+                )
+                && !verified_borrow_stmts.contains(&(bb, stmt_idx))
+            {
+                let p = match &assign.1 {
+                    mir::Rvalue::Ref(_, _, p)
+                    | mir::Rvalue::RawPtr(_, p)
+                    | mir::Rvalue::Reborrow(_, _, p) => p,
+                    _ => unreachable!(),
+                };
+                disqualified_targets.insert(p.local.as_usize());
+            }
+        }
+    }
+
+    let mut promoted = BTreeSet::new();
+    for (tmp_idx, assigns) in verified_tmps {
+        if assigns.iter().all(|&(_, _, target_idx)| !disqualified_targets.contains(&target_idx)) {
+            promoted.insert(tmp_idx);
+        }
+    }
+    Ok(promoted)
 }
 
 /// Translate `Rvalue::Aggregate(AggregateKind::Closure(def, args), upvars)`
@@ -322,6 +756,7 @@ pub(super) struct ClosureTemps<'tcx> {
     prelude: Vec<ir::Statement>,
     first_block: usize,
     extra_blocks: Vec<(Vec<ir::Statement>, RawTerminator, bool)>,
+    promoted_readonly_mut_refs: BTreeSet<usize>,
 }
 
 impl<'tcx> ClosureTemps<'tcx> {
@@ -335,7 +770,16 @@ impl<'tcx> ClosureTemps<'tcx> {
             prelude: Vec::new(),
             first_block,
             extra_blocks: Vec::new(),
+            promoted_readonly_mut_refs: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn set_promoted_readonly_mut_refs(&mut self, locals: BTreeSet<usize>) {
+        self.promoted_readonly_mut_refs = locals;
+    }
+
+    pub(super) fn is_promoted_readonly_mut_ref(&self, local: usize) -> bool {
+        self.promoted_readonly_mut_refs.contains(&local)
     }
 
     /// Append a local of type `ty` assigned from `rvalue` just before the call
@@ -633,31 +1077,59 @@ pub(super) fn closure_call<'tcx>(
              {expected_caller_env:?}"
         ));
     }
+    let closure_ir = super::types::ty(tcx, closure_ty)?;
+    let is_readonly_shared_ref_fn_mut = closure_kind == ty::ClosureKind::FnMut
+        && closure_ir.is_shared_ref_struct_or_enum()
+        && current_aliasing_mode() != ir::AliasingMode::TreeBorrowsV3
+        && closure_fn_mut_body_is_readonly(tcx, local)?;
+    let env_promoted = matches!(
+        &env.node,
+        mir::Operand::Move(p) | mir::Operand::Copy(p)
+            if p.projection.is_empty() && temps.is_promoted_readonly_mut_ref(p.local.as_usize())
+    );
     let mut lowered = Vec::with_capacity(1 + elems.len());
     let env_op = operand(tcx, typing_env, &env.node)?;
     match adapter {
-        EnvAdapter::Direct => lowered.push(env_op),
-        EnvAdapter::ReborrowMutToShared => {
-            let expected_body_env =
-                tcx.closure_env_ty(closure_ty, closure_kind, tcx.lifetimes.re_erased);
-            let caller_env_ir = super::types::ty(tcx, expected_caller_env)?;
-            let body_env_ir = super::types::ty(tcx, expected_body_env)?;
-            if !body_env_ir.is_supported_v2_local() {
+        EnvAdapter::Direct => {
+            if is_readonly_shared_ref_fn_mut && !env_promoted {
                 return Err(format!(
-                    "closure `{path}` reborrow environment type {body_env_ir:?} is unsupported"
+                    "call of read-only shared-ref FnMut closure `{path}` requires a promoted \
+                     exclusive local borrow"
                 ));
             }
-            let env_mut = temps.push(caller_env_ir, env_op)?;
-            let env_ref = temps.push_ref(
-                body_env_ir,
-                ir::Mutability::Shared,
-                ir::Place { local: env_mut, projection: vec![ir::PlaceElem::Deref] },
-            )?;
-            lowered.push(ir::Operand::Move { local: env_ref });
+            lowered.push(env_op);
+        }
+        EnvAdapter::ReborrowMutToShared => {
+            if env_promoted {
+                lowered.push(env_op);
+            } else {
+                let expected_body_env =
+                    tcx.closure_env_ty(closure_ty, closure_kind, tcx.lifetimes.re_erased);
+                let caller_env_ir = super::types::ty(tcx, expected_caller_env)?;
+                let body_env_ir = super::types::ty(tcx, expected_body_env)?;
+                if !caller_env_ir.is_supported_v2_local() || !body_env_ir.is_supported_v2_local() {
+                    return Err(format!(
+                        "closure `{path}` reborrow environment type {caller_env_ir:?} -> \
+                         {body_env_ir:?} is unsupported"
+                    ));
+                }
+                let env_mut = temps.push(caller_env_ir, env_op)?;
+                let env_ref = temps.push_ref(
+                    body_env_ir,
+                    ir::Mutability::Shared,
+                    ir::Place { local: env_mut, projection: vec![ir::PlaceElem::Deref] },
+                )?;
+                lowered.push(ir::Operand::Move { local: env_ref });
+            }
         }
         EnvAdapter::BorrowOwnedToRef(mutability) => {
+            let (effective_kind, effective_mut) = if is_readonly_shared_ref_fn_mut {
+                (ty::ClosureKind::Fn, ir::Mutability::Shared)
+            } else {
+                (closure_kind, mutability)
+            };
             let expected_body_env =
-                tcx.closure_env_ty(closure_ty, closure_kind, tcx.lifetimes.re_erased);
+                tcx.closure_env_ty(closure_ty, effective_kind, tcx.lifetimes.re_erased);
             let caller_env_ir = super::types::ty(tcx, expected_caller_env)?;
             let body_env_ir = super::types::ty(tcx, expected_body_env)?;
             if !body_env_ir.is_supported_v2_local() {
@@ -668,41 +1140,293 @@ pub(super) fn closure_call<'tcx>(
             let env_val = temps.push(caller_env_ir, env_op)?;
             let env_ref = temps.push_ref(
                 body_env_ir,
-                mutability,
+                effective_mut,
                 ir::Place { local: env_val, projection: Vec::new() },
             )?;
             lowered.push(ir::Operand::Move { local: env_ref });
         }
     }
-    match &tupled.node {
+    untuple_rust_call_args(
+        tcx,
+        typing_env,
+        body,
+        term,
+        destination,
+        &tupled.node,
+        elems,
+        &format!("closure `{path}`"),
+        temps,
+        &mut lowered,
+    )?;
+    Ok(Some(ClosureCall { callee: local, args: lowered }))
+}
+
+fn untuple_rust_call_args<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    body: &mir::Body<'tcx>,
+    term: &mir::TerminatorKind<'tcx>,
+    destination: mir::Place<'tcx>,
+    tupled: &mir::Operand<'tcx>,
+    elems: &'tcx ty::List<ty::Ty<'tcx>>,
+    label: &str,
+    temps: &mut ClosureTemps<'tcx>,
+    out: &mut Vec<ir::Operand>,
+) -> Result<()> {
+    match tupled {
         mir::Operand::Move(p) => {
             check_fresh_tuple_temp(body, term, destination, *p, elems.is_empty())
-                .map_err(|reason| format!("closure `{path}` argument tuple: {reason}"))?;
+                .map_err(|reason| format!("{label} argument tuple: {reason}"))?;
             for (index, elem) in elems.iter().enumerate() {
                 let field = tcx.mk_place_field(*p, FieldIdx::from_usize(index), elem);
                 let value = ir::Operand::MovePlace { place: place(tcx, &field)? };
                 let local = temps.push(super::types::ty(tcx, elem)?, value)?;
-                lowered.push(ir::Operand::Move { local });
+                out.push(ir::Operand::Move { local });
             }
         }
         mir::Operand::Constant(_) if elems.is_empty() => {
             if !matches!(
-                operand(tcx, typing_env, &tupled.node)?,
+                operand(tcx, typing_env, tupled)?,
                 ir::Operand::Constant { ty: ir::Ty::Unit, lit: ir::ConstLit::ZeroSized }
             ) {
-                return Err(format!("closure `{path}` argument constant is not `()`"));
+                return Err(format!("{label} argument constant is not `()`"));
             }
         }
         mir::Operand::Copy(_) | mir::Operand::Constant(_) => {
-            return Err(format!(
-                "closure `{path}` argument tuple must be moved from a fresh temporary"
-            ));
+            return Err(format!("{label} argument tuple must be moved from a fresh temporary"));
         }
         mir::Operand::RuntimeChecks(_) => {
-            return Err(format!("closure `{path}` called with a runtime-checks operand"));
+            return Err(format!("{label} called with a runtime-checks operand"));
         }
     }
-    Ok(Some(ClosureCall { callee: local, args: lowered }))
+    Ok(())
+}
+
+/// Lower a returning `FnOnce::call_once` call `<F as FnOnce<Args>>::call_once(fn_val, args)`
+/// whose `Self` type `F` is a concrete crate-local `ty::FnDef` (such as a
+/// tuple-struct constructor passed to `Result::map(Position)` or a crate-local
+/// function/method passed to a monomorphized combinator).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fn_def_fn_trait_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    body: &mir::Body<'tcx>,
+    term: &mir::TerminatorKind<'tcx>,
+    destination: mir::Place<'tcx>,
+    callee_did: DefId,
+    generic_args: ty::GenericArgsRef<'tcx>,
+    args: &[rustc_span::Spanned<mir::Operand<'tcx>>],
+    target_bb: u32,
+    unwind: mir::UnwindAction,
+    unwind_mode: UnwindMode<'_>,
+    instances: &mut Vec<ty::Instance<'tcx>>,
+    temps: &mut ClosureTemps<'tcx>,
+) -> Result<Option<RawTerminator>> {
+    let Some(trait_did) = tcx.trait_of_assoc(callee_did) else {
+        return Ok(None);
+    };
+    let Some(trait_kind) = tcx.fn_trait_kind_from_def_id(trait_did) else {
+        return Ok(None);
+    };
+    let Some(self_ty) = generic_args.types().next() else {
+        return Ok(None);
+    };
+    let ty::FnDef(fn_did, fn_args) = *self_ty.kind() else {
+        return Ok(None);
+    };
+    let path = super::generics::canonical_def_path(tcx, fn_did);
+    if trait_kind != ty::ClosureKind::FnOnce {
+        return Err(format!(
+            "calling fn item `{path}` through {trait_kind:?} is unsupported \
+             (only FnOnce is admitted)"
+        ));
+    }
+    if fn_args.has_non_region_param()
+        || fn_args.has_non_region_infer()
+        || fn_args.references_error()
+    {
+        return Err(format!("fn item `{path}` has non-concrete generic arguments"));
+    }
+    let [fn_op, tupled] = args else {
+        return Err(format!(
+            "FnOnce call of fn item `{path}` has {} arguments, expected 2",
+            args.len()
+        ));
+    };
+    let tupled_ty = tupled.node.ty(body, tcx);
+    let ty::Tuple(elems) = *tupled_ty.kind() else {
+        return Err(format!("fn item `{path}` argument is not a tuple: {tupled_ty:?}"));
+    };
+    match ty::Instance::try_resolve(tcx, typing_env, callee_did, generic_args) {
+        Ok(Some(ty::Instance {
+            def: ty::InstanceKind::FnPtrShim(shim_def, shim_ty),
+            args: resolved_args,
+        })) if shim_def == callee_did
+            && resolved_args.len() == 2
+            && erase(tcx, typing_env, shim_ty)? == erase(tcx, typing_env, self_ty)?
+            && erase(tcx, typing_env, resolved_args.type_at(0))?
+                == erase(tcx, typing_env, self_ty)?
+            && erase(tcx, typing_env, resolved_args.type_at(1))?
+                == erase(tcx, typing_env, tupled_ty)? => {}
+        other => {
+            return Err(format!(
+                "FnOnce call of fn item `{path}` did not resolve to expected FnPtrShim: {other:?}"
+            ));
+        }
+    }
+    let fn_op_ty = fn_op.node.ty(body, tcx);
+    if erase(tcx, typing_env, fn_op_ty)? != erase(tcx, typing_env, self_ty)? {
+        return Err(format!(
+            "fn item `{path}` receiver operand has type {fn_op_ty:?}, expected {self_ty:?}"
+        ));
+    }
+    let bound_sig = tcx.fn_sig(fn_did).instantiate(tcx, fn_args);
+    let norm_sig = tcx
+        .try_normalize_erasing_regions(typing_env, bound_sig)
+        .map_err(|_| format!("unnormalizable signature on fn item `{path}`"))?;
+    let sig = tcx.instantiate_bound_regions_with_erased(norm_sig);
+    if sig.abi() != ExternAbi::Rust || sig.c_variadic() || sig.safety().is_unsafe() {
+        return Err(format!(
+            "unsafe, variadic, or non-Rust ABI fn-item FnOnce call `{path}` is unsupported"
+        ));
+    }
+    let dst_local = local(&destination)?;
+    let dst_ty = body.local_decls[destination.local].ty;
+    if sig.inputs().len() != elems.len()
+        || erase(tcx, typing_env, sig.output())? != erase(tcx, typing_env, dst_ty)?
+    {
+        return Err(format!(
+            "fn item `{path}` signature {sig:?} disagrees with call arguments/destination"
+        ));
+    }
+    for (inp, elem) in sig.inputs().iter().zip(elems.iter()) {
+        if erase(tcx, typing_env, *inp)? != erase(tcx, typing_env, elem)? {
+            return Err(format!(
+                "fn item `{path}` parameter type {inp:?} disagrees with tuple element {elem:?}"
+            ));
+        }
+    }
+
+    let fn_op_ir = operand(tcx, typing_env, &fn_op.node)?;
+    let _ = temps.push(super::types::ty(tcx, fn_op_ty)?, fn_op_ir)?;
+
+    let mut untupled = Vec::with_capacity(elems.len());
+    untuple_rust_call_args(
+        tcx,
+        typing_env,
+        body,
+        term,
+        destination,
+        &tupled.node,
+        elems,
+        &format!("fn item `{path}`"),
+        temps,
+        &mut untupled,
+    )?;
+
+    match tcx.def_kind(fn_did) {
+        DefKind::Ctor(CtorOf::Struct, CtorKind::Fn) => {
+            if !fn_did.is_local() {
+                return Err(format!(
+                    "external struct constructor fn item `{path}` is unsupported"
+                ));
+            }
+            let struct_did = tcx.parent(fn_did);
+            if !struct_did.is_local()
+                || tcx.def_kind(struct_did) != DefKind::Struct
+                || !tcx.adt_def(struct_did).is_struct()
+                || tcx.adt_def(struct_did).non_enum_variant().fields.len() != untupled.len()
+            {
+                return Err(format!(
+                    "struct constructor fn item `{path}` does not match a local tuple struct"
+                ));
+            }
+            let struct_raw = ty::Ty::new_adt(tcx, tcx.adt_def(struct_did), fn_args);
+            if erase(tcx, typing_env, struct_raw)? != erase(tcx, typing_env, dst_ty)? {
+                return Err(format!(
+                    "struct constructor `{path}` result {struct_raw:?} disagrees with \
+                     destination {dst_ty:?}"
+                ));
+            }
+            let struct_ir = super::types::ty(tcx, struct_raw)?;
+            temps.push_prelude_stmts([ir::Statement::Assign {
+                local: dst_local,
+                value: ir::Rvalue::AggregateStruct {
+                    ty: struct_ir,
+                    fields: untupled,
+                },
+            }]);
+            Ok(Some(RawTerminator::Resolved(ir::Terminator::Goto {
+                block: target_bb,
+            })))
+        }
+        DefKind::Fn | DefKind::AssocFn => {
+            if tcx.is_foreign_item(fn_did) {
+                return Err(format!("foreign fn item `{path}` in FnOnce call is unsupported"));
+            }
+            let check_not_track_caller = |did: DefId| -> Result<()> {
+                if ctfe::def_requires_caller_location(tcx, did)
+                    || tcx.codegen_fn_attrs(did).flags.contains(CodegenFnAttrFlags::TRACK_CALLER)
+                {
+                    return Err(format!(
+                        "#[track_caller] fn-item FnOnce call `{}` is unsupported",
+                        super::generics::canonical_def_path(tcx, did)
+                    ));
+                }
+                Ok(())
+            };
+            check_not_track_caller(fn_did)?;
+            let unwind_ir = unwind_action(unwind, "call", unwind_mode)?;
+            if let Some(target) = local_trait_impl_callee(tcx, typing_env, fn_did, fn_args)? {
+                return Ok(Some(match target {
+                    LocalCallTarget::Def(callee) => {
+                        check_not_track_caller(callee.to_def_id())?;
+                        RawTerminator::LocalCall {
+                            callee,
+                            args: untupled,
+                            dst: dst_local,
+                            target: Some(target_bb),
+                            unwind: unwind_ir,
+                        }
+                    }
+                    LocalCallTarget::Instance(instance) => {
+                        check_not_track_caller(instance.def_id())?;
+                        RawTerminator::InstanceCall {
+                            slot: instance_slot(instances, instance),
+                            args: untupled,
+                            dst: dst_local,
+                            target: Some(target_bb),
+                            unwind: unwind_ir,
+                        }
+                    }
+                }));
+            }
+            let Some(local_fn) = fn_did.as_local() else {
+                return Err(format!("external fn item `{path}` in FnOnce call is unsupported"));
+            };
+            if !is_uninstantiated_callable(tcx, fn_did) {
+                let instance = generic_call_instance(tcx, fn_did, fn_args, &path)?;
+                check_not_track_caller(instance.def_id())?;
+                return Ok(Some(RawTerminator::InstanceCall {
+                    slot: instance_slot(instances, instance),
+                    args: untupled,
+                    dst: dst_local,
+                    target: Some(target_bb),
+                    unwind: unwind_ir,
+                }));
+            }
+            Ok(Some(RawTerminator::LocalCall {
+                callee: local_fn,
+                args: untupled,
+                dst: dst_local,
+                target: Some(target_bb),
+                unwind: unwind_ir,
+            }))
+        }
+        other => Err(format!(
+            "FnOnce call of fn item `{path}` of kind {other:?} is unsupported"
+        )),
+    }
 }
 
 pub(super) fn erase<'tcx>(
@@ -883,15 +1607,10 @@ fn is_admitted_generic_closure_call<'tcx>(
     let ty::FnDef(callee_did, generic_args) = *const_op.const_.ty().kind() else {
         return false;
     };
-    if let Some(core_path) = crate::mir_shared::core_or_alloc_def_path(tcx, callee_did) {
-        if !matches!(
-            core_path.as_str(),
-            "core::result::Result::<T, E>::map"
-                | "core::result::Result::<T, E>::map_err"
-                | "core::option::Option::<T>::is_some_and"
-        ) {
-            return false;
-        }
+    if crate::mir_shared::core_or_alloc_def_path(tcx, callee_did).is_some()
+        && !crate::mir_shared::is_admitted_core_combinator(tcx, callee_did)
+    {
+        return false;
     }
     for arg in args {
         let arg_ty = arg.node.ty(local_decls, tcx);
@@ -950,11 +1669,11 @@ fn is_admitted_generic_closure_call<'tcx>(
 ///   calls, tail calls, or indirect calls stays refused.
 pub(super) fn check_closure_escapes<'tcx>(
     tcx: TyCtxt<'tcx>,
-    def: LocalDefId,
+    def: DefId,
     instance: Option<ty::Instance<'tcx>>,
     body: &mir::Body<'tcx>,
 ) -> Result<()> {
-    let own_closure = (tcx.def_kind(def) == DefKind::Closure).then(|| def.to_def_id());
+    let own_closure = (tcx.def_kind(def) == DefKind::Closure).then_some(def);
     for (local, decl) in body.local_decls.iter_enumerated() {
         if !mentions_closure(decl.ty) {
             continue;

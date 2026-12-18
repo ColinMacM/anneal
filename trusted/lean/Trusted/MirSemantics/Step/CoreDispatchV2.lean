@@ -635,6 +635,35 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
               | .error k => .error k
               | .ok p' => .ok (.ptr p')
     | _ => .error .unsupported
+  -- `core::slice::<impl [T]>::get(&self, index: usize) -> Option<&T>`
+  -- (`library/core/src/slice/mod.rs:607-610`, `slice/index.rs:285-296`,
+  -- `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+  -- "if self < slice.len() { unsafe { Some(&*self.get_unchecked(slice)) } } else { None }"
+  | .sliceGet elem,
+      [(.ref .shared (.slice inElem), .slicePtr p len),
+       (.int .isize false, .scalar idxSv)] =>
+    match dstTy with
+    | .option (.ref .shared outElem) =>
+      if !(isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem ||
+            isSharedRefStructOrEnumTy elem) ||
+          !MirTy.beq elem inElem || !MirTy.beq elem outElem ||
+          !IntWidth.beq idxSv.width .isize || idxSv.signed || !idxSv.wf then
+        .error .unsupported
+      else
+        match refValidInMem m .shared (.slice elem) (.slicePtr p len) with
+        | .error k => .error k
+        | .ok () =>
+          let idx := (truncateBits .isize idxSv.bits).toNat
+          if !Nat.blt idx len.toNat then
+            .ok (.optionVal none)
+          else
+            match layoutOfTyV2 elem with
+            | none => .error .unsupported
+            | some lay =>
+              match ptrAddInMem m lay.size p idx with
+              | .error k => .error k
+              | .ok p' => .ok (.optionVal (some (.ptr p')))
+    | _ => .error .unsupported
   | .ptrAdd reqMut pointee,
       [(.rawPtr argMut argPt, .ptr p), (.int .isize false, .scalar countSv)] =>
     if !Mutability.beq reqMut argMut || !MirTy.beq pointee argPt ||
@@ -924,6 +953,41 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
             | .ok b => .ok (.bool (if isNe then !b else b))
             | .error k => .error k
       | _, _ => .error .undefined
+  -- `<&[T] as PartialEq<&[T]>>::{eq, ne}` for structural/float `T`
+  -- (`isArrayEqElemSupported`), forwarding through `impl PartialEq<&B> for &A`
+  -- to `impl PartialEq<[B]> for [A]` (`library/core/src/cmp.rs:2117-2129`,
+  -- `library/core/src/slice/cmp.rs`, `rust-lang/rust`
+  -- `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`).
+  | .refSlicePartialEq elem isNe,
+      [(.ref .shared (.ref .shared (.slice e1)), .ptr p1),
+       (.ref .shared (.ref .shared (.slice e2)), .ptr p2)] =>
+    if !MirTy.beq dstTy .bool || !MirTy.beq elem e1 || !MirTy.beq elem e2 ||
+        !isArrayEqElemSupported elem then
+      .error .unsupported
+    else
+      let innerRefTy := MirTy.ref .shared (.slice elem)
+      match refValidInMem m .shared innerRefTy (.ptr p1),
+          refValidInMem m .shared innerRefTy (.ptr p2) with
+      | .error k, _ => .error k
+      | _, .error k => .error k
+      | .ok (), .ok () =>
+        match loadRefPointeeV2 m innerRefTy p1,
+            loadRefPointeeV2 m innerRefTy p2 with
+        | .error k, _ => .error k
+        | _, .error k => .error k
+        | .ok (.slicePtr s1 len1), .ok (.slicePtr s2 len2) =>
+          if !Nat.beq len1.toNat len2.toNat then
+            .ok (.bool isNe)
+          else
+            match heapElemsOfV2 m elem s1 len1.toNat,
+                heapElemsOfV2 m elem s2 len2.toNat with
+            | .error k, _ => .error k
+            | _, .error k => .error k
+            | .ok vs1, .ok vs2 =>
+              match valEqListWith (arrayValEqV2 elem) vs1 vs2 with
+              | .ok b => .ok (.bool (if isNe then !b else b))
+              | .error k => .error k
+        | _, _ => .error .undefined
   -- `<core::option::Option<T> as PartialEq>::{eq, ne}` where `Option<T>`
   -- lowered as an `AdtEnum` and `T` satisfies `isArrayEqElemSupported`.
   | .optionPartialEq optTy elem isNe,
@@ -981,6 +1045,8 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
     if !MirTy.beq dstTy ty || isUnsizedTy ty ||
         !isSupportedV2LocalTy ty || isOverflowPairTy ty ||
         tyHasHeapHandleV2 ty then
+      .error .unsupported
+    else if isOverflowPairEnumTyV2 ty then
       .error .unsupported
     else
       match layoutOfTyV2 ty with
@@ -1211,7 +1277,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .sliceLen | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _
   | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
-  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .ptrAdd _ _
+  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceGet _ | .ptrAdd _ _
   | .ptrOffset _ _ | .ptrSub _ _ | .ptrWrappingOffset _ _ | .ptrWrappingAdd _ _
   | .ptrWrappingSub _ _ | .ptrByteOffset _ _ | .ptrByteAdd _ _
   | .ptrByteSub _ _ | .ptrWrappingByteOffset _ _ | .ptrWrappingByteAdd _ _
@@ -1233,6 +1299,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .usizeUncheckedSub | .intToLeBytes _ _ | .intFromLeBytes _ _ | .memSizeOf _
   | .arrayEq _ _
   | .refValPartialEq _ _
+  | .refSlicePartialEq _ _
   | .optionPartialEq _ _ _
   | .partialEqNe _
   | .simdSplat _ | .simdFromArray _ | .simdToArray _ =>
@@ -1260,7 +1327,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .optionUnwrapOr _
   | .intFromInt _ _ _ _ | .intFromBool _ _
   | .floatAbs _ | .floatToBits _ | .floatFromBits _ | .floatMin _ | .floatMax _ | .floatClamp _
-  | .floatNextDown _ | .floatNextUp _ | .tryBranchResult _ _
+  | .floatNextDown _ | .floatNextUp _ | .floatCopysign _ | .tryBranchResult _ _
   | .tryBranchOption _ | .fromResidualResult _ _ | .fromResidualOption _
   | .defaultVal _ | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _
   | .unitPartialEq _
@@ -1476,7 +1543,7 @@ noncomputable def isPureValueCoreCallOpTb : CoreCallOp → Bool
   | .optionUnwrapOr _
   | .intFromInt _ _ _ _ | .intFromBool _ _
   | .floatAbs _ | .floatToBits _ | .floatFromBits _ | .floatMin _ | .floatMax _ | .floatClamp _
-  | .floatNextDown _ | .floatNextUp _
+  | .floatNextDown _ | .floatNextUp _ | .floatCopysign _
   | .simdSplat _ | .simdFromArray _ | .simdToArray _
   | .tryBranchResult _ _ | .tryBranchOption _
   | .fromResidualResult _ _ | .fromResidualOption _ | .panicAbort => true
@@ -1762,6 +1829,15 @@ noncomputable def execCoreCallTb (tmeta : TbTypeMeta) (dstId : LocalId)
         | .error k => (.fault k, .none, st1)
         | .ok resV => reborrowRes st1 resV st1.mem selfTag
     | _ => (.fault .unsupported, .none, st)
+  | .sliceGet elem, [(.ref .shared (.slice inElem), .slicePtr p len), _], t0 :: _ =>
+    if !MirTy.beq elem inElem then (.fault .unsupported, .none, st)
+    else runSlice .shared .shared (.slice elem) (.slicePtr p len) t0 fun st1 selfTag =>
+      match execCoreCallOp st1.mem op args dstTy with
+      | .error k => (.fault k, .none, st1)
+      | .ok (.optionVal Option.none) => (.ok (.optionVal Option.none) st1.mem, .none, st1)
+      | .ok (.optionVal (Option.some (.ptr p'))) =>
+        reborrowRes st1 (.optionVal (Option.some (.ptr p'))) st1.mem (.some selfTag)
+      | .ok _ => (.fault .unsupported, .none, st1)
   | .sliceIndexRange reqMut elem, [(.ref inMut (.slice inElem), .slicePtr p len), _], t0 :: _
   | .sliceIndexRangeFrom reqMut elem, [(.ref inMut (.slice inElem), .slicePtr p len), _], t0 :: _ =>
     if !MirTy.beq elem inElem then (.fault .unsupported, .none, st)

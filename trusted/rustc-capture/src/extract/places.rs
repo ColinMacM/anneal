@@ -547,7 +547,7 @@ pub(super) fn collect_mir_fake_ptr_metadata_locals(
                                                     ir::Ty::Ref { pointee: pt, .. }
                                                     | ir::Ty::RawPtr { pointee: pt, .. },
                                                 ) => {
-                                                    !matches!(&**pt, ir::Ty::OverflowPair(_))
+                                                    !pt.has_overflow_pair_v2()
                                                         && *lty
                                                             == ir::Ty::RawPtr {
                                                                 mutability: ir::Mutability::Shared,

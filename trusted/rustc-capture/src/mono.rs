@@ -1381,7 +1381,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for AnyRegionFinder {
 
 pub(crate) struct ResolvedMonoBody<'tcx> {
     pub(crate) instance: Instance<'tcx>,
-    pub(crate) resolved_local: LocalDefId,
+    pub(crate) resolved_def: DefId,
     pub(crate) body: mir::Body<'tcx>,
     pub(crate) typing_env: ty::TypingEnv<'tcx>,
 }
@@ -1627,7 +1627,9 @@ fn validate_resolved_instance<'tcx>(
             instance.def
         ));
     };
-    if resolved_def.as_local().is_none() {
+    if !resolved_def.is_local()
+        && !crate::mir_shared::is_admitted_core_combinator(tcx, resolved_def)
+    {
         return Err(format!(
             "concrete instance `{}` resolves outside the local crate",
             crate::extract::canonical_def_path_with_args(tcx, resolved_def, instance.args)
@@ -1664,25 +1666,28 @@ pub(crate) fn instantiate_resolved<'tcx>(
     let InstanceKind::Item(resolved_def) = instance.def else {
         return Err(format!("unsupported non-item monomorphic instance kind {:?}", instance.def));
     };
-    let Some(resolved_local) = resolved_def.as_local() else {
+    let raw_body: mir::Body<'tcx> = if let Some(resolved_local) = resolved_def.as_local() {
+        let raw_steal = tcx.mir_drops_elaborated_and_const_checked(resolved_local);
+        if raw_steal.is_stolen() {
+            return Err(format!(
+                "Runtime(PostCleanup) MIR for `{}` was already stolen before monomorphization",
+                crate::extract::canonical_def_path_with_args(tcx, resolved_def, instance.args)
+            ));
+        }
+        raw_steal.borrow().clone()
+    } else if crate::mir_shared::is_admitted_core_combinator(tcx, resolved_def) {
+        tcx.instance_mir(instance.def).clone()
+    } else {
         return Err(format!(
             "concrete instance `{}` resolves outside the local crate",
             tcx.def_path_str_with_args(resolved_def, instance.args)
         ));
     };
-    let raw_steal = tcx.mir_drops_elaborated_and_const_checked(resolved_local);
-    if raw_steal.is_stolen() {
-        return Err(format!(
-            "Runtime(PostCleanup) MIR for `{}` was already stolen before monomorphization",
-            crate::extract::canonical_def_path_with_args(tcx, resolved_def, instance.args)
-        ));
-    }
-    let raw_body = raw_steal.borrow();
     let inst_body = instance
         .try_instantiate_mir_and_normalize_erasing_regions(
             tcx,
             typing_env,
-            EarlyBinder::bind(raw_body.clone()),
+            EarlyBinder::bind(raw_body),
         )
         .map_err(|_| {
             format!(
@@ -1700,7 +1705,7 @@ pub(crate) fn instantiate_resolved<'tcx>(
         ));
     }
 
-    Ok(ResolvedMonoBody { instance, resolved_local, body: inst_body, typing_env })
+    Ok(ResolvedMonoBody { instance, resolved_def, body: inst_body, typing_env })
 }
 
 #[cfg(test)]

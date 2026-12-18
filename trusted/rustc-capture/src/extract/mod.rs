@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustc_abi::ExternAbi;
 use rustc_middle::mir::{self, MirPhase, RuntimePhase};
 use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypingEnv};
-use rustc_span::def_id::LocalDefId;
+use rustc_span::def_id::{DefId, LocalDefId};
 
 use crate::ir;
 
@@ -39,8 +39,8 @@ pub(crate) use crate::mir_shared::{
     CoreRange, canonical_def_path, canonical_def_path_with_args, check_nested_mut_ref_copies,
     codegen_attrs, codegen_attrs_for_def, codegen_attrs_for_def_with_options, core_def_path,
     core_range, find_shadowed_impl_header_component, find_shadowed_local_def_in_args,
-    instance_path, is_core_range, is_uninstantiated_callable, item_identity,
-    local_def_shadowed_external_crate, sysroot_core_crate,
+    instance_path, is_admitted_core_combinator, is_core_range, is_uninstantiated_callable,
+    item_identity, local_def_shadowed_external_crate, sysroot_core_crate,
 };
 pub(crate) use types::{BodyDynInfo, check_trait_def_flags};
 pub use crate::mir_shared::{enum_id, struct_id};
@@ -534,7 +534,7 @@ pub(crate) fn extract_body_with_aliasing<'tcx>(
 ) -> Result<(ExtractedBody<'tcx>, BodyDynInfo<'tcx>)> {
     body_inner(
         tcx,
-        def,
+        def.to_def_id(),
         None,
         body,
         TypingEnv::fully_monomorphized(),
@@ -573,7 +573,7 @@ pub(crate) fn extract_instantiated_body_with_aliasing<'tcx>(
 ) -> Result<(ExtractedBody<'tcx>, BodyDynInfo<'tcx>)> {
     body_inner(
         tcx,
-        resolved.resolved_local,
+        resolved.resolved_def,
         Some(resolved.instance),
         &resolved.body,
         resolved.typing_env,
@@ -585,7 +585,7 @@ pub(crate) fn extract_instantiated_body_with_aliasing<'tcx>(
 
 fn body_inner<'tcx>(
     tcx: TyCtxt<'tcx>,
-    def: LocalDefId,
+    def: DefId,
     instance: Option<ty::Instance<'tcx>>,
     body: &mir::Body<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -609,7 +609,7 @@ fn body_inner<'tcx>(
 
 fn body_inner_in_mode<'tcx>(
     tcx: TyCtxt<'tcx>,
-    def: LocalDefId,
+    def: DefId,
     instance: Option<ty::Instance<'tcx>>,
     body: &mir::Body<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -671,7 +671,17 @@ fn body_inner_in_mode<'tcx>(
     // optimization". Refuse another phase instead of guessing how to normalize
     // it into the syntax modeled here.
     // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/mir/mod.rs#L211-L216
-    if body.phase != MirPhase::Runtime(RuntimePhase::PostCleanup) {
+    // Authenticated sysroot `core` combinators (`is_admitted_core_combinator`)
+    // are loaded from `core.rlib` via `tcx.instance_mir`, which provides the
+    // precompiled `Runtime(Optimized)` MIR that `rustc` monomorphizes and
+    // executes. Every crate-local body continues to require
+    // `Runtime(PostCleanup)`.
+    let is_admitted_core_combinator =
+        instance.is_some() && is_admitted_core_combinator(tcx, def);
+    if body.phase != MirPhase::Runtime(RuntimePhase::PostCleanup)
+        && !(is_admitted_core_combinator
+            && body.phase == MirPhase::Runtime(RuntimePhase::Optimized))
+    {
         return Err(format!("unexpected MIR phase: {:?}", body.phase));
     }
     // For injected bodies, "Everything that comes before this `MirPhase`
@@ -704,27 +714,19 @@ fn body_inner_in_mode<'tcx>(
         // A static closure body has the untupled signature that its lowered
         // calls use ([`closures::closure_call`]); its synthetic generic
         // parameters are fixed by its non-generic parent.
-        None if tcx.def_kind(def) == rustc_hir::def::DefKind::Closure => (
-            closures::closure_body_signature(tcx, def, body, typing_env)?,
-            item_identity(tcx, def.to_def_id()),
-        ),
+        None if tcx.def_kind(def) == rustc_hir::def::DefKind::Closure => {
+            let local_def =
+                def.as_local().ok_or("closure body must be defined in the local crate")?;
+            (
+                closures::closure_body_signature(tcx, local_def, body, typing_env)?,
+                item_identity(tcx, def),
+            )
+        }
         None => {
-            // Admit uninstantiated bodies whose own and parent generics are
-            // all `GenericParamDefKind::Lifetime` (of `Lifetime`, `Type`, and
-            // `Const`) and whose predicates (`predicates_of` returns "the
-            // (elaborated) *predicates* of the definition ... that must be
-            // proven true at usage sites") are closed facts
-            // ([`crate::mono::check_closed_definition_bounds`]). Walking
-            // `parent` covers impl and trait parameters, including a trait's
-            // implicit `Self` (a `Type` parameter). Lifetime parameters select
-            // no runtime value or layout: [`ty`] ignores the region of
-            // `ty::Ref`, so every instantiation of such a body captures to the
-            // same IR. Other bounds (including `'a: 'b`) are refused because
-            // they would be unrecorded entry assumptions.
-            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/generics.rs#L12-L17
-            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/ty/generics.rs#L112-L121
-            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_middle/src/queries.rs#L416-L423
-            let mut cur_gen = Some(def.to_def_id());
+            if !def.is_local() {
+                return Err("uninstantiated non-local body is unsupported".into());
+            }
+            let mut cur_gen = Some(def);
             while let Some(did) = cur_gen {
                 let gens = tcx.generics_of(did);
                 for param in &gens.own_params {
@@ -736,18 +738,13 @@ fn body_inner_in_mode<'tcx>(
                 }
                 cur_gen = gens.parent;
             }
-            crate::mono::check_closed_definition_bounds(tcx, def.to_def_id())?;
-            // With non-lifetime generics refused and bounds closed, the
-            // identity instantiation is the only one. Normalize projections and
-            // instantiate late-bound regions with `ReErased` so signature types
-            // forwarded to `ffi_exports::extract_export` never retain
-            // unnormalized aliases or escaping `ReBound` regions.
+            crate::mono::check_closed_definition_bounds(tcx, def)?;
             let bound_sig = tcx.fn_sig(def).instantiate_identity();
             let normalized_sig = tcx
                 .try_normalize_erasing_regions(typing_env, bound_sig)
                 .map_err(|_| "failed to normalize function signature".to_owned())?;
             let sig = tcx.instantiate_bound_regions_with_erased(normalized_sig);
-            (sig, item_identity(tcx, def.to_def_id()))
+            (sig, item_identity(tcx, def))
         }
         Some(inst) => {
             let bound_sig = tcx.fn_sig(def).instantiate(tcx, inst.args);
@@ -783,7 +780,7 @@ fn body_inner_in_mode<'tcx>(
     // `#[export_name = ...]` (recorded in `ffi_exports.json`), while refusing
     // `#[track_caller]` (whose implicit caller-location ABI parameter C callers
     // do not supply) and keeping every other codegen attribute refused.
-    codegen_attrs_for_def_with_options(tcx, def.to_def_id(), abi.is_rust(), false, !abi.is_rust())?;
+    codegen_attrs_for_def_with_options(tcx, def, abi.is_rust(), false, !abi.is_rust())?;
     // A cleanup block "lies on an unwind path", and "Unwind blocks must only
     // branch to other unwind blocks." On non-Rust ABIs (`!abi.is_rust()`),
     // refuse every cleanup block before translating locals (preserving
@@ -858,6 +855,33 @@ fn body_inner_in_mode<'tcx>(
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    if instance.is_none()
+        && let Some(local_def) = def.as_local()
+        && tcx.def_kind(def) == rustc_hir::def::DefKind::Closure
+        && closures::is_readonly_shared_ref_fn_mut_closure_body(
+            tcx,
+            local_def,
+            body,
+            &local_tys,
+            aliasing_mode,
+        )?
+        && let Some(ir::Ty::Ref { mutability, .. }) = local_tys.get_mut(1)
+    {
+        *mutability = ir::Mutability::Shared;
+    }
+    let readonly_closure_mut_refs = closures::collect_readonly_closure_mut_ref_locals(
+        tcx,
+        typing_env,
+        body,
+        &local_tys,
+        &panic_erasure.erased_blocks,
+        aliasing_mode,
+    )?;
+    for &idx in &readonly_closure_mut_refs {
+        if let Some(ir::Ty::Ref { mutability, .. }) = local_tys.get_mut(idx) {
+            *mutability = ir::Mutability::Shared;
+        }
+    }
     // Enforce the Profile v2 local type fragment before lowering statements so
     // disallowed local types (e.g. `&&T` or `*const &T`) report the type
     // boundary error rather than secondary statement errors inside the body.
@@ -921,6 +945,7 @@ fn body_inner_in_mode<'tcx>(
         .collect();
     ir::validate_local_tys_for_mode(&unpromotable_tys, &fake_meta_locals, aliasing_mode)?;
     let mut closure_temps = closures::ClosureTemps::new(local_tys.len(), body.basic_blocks.len());
+    closure_temps.set_promoted_readonly_mut_refs(readonly_closure_mut_refs.clone());
     let mut blocks = body
         .basic_blocks
         .iter_enumerated()
@@ -946,6 +971,21 @@ fn body_inner_in_mode<'tcx>(
                 .map(|(index, stmt)| {
                     if panic_erasure.is_erased_storage_stmt(&stmt.kind) {
                         return Ok(ir::Statement::Nop);
+                    }
+                    if let mir::StatementKind::Assign(assign) = &stmt.kind
+                        && assign.0.projection.is_empty()
+                        && readonly_closure_mut_refs.contains(&assign.0.local.as_usize())
+                        && let mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, target_place) =
+                            &assign.1
+                    {
+                        return Ok(ir::Statement::Assign {
+                            local: assign.0.local.as_u32(),
+                            value: ir::Rvalue::Ref {
+                                mutability: ir::Mutability::Shared,
+                                place: places::place(tcx, target_place)
+                                    .map_err(|error| format!("{id:?} statement {index}: {error}"))?,
+                            },
+                        });
                     }
                     let mut fn_ptrs = FnPtrCollector {
                         instances: &mut instances,
@@ -1042,8 +1082,10 @@ fn body_inner_in_mode<'tcx>(
     // obligation. Pointer-free syntax alone does not authorize treating an
     // unsafe declaration as an unrestricted safe entry point.
     let ffi_export = if !abi.is_rust() {
+        let local_def =
+            def.as_local().ok_or("foreign-ABI export must be defined in the local crate")?;
         Some(crate::ffi_exports::extract_export(
-            tcx, def, instance, signature, &identity, abi, typing_env,
+            tcx, local_def, instance, signature, &identity, abi, typing_env,
         )?)
     } else {
         None

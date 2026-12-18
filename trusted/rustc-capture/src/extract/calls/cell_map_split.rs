@@ -1051,13 +1051,20 @@ fn resolve_map_split_callback<'tcx>(
                     Ok(MapSplitCallback::ClosureDirect { callee: local_def, f_ir, f_raw: f_norm })
                 }
                 ty::ClosureKind::Fn | ty::ClosureKind::FnMut => {
-                    let mutability = if closure_kind == ty::ClosureKind::Fn {
-                        ir::Mutability::Shared
-                    } else {
-                        ir::Mutability::Mut
-                    };
+                    let readonly_fn_mut = closure_kind == ty::ClosureKind::FnMut
+                        && f_ir.is_shared_ref_struct_or_enum()
+                        && current_aliasing_mode() != ir::AliasingMode::TreeBorrowsV3
+                        && super::super::closures::closure_fn_mut_body_is_readonly(
+                            tcx, local_def,
+                        )?;
+                    let (effective_kind, mutability) =
+                        if closure_kind == ty::ClosureKind::Fn || readonly_fn_mut {
+                            (ty::ClosureKind::Fn, ir::Mutability::Shared)
+                        } else {
+                            (ty::ClosureKind::FnMut, ir::Mutability::Mut)
+                        };
                     let body_env_raw =
-                        tcx.closure_env_ty(f_norm, closure_kind, tcx.lifetimes.re_erased);
+                        tcx.closure_env_ty(f_norm, effective_kind, tcx.lifetimes.re_erased);
                     let body_env_ir = ty(tcx, body_env_raw)?;
                     if !body_env_ir.is_supported_v2_local() {
                         return Err(format!(

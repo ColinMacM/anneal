@@ -186,6 +186,12 @@ pub enum CoreCallOp {
     SliceGetUncheckedRangeFrom,
     SliceGetUncheckedRange,
     SliceGetUncheckedIndex,
+    /// `core::slice::<impl [T]>::get(&self, index: usize) -> Option<&T>` for
+    /// `T` satisfying `is_sized_no_ref() || is_owned_data() ||
+    /// is_shared_ref_struct_or_enum()`.
+    SliceGet {
+        elem: Ty,
+    },
     SliceIndexRange {
         mutability: Mutability,
         elem: Ty,
@@ -339,6 +345,9 @@ pub enum CoreCallOp {
     FloatNextUp {
         width: FloatWidth,
     },
+    FloatCopysign {
+        width: FloatWidth,
+    },
     /// `<Result<ok, err> as Try>::branch`.
     TryBranchResult {
         ok: Ty,
@@ -367,6 +376,12 @@ pub enum CoreCallOp {
     },
     RefValPartialEq {
         ty: Ty,
+        is_ne: bool,
+    },
+    /// `<&[T] as core::cmp::PartialEq<&[T]>>::{eq, ne}` where `T` satisfies
+    /// `is_array_eq_elem_supported()` (e.g., `&[u8]`).
+    RefSlicePartialEq {
+        elem: Ty,
         is_ne: bool,
     },
     /// `<core::option::Option<T> as core::cmp::PartialEq>::{eq, ne}` for
@@ -1020,7 +1035,8 @@ impl Terminator {
                     | CoreCallOp::NonNullNewUnchecked { pointee }
                     | CoreCallOp::MemAlignOfVal { pointee }
                     | CoreCallOp::BoxNew { pointee } => 1 + pointee.ast_nodes(),
-                    CoreCallOp::SliceIndexRange { elem, .. }
+                    CoreCallOp::SliceGet { elem }
+                    | CoreCallOp::SliceIndexRange { elem, .. }
                     | CoreCallOp::SliceIndexRangeFrom { elem, .. }
                     | CoreCallOp::SliceIsEmpty { elem }
                     | CoreCallOp::SliceSplitAt { elem, .. }
@@ -1034,6 +1050,7 @@ impl Terminator {
                     | CoreCallOp::PtrCopy { elem, .. }
                     | CoreCallOp::PtrCopyFrom { elem }
                     | CoreCallOp::ArrayEq { elem, .. }
+                    | CoreCallOp::RefSlicePartialEq { elem, .. }
                     | CoreCallOp::VecNew { elem }
                     | CoreCallOp::VecWithCapacity { elem } => 1 + elem.ast_nodes(),
                     CoreCallOp::MemReplace { ty }
@@ -1173,6 +1190,7 @@ impl Terminator {
                     | CoreCallOp::FloatClamp { .. }
                     | CoreCallOp::FloatNextDown { .. }
                     | CoreCallOp::FloatNextUp { .. }
+                    | CoreCallOp::FloatCopysign { .. }
                     | CoreCallOp::RefIntOrdCmp { .. }
                     | CoreCallOp::UnitPartialEq { .. }
                     | CoreCallOp::AtomicFence

@@ -786,6 +786,17 @@ noncomputable def floatNextUpBits (w : FloatWidth) (bits : Nat) : Nat :=
   else if neg then bits - 1
   else bits + 1
 
+/-- Exact IEEE 754 `copysign` on raw `f32`/`f64` bit patterns: preserves the
+magnitude/payload bits of `magBits` and takes the sign bit of `signBits`. -/
+def floatCopysignBits (w : FloatWidth) (magBits signBits : Nat) : Nat :=
+  let signMask : Nat := match w with
+    | .f32 => 0x80000000
+    | .f64 => 0x8000000000000000
+  let payloadMask : Nat := match w with
+    | .f32 => 0x7fffffff
+    | .f64 => 0x7fffffffffffffff
+  (magBits &&& payloadMask) ||| (signBits &&& signMask)
+
 
 /-- IEEE 754 partial ordering on raw `f32`/`f64` bit patterns (`lBits`,
 `rBits < 2^width`), matching `rustc_apfloat::Float::partial_cmp`

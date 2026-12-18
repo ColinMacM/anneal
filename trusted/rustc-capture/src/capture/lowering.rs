@@ -766,7 +766,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
         exclusion_index: &'a ExclusionIndex,
         stub_index: &'a StubIndex,
         crate_facts: &'a tripwires::CrateFacts<'a>,
-        raw_bodies: Vec<(LocalDefId, String, extract::ExtractedBody<'tcx>)>,
+        raw_bodies: Vec<(DefId, String, extract::ExtractedBody<'tcx>)>,
         /// The instance of each entry of `raw_bodies` that is an
         /// instantiation of a generic function, whose definition's MIR is
         /// polymorphic in the instance's arguments.
@@ -922,7 +922,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                     for &next_callee in extracted.local_callees() {
                         self.callee_queue.push_back(next_callee);
                     }
-                    self.push_raw_body(target, path, extracted, 0, None);
+                    self.push_raw_body(target.to_def_id(), path, extracted, 0, None);
                 }
                 Err(reason) => self.unsupported.push(ir::Unsupported { def_id: key, path, reason }),
             }
@@ -943,7 +943,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                     self.record_dyn_info(tcx, dyn_info)?;
                     let body_index = self.raw_bodies.len();
                     self.body_indices.insert(key, body_index);
-                    self.push_raw_body(target, path, extracted, 0, None);
+                    self.push_raw_body(target.to_def_id(), path, extracted, 0, None);
                 }
                 Err(reason) => self.unsupported.push(ir::Unsupported { def_id: key, path, reason }),
             }
@@ -965,8 +965,13 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 return Ok(());
             }
             let inst_path = extract::instance_path(tcx, resolved.instance);
-            let key = resolved.resolved_local.local_def_index.as_u32();
-            collisions.record_and_mark_instance(tcx, resolved.resolved_local, &inst_path);
+            let Some(resolved_local) = resolved.resolved_def.as_local() else {
+                return Err(Failure::unsupported(format!(
+                    "instance `{inst_path}` resolves outside the local crate"
+                )));
+            };
+            let key = resolved_local.local_def_index.as_u32();
+            collisions.record_and_mark_instance(tcx, resolved_local, &inst_path);
             collisions.check()?;
             collisions.check_shadowed_external_crates(tcx)?;
             if !self.seen_instance_paths.insert(inst_path.clone()) {
@@ -983,7 +988,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                      crate-local `{shadowed}` shadowing external crate `{ext}`"
                 )));
             }
-            if stub_index.is_stubbed(resolved.resolved_local) {
+            if stub_index.is_stubbed(resolved_local) {
                 self.unsupported.push(ir::Unsupported {
                     def_id: key,
                     path: inst_path,
@@ -1020,10 +1025,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 Ok((extracted, dyn_info)) => {
                     self.record_dyn_info(tcx, dyn_info)?;
                     let body_index = self.raw_bodies.len();
-                    if extract::is_uninstantiated_callable(
-                        tcx,
-                        resolved.resolved_local.to_def_id(),
-                    ) {
+                    if extract::is_uninstantiated_callable(tcx, resolved.resolved_def) {
                         visited_callees.insert(key);
                         self.body_indices.insert(key, body_index);
                     } else {
@@ -1041,7 +1043,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                         self.callee_queue.push_back(next_callee);
                     }
                     self.push_raw_body(
-                        resolved.resolved_local,
+                        resolved.resolved_def,
                         inst_path,
                         extracted,
                         0,
@@ -1138,15 +1140,19 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 return Ok(());
             }
             let path = extract::instance_path(tcx, instance);
-            let Some(resolved_local) = instance.def_id().as_local() else {
+            let resolved_def = instance.def_id();
+            let resolved_local = resolved_def.as_local();
+            let is_admitted_core = resolved_local.is_none()
+                && extract::is_admitted_core_combinator(tcx, resolved_def);
+            if resolved_local.is_none() && !is_admitted_core {
                 self.unsupported.push(ir::Unsupported {
                     def_id: 0,
                     path: path.clone(),
                     reason: format!("instance `{path}` resolves outside the local crate"),
                 });
                 return Ok(());
-            };
-            let key = resolved_local.local_def_index.as_u32();
+            }
+            let key = resolved_local.map_or(0, |l| l.local_def_index.as_u32());
             let refuse =
                 |reason: String| ir::Unsupported { def_id: key, path: path.clone(), reason };
             if depth > MAX_INSTANTIATION_DEPTH {
@@ -1160,7 +1166,17 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 )));
                 return Ok(());
             }
-            collisions.record_and_mark_instance(tcx, resolved_local, &path);
+            if let Some(resolved_local) = resolved_local {
+                collisions.record_and_mark_instance(tcx, resolved_local, &path);
+            } else {
+                if collisions.callable_paths.contains_key(&path) {
+                    return Err(Failure::unsupported(format!(
+                        "canonical path collision: local callable shares canonical path `{path}` \
+                         with sysroot core combinator instance"
+                    )));
+                }
+                collisions.mark_selector_checked(&path);
+            }
             collisions.check()?;
             collisions.check_shadowed_external_crates(tcx)?;
             if self.seen_instances.insert(instance)
@@ -1179,26 +1195,30 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                      crate-local `{shadowed}` shadowing external crate `{ext}`"
                 )));
             }
-            if let Some(tr) = self.exclusion_index.excluded_for_local(resolved_local) {
-                self.unsupported.push(refuse(format!(
-                    "instance of an excluded item (excluded by `{}`)",
-                    tr.as_str()
-                )));
-                return Ok(());
-            }
-            if self.stub_index.is_stubbed(resolved_local) {
-                self.unsupported.push(refuse(
-                    "calls to generic or instantiated stubbed items are unsupported".into(),
-                ));
-                return Ok(());
+            if let Some(resolved_local) = resolved_local {
+                if let Some(tr) = self.exclusion_index.excluded_for_local(resolved_local) {
+                    self.unsupported.push(refuse(format!(
+                        "instance of an excluded item (excluded by `{}`)",
+                        tr.as_str()
+                    )));
+                    return Ok(());
+                }
+                if self.stub_index.is_stubbed(resolved_local) {
+                    self.unsupported.push(refuse(
+                        "calls to generic or instantiated stubbed items are unsupported".into(),
+                    ));
+                    return Ok(());
+                }
             }
             let extracted = mono::instantiate_resolved(tcx, instance).and_then(|resolved| {
-                let observed = OBSERVED_HOOK
-                    .lock()
-                    .map_err(|_| "capture hook mutex poisoned".to_string())?
-                    .contains(&key);
-                if !observed {
-                    return Err("compiler did not provide Runtime(PostCleanup) MIR".into());
+                if resolved_local.is_some() {
+                    let observed = OBSERVED_HOOK
+                        .lock()
+                        .map_err(|_| "capture hook mutex poisoned".to_string())?
+                        .contains(&key);
+                    if !observed {
+                        return Err("compiler did not provide Runtime(PostCleanup) MIR".into());
+                    }
                 }
                 tripwires::check_mir_body(self.crate_facts, &path, &resolved.body)?;
                 self.exclusion_index.check_body_disjoint(
@@ -1223,7 +1243,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                     for &next_callee in extracted.local_callees() {
                         self.callee_queue.push_back(next_callee);
                     }
-                    self.push_raw_body(resolved_local, path, extracted, depth, Some(instance));
+                    self.push_raw_body(resolved_def, path, extracted, depth, Some(instance));
                 }
                 Err(reason) => self.unsupported.push(refuse(reason)),
             }
@@ -1234,7 +1254,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
         /// the generic-function instances it calls one level deeper.
         fn push_raw_body(
             &mut self,
-            def: LocalDefId,
+            def: DefId,
             path: String,
             extracted: extract::ExtractedBody<'tcx>,
             depth: u32,
@@ -1829,7 +1849,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 TypingEnv::fully_monomorphized(),
             ) {
                 state.unsupported.push(ir::Unsupported {
-                    def_id: def.local_def_index.as_u32(),
+                    def_id: def.as_local().map_or(0, |l| l.local_def_index.as_u32()),
                     path: path.clone(),
                     reason,
                 });
@@ -1907,7 +1927,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
             })
             .map_err(|reason| {
                 Failure::unsupported_items(vec![ir::Unsupported {
-                    def_id: def.local_def_index.as_u32(),
+                    def_id: def.as_local().map_or(0, |l| l.local_def_index.as_u32()),
                     path,
                     reason,
                 }])

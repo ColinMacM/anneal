@@ -913,6 +913,70 @@ noncomputable def isRefEnumTyV2 : MirTy → Bool
   | .adtEnum _ vs => isRefEnumVariantsV2 vs && variantsHaveRefFieldV2 vs
   | _ => false
 
+mutual
+  /-- Whether `ty` is or contains an overflow-pair tuple
+  (`.tuple [.int w s, .bool]`) anywhere in its structure. Used to keep
+  overflow pairs and any payload enum carrying one strictly non-addressable so
+  `encodeValV2`/`decodeValV2` and memory promotion never inspect their
+  unspecified `#[repr(Rust)]` tuple layout. -/
+  noncomputable def tyHasOverflowPairV2 : MirTy → Bool
+    | .tuple fs => isOverflowPairTy (.tuple fs) || tyListHasOverflowPairV2 fs
+    | .array elem _ | .option elem | .vec elem | .box elem
+    | .ref _ elem | .rawPtr _ elem | .slice elem
+    | .rangeTo elem | .rangeFrom elem | .range elem
+    | .unsafeCell elem | .atomic elem => tyHasOverflowPairV2 elem
+    | .struct_ _ fs | .union_ _ fs | .adtEnum _ fs =>
+      tyListHasOverflowPairV2 fs
+    | .recAdt _ defn => tyHasOverflowPairV2 defn
+    | _ => false
+
+  noncomputable def tyListHasOverflowPairV2 : List MirTy → Bool
+    | [] => false
+    | t :: ts => tyHasOverflowPairV2 t || tyListHasOverflowPairV2 ts
+end
+
+mutual
+  /-- Return `true` when `ty` may be a field of a non-addressable payload enum
+  carrying overflow-pair fields (`isOverflowPairEnumTyV2`): an overflow pair
+  `(int, bool)`, a nested payload enum whose variants all satisfy
+  `isOverflowPairEnumVariantsV2`, or heap-handle-free owned data. -/
+  noncomputable def isOverflowPairEnumFieldTyV2 : MirTy → Bool
+    | .tuple fs => isOverflowPairTy (.tuple fs)
+    | .adtEnum _ vs => isOverflowPairEnumVariantsV2 vs
+    | ty => isOwnedDataTyV2 ty && !tyHasHeapHandleV2 ty
+
+  /-- Every variant in `vs` is a payload struct whose fields all satisfy
+  `isOverflowPairEnumFieldTyV2`. -/
+  noncomputable def isOverflowPairEnumVariantsV2 : List MirTy → Bool
+    | [] => true
+    | .struct_ _ fs :: vs =>
+      isOverflowPairEnumFieldsV2 fs && isOverflowPairEnumVariantsV2 vs
+    | _ :: _ => false
+
+  noncomputable def isOverflowPairEnumFieldsV2 : List MirTy → Bool
+    | [] => true
+    | f :: fs =>
+      isOverflowPairEnumFieldTyV2 f && isOverflowPairEnumFieldsV2 fs
+end
+
+/-- Return `true` when `ty` is a non-addressable payload enum, such as
+`Result<(i128, bool), E>` or `ControlFlow<Result<Infallible, E>, (i128, bool)>`,
+carrying at least one overflow-pair field (`tyListHasOverflowPairV2 vs`) whose
+variant fields are overflow pairs, nested overflow-pair enums, or
+heap-handle-free owned data (`isOverflowPairEnumVariantsV2`).
+
+Such an enum is NOT owned data (`isOwnedDataTyV2`), NOT a data type
+(`isSupportedV2DataTy`), NOT a pointee (`isSupportedV2PointeeTy`), and NOT a
+shared-ref enum (`isSharedRefStructOrEnumTy`). It has no drop glue, no
+references, and no heap handles, and stays a register-only local value — never
+behind `&`, `&mut`, `*const`, `*mut`, or inside `Vec`, `Box`, `[T; N]`,
+`struct`, `union`, `Option`, or `.rodata` — so `encodeValV2`/`decodeValV2`
+never inspect its bytes. -/
+noncomputable def isOverflowPairEnumTyV2 : MirTy → Bool
+  | .adtEnum _ vs =>
+    isOverflowPairEnumVariantsV2 vs && tyListHasOverflowPairV2 vs
+  | _ => false
+
 /-- Return `true` when `ty` is a non-recursive struct or payload enum whose
 only references are read-only `.shared` references (no `.mut` refs, no raw
 pointers, no `UnsafeCell`, no heap handles) and that carries at least one
@@ -960,6 +1024,9 @@ mutual
     | .rawPtr _ .str => true
     | .rawPtr _ pointee => isSupportedV2PointeeTy pointee
     | .struct_ _ fs => isPtrOrRefStructFieldsV2 fs
+    | .adtEnum l vs =>
+      isSharedRefStructOrEnumTy (.adtEnum l vs) ||
+        (isOwnedDataTyV2 (.adtEnum l vs) && !tyHasHeapHandleV2 (.adtEnum l vs))
     | .array (.struct_ _ fs) _ => isPtrOrRefStructFieldsV2 fs
     | .unsafeCell inner => isPtrOrRefStructFieldTyV2 inner
     | .atomic inner => isAtomicElemTyV2 inner
@@ -1103,7 +1170,8 @@ mutual
     | .union_ l fs => isSupportedV2DataTy (.union_ l fs)
     | .recAdt id defn => isOwnedDataTyV2 (.recAdt id defn)
     | .adtEnum l vs =>
-      isOwnedDataTyV2 (.adtEnum l vs) || isRefEnumTyV2 (.adtEnum l vs)
+      isOwnedDataTyV2 (.adtEnum l vs) || isRefEnumTyV2 (.adtEnum l vs) ||
+        isOverflowPairEnumTyV2 (.adtEnum l vs)
     | .unsafeCell inner => isSupportedV2LocalTy inner
     | .atomic inner => isAtomicElemTyV2 inner
     | _ => false

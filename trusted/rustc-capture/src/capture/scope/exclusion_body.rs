@@ -16,7 +16,7 @@ use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, Scalar};
 use rustc_middle::mir::visit::Visitor as MirVisitor;
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypingEnv, VtblEntry};
-use rustc_span::def_id::{DefId, LocalDefId};
+use rustc_span::def_id::DefId;
 
 use crate::extract;
 
@@ -415,14 +415,14 @@ impl ExclusionIndex {
     pub(in crate::capture) fn check_mentioned_items<'tcx>(
         &self,
         tcx: TyCtxt<'tcx>,
-        def: LocalDefId,
+        def: DefId,
         instance: Option<ty::Instance<'tcx>>,
         typing_env: TypingEnv<'tcx>,
     ) -> extract::Result<()> {
         if self.excluded_traits.is_empty() {
             return Ok(());
         }
-        let opt_body = tcx.optimized_mir(def.to_def_id());
+        let opt_body = tcx.optimized_mir(def);
         let Some(mentioned) = opt_body.mentioned_items.as_deref() else {
             return Err("MIR mentioned_items unavailable for exclusion disjointness check".into());
         };

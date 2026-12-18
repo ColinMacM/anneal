@@ -1419,7 +1419,7 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
   | .intFromInt _ _ _ _, _ | .intFromBool _ _, _
   | .floatAbs _, _ | .floatToBits _, _ | .floatFromBits _, _
   | .floatMin _, _ | .floatMax _, _ | .floatClamp _, _
-  | .floatNextDown _, _ | .floatNextUp _, _
+  | .floatNextDown _, _ | .floatNextUp _, _ | .floatCopysign _, _
   | .tryBranchOption _, _ | .fromResidualOption _, _
   | .tryBranchResult _ _, _ | .fromResidualResult _ _, _
   | .simdSplat _, _ | .simdFromArray _, _ | .simdToArray _, _ =>
@@ -1466,12 +1466,25 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
              size := lay.size }]
     | _, _ => .ok []
   | .sliceLen, _ | .sliceGetUncheckedRangeTo, _ | .sliceGetUncheckedRangeFrom, _
-  | .sliceGetUncheckedRange, _ | .sliceGetUncheckedIndex, _
+  | .sliceGetUncheckedRange, _ | .sliceGetUncheckedIndex, _ | .sliceGet _, _
   | .sliceIndexRange _ _, _ | .sliceIndexRangeFrom _ _, _
   | .sliceIsEmpty _, _ | .sliceSplitAt _ _, _
   | .sliceAsPtr _, _ | .sliceAsMutPtr _, _
   | .refIntPartialEq _ _ _, _ | .refValPartialEq _ _, _ | .optionPartialEq _ _ _, _ | .refIntOrdCmp _ _, _
   | .manuallyDropDeref _ _, _ | .strAsBytes, _ =>
+    .ok (argRefValAccesses mem argVals)
+  | .refSlicePartialEq elem _,
+      [(.ref .shared (.ref .shared (.slice _)), .ptr p1),
+       (.ref .shared (.ref .shared (.slice _)), .ptr p2)] =>
+    let outer := argRefValAccesses mem argVals
+    let inner1 := match loadRefPointeeV2 mem (.ref .shared (.slice elem)) p1 with
+      | .ok v => refValAccesses mem (.ref .shared (.slice elem)) v
+      | .error _ => []
+    let inner2 := match loadRefPointeeV2 mem (.ref .shared (.slice elem)) p2 with
+      | .ok v => refValAccesses mem (.ref .shared (.slice elem)) v
+      | .error _ => []
+    .ok (outer ++ inner1 ++ inner2)
+  | .refSlicePartialEq _ _, _ =>
     .ok (argRefValAccesses mem argVals)
   | _, _ => .error .unsupported
 
@@ -3169,6 +3182,8 @@ noncomputable def nonAtomicCoreOpAccessesTb (vtables : List VTableDesc)
   | .sliceGetUncheckedRange, [(.ref inMut pt, argVal), _]
   | .sliceGetUncheckedIndex, [(.ref inMut pt, argVal), _] =>
     .ok ([], sliceRetag inMut pt argVal tmeta.implicitWrites)
+  | .sliceGet elem, [(.ref .shared (.slice _), argVal), _] =>
+    .ok ([], sliceRetag .shared (.slice elem) argVal tmeta.implicitWrites)
   | .sliceIndexRange reqMut elem, [(.ref _ (.slice _), argVal), _]
   | .sliceIndexRangeFrom reqMut elem, [(.ref _ (.slice _), argVal), _] =>
     .ok ([], sliceRetag reqMut (.slice elem) argVal tmeta.implicitWrites)

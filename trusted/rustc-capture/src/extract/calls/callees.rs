@@ -65,7 +65,9 @@ pub(in crate::extract) fn collect_local_callee_identities<'tcx>(
             }
             return;
         }
-        if !inst.def_id().is_local() {
+        if !inst.def_id().is_local()
+            && !crate::mir_shared::is_admitted_core_combinator(tcx, inst.def_id())
+        {
             return;
         }
         if matches!(tcx.def_kind(inst.def_id()), rustc_hir::def::DefKind::Closure) {

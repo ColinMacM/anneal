@@ -935,11 +935,14 @@ mutual
                     (fun b => AllocByte.init b none) ++
                   payload)
       | .struct_ l fs, .tuple vs =>
-        match layoutOfTyV2 (.struct_ l fs) with
-        | none => .error .unsupported
-        | some _ =>
-          encodeStructFieldsV2 endian (List.replicate l.size .uninit)
-            l.fieldOffsets fs vs
+        if tyListHasOverflowPairV2 fs then
+          .error .unsupported
+        else
+          match layoutOfTyV2 (.struct_ l fs) with
+          | none => .error .unsupported
+          | some _ =>
+            encodeStructFieldsV2 endian (List.replicate l.size .uninit)
+              l.fieldOffsets fs vs
       | .union_ l fs, .bytes data =>
         if !isSupportedV2DataTy (.union_ l fs) then
           .error .unsupported
@@ -971,14 +974,19 @@ mutual
         .ok ((encodeUInt endian 8 p.offsetBytes.toNat).map
           (fun b => AllocByte.init b p.allocId))
       -- A payload enum encodes its variant's payload struct, then its tag
-      -- (`adtFinishEncodeV2`).
+      -- (`adtFinishEncodeV2`). Payload enums carrying overflow-pair fields
+      -- stay non-addressable register values (`isOverflowPairEnumTyV2`) and
+      -- must never be encoded to bytes.
       | .adtEnum l vs, .adtVal i p =>
-        match layoutOfTyV2 (.adtEnum l vs) with
-        | none => .error .unsupported
-        | some _ =>
-          match encodeValNthV2 endian p i vs with
-          | .error k => .error k
-          | .ok buf => adtFinishEncodeV2 endian l i buf
+        if tyListHasOverflowPairV2 vs then
+          .error .unsupported
+        else
+          match layoutOfTyV2 (.adtEnum l vs) with
+          | none => .error .unsupported
+          | some _ =>
+            match encodeValNthV2 endian p i vs with
+            | .error k => .error k
+            | .ok buf => adtFinishEncodeV2 endian l i buf
       | .unsafeCell inner, v => encodeValV2 endian inner v
       | .atomic inner, v => encodeValV2 endian inner v
       | _, _ => encodeVal endian ty v
@@ -1240,16 +1248,19 @@ mutual
           | .ok none => .ok none
           | .ok (some vs) => .ok (some (.array vs))
     | .struct_ l fs, bytes =>
-      match layoutOfTyV2 (.struct_ l fs) with
-      | none => .error .unsupported
-      | some lay =>
-        if !Nat.beq bytes.length lay.size then
-          .error .unsupported
-        else
-          match decodeStructFieldsV2 endian bytes l.fieldOffsets fs with
-          | .error k => .error k
-          | .ok none => .ok none
-          | .ok (some vs) => .ok (some (.tuple vs))
+      if tyListHasOverflowPairV2 fs then
+        .error .unsupported
+      else
+        match layoutOfTyV2 (.struct_ l fs) with
+        | none => .error .unsupported
+        | some lay =>
+          if !Nat.beq bytes.length lay.size then
+            .error .unsupported
+          else
+            match decodeStructFieldsV2 endian bytes l.fieldOffsets fs with
+            | .error k => .error k
+            | .ok none => .ok none
+            | .ok (some vs) => .ok (some (.tuple vs))
     | .union_ l fs, bytes =>
       if !isSupportedV2DataTy (.union_ l fs) then
         .error .unsupported
@@ -1321,22 +1332,27 @@ mutual
     | .recAdt _ defn, bytes => decodeValV2 endian defn bytes
     | .recSelf _, _ => .error .unsupported
     -- A payload enum reads its variant from its tag (`adtDecodeVariantV2`),
-    -- then that variant's payload struct from the same bytes.
+    -- then that variant's payload struct from the same bytes. Payload enums
+    -- carrying overflow-pair fields stay non-addressable register values
+    -- (`isOverflowPairEnumTyV2`) and must never be decoded from bytes.
     | .adtEnum l vs, bytes =>
-      match layoutOfTyV2 (.adtEnum l vs) with
-      | none => .error .unsupported
-      | some lay =>
-        if !Nat.beq bytes.length lay.size then
-          .error .unsupported
-        else
-          match adtDecodeVariantV2 endian l bytes with
-          | .error k => .error k
-          | .ok none => .ok none
-          | .ok (some i) =>
-            match decodeValNthV2 endian bytes i vs with
+      if tyListHasOverflowPairV2 vs then
+        .error .unsupported
+      else
+        match layoutOfTyV2 (.adtEnum l vs) with
+        | none => .error .unsupported
+        | some lay =>
+          if !Nat.beq bytes.length lay.size then
+            .error .unsupported
+          else
+            match adtDecodeVariantV2 endian l bytes with
             | .error k => .error k
             | .ok none => .ok none
-            | .ok (some p) => .ok (some (.adtVal i p))
+            | .ok (some i) =>
+              match decodeValNthV2 endian bytes i vs with
+              | .error k => .error k
+              | .ok none => .ok none
+              | .ok (some p) => .ok (some (.adtVal i p))
     | .dynMetadata _, bytes =>
       if !Nat.beq bytes.length 8 then
         .error .unsupported

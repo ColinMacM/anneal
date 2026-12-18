@@ -1429,6 +1429,9 @@ theorem evalRvalueV2_ref_local {bl : List MirTy} {l : List LocalSlot}
   revert h
   unfold evalRvalueV2 evalRefRvalueV2
   dsimp only
+  intro h
+  have h := ite_err_ok h
+  revert h
   cases hP : promoteLocalToMemory bl l m k with
   | error e => intro h; cases h
   | ok r =>

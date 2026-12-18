@@ -411,8 +411,10 @@ impl StructTy {
 
     /// A payload enum variant's payload struct, whose fields may also be
     /// those of a payload enum with reference fields
-    /// ([`Ty::is_ref_enum_field_v2`]); [`AdtEnumTy`] then admits the enum only
-    /// as owned data or as such an enum ([`Ty::is_supported_v2_local`]).
+    /// ([`Ty::is_ref_enum_field_v2`]) or non-addressable overflow-pair fields
+    /// ([`Ty::is_overflow_pair_enum_field_v2`]); [`AdtEnumTy`] then admits the
+    /// enum only as owned data, as a ref enum, or as a non-addressable
+    /// overflow-pair enum ([`Ty::is_supported_v2_local`]).
     pub fn try_new_variant(
         id: u32,
         size: usize,
@@ -421,7 +423,9 @@ impl StructTy {
         fields: Vec<Ty>,
     ) -> Result<Self, String> {
         Self::try_new_with(id, size, align_log2, field_offsets, fields, |f| {
-            f.is_owned_data() || f.is_ref_enum_field_v2()
+            f.is_owned_data()
+                || f.is_ref_enum_field_v2()
+                || f.is_overflow_pair_enum_field_v2()
         })
     }
 
@@ -458,7 +462,10 @@ impl StructTy {
             return Err(format!("struct size {size} is not a multiple of its alignment {align}"));
         }
         for (index, field) in fields.iter().enumerate() {
-            if !(field.is_owned_data() || field.is_ref_enum_field_v2()) {
+            if !(field.is_owned_data()
+                || field.is_ref_enum_field_v2()
+                || field.is_overflow_pair_enum_field_v2())
+            {
                 return Err(format!(
                     "struct field {index} of type {field:?} is outside the Profile v2 owned \
                      data fragment"
@@ -2067,6 +2074,87 @@ impl Ty {
         has_ref
     }
 
+    /// Whether this type is or contains a [`Ty::OverflowPair`] anywhere in its
+    /// structure (`Trusted.MirSemantics.tyHasOverflowPairV2`).
+    pub fn has_overflow_pair_v2(&self) -> bool {
+        match self {
+            Self::OverflowPair(_) => true,
+            Self::Tuple { fields } => fields.iter().any(Self::has_overflow_pair_v2),
+            Self::Struct(sty) => sty.fields().iter().any(Self::has_overflow_pair_v2),
+            Self::Union(uty) => uty.fields().iter().any(Self::has_overflow_pair_v2),
+            Self::AdtEnum(aty) => aty.variants().iter().any(Self::has_overflow_pair_v2),
+            Self::RecAdt { defn, .. } => defn.has_overflow_pair_v2(),
+            Self::Array { elem, .. }
+            | Self::Slice { elem }
+            | Self::Vec { elem }
+            | Self::Option { elem }
+            | Self::RangeTo { elem }
+            | Self::RangeFrom { elem }
+            | Self::Range { elem } => elem.has_overflow_pair_v2(),
+            Self::Box { pointee }
+            | Self::Ref { pointee, .. }
+            | Self::RawPtr { pointee, .. } => pointee.has_overflow_pair_v2(),
+            Self::UnsafeCell { inner } | Self::Atomic { inner } => inner.has_overflow_pair_v2(),
+            Self::Bool
+            | Self::Char
+            | Self::Ordering
+            | Self::Unit
+            | Self::Never
+            | Self::Int(_)
+            | Self::NonZero(_)
+            | Self::Float { .. }
+            | Self::Simd { .. }
+            | Self::FnDef { .. }
+            | Self::FnPtr { .. }
+            | Self::Enum(_)
+            | Self::RecSelf { .. }
+            | Self::Str
+            | Self::DynTrait { .. }
+            | Self::DynMetadata { .. }
+            | Self::FmtFormatter => false,
+        }
+    }
+
+    /// Whether this type may be a field of a non-addressable payload enum
+    /// carrying overflow-pair fields
+    /// (`Trusted.MirSemantics.isOverflowPairEnumFieldTyV2`): an overflow pair
+    /// `(int, bool)`, a nested payload enum whose variant fields satisfy this
+    /// predicate, or heap-handle-free owned data.
+    pub fn is_overflow_pair_enum_field_v2(&self) -> bool {
+        match self {
+            Self::OverflowPair(_) => true,
+            Self::AdtEnum(aty) => aty.variants().iter().all(|v| match v {
+                Self::Struct(sty) => sty.fields().iter().all(Self::is_overflow_pair_enum_field_v2),
+                _ => false,
+            }),
+            _ => self.is_owned_data() && !self.has_heap_handle_v2(),
+        }
+    }
+
+    /// Whether this type is a non-addressable payload enum carrying at least
+    /// one overflow-pair field whose variant fields all satisfy
+    /// [`Self::is_overflow_pair_enum_field_v2`]
+    /// (`Trusted.MirSemantics.isOverflowPairEnumTyV2`), such as
+    /// `Result<(i128, bool), E>` or `ControlFlow<Result<Infallible, E>, (i128, bool)>`.
+    pub fn is_overflow_pair_enum_v2(&self) -> bool {
+        let Self::AdtEnum(aty) = self else {
+            return false;
+        };
+        let mut has_overflow_pair = false;
+        for v in aty.variants() {
+            let Self::Struct(sty) = v else {
+                return false;
+            };
+            for f in sty.fields() {
+                if !f.is_overflow_pair_enum_field_v2() {
+                    return false;
+                }
+                has_overflow_pair |= f.has_overflow_pair_v2();
+            }
+        }
+        has_overflow_pair
+    }
+
     /// Whether this type may be a field of a non-recursive `Freeze` struct
     /// carrying borrowed references or raw pointers
     /// (`Trusted.MirSemantics.isPtrOrRefStructFieldTyV2`).
@@ -2087,6 +2175,10 @@ impl Ty {
                 other => other.is_supported_v2_pointee(),
             },
             Self::Struct(sty) => sty.fields().iter().all(Self::is_ptr_or_ref_struct_field_v2),
+            Self::AdtEnum(_) => {
+                self.is_shared_ref_struct_or_enum()
+                    || (self.is_owned_data() && !self.has_heap_handle_v2())
+            }
             Self::UnsafeCell { inner } => inner.is_ptr_or_ref_struct_field_v2(),
             Self::Atomic { inner } => inner.is_atomic_elem_v2(),
             Self::Array { elem, .. } => {
@@ -2270,7 +2362,9 @@ impl Ty {
             // (`Trusted.MirSemantics.isOwnedDataTyV2`); an inline back edge
             // never is.
             Self::RecAdt { .. } => self.is_owned_data(),
-            Self::AdtEnum(_) => self.is_owned_data() || self.is_ref_enum_v2(),
+            Self::AdtEnum(_) => {
+                self.is_owned_data() || self.is_ref_enum_v2() || self.is_overflow_pair_enum_v2()
+            }
             Self::UnsafeCell { inner } => inner.is_supported_v2_local(),
             Self::Atomic { inner } => inner.is_atomic_elem_v2(),
             Self::Slice { .. }
@@ -3737,6 +3831,11 @@ pub fn validate_constant(ty: &Ty, lit: &ConstLit) -> Result<(), String> {
         (Ty::AdtEnum(aty), ConstLit::ZeroSized) => {
             if ty.has_heap_handle_v2() {
                 return Err("constant of a payload enum owning a heap buffer is unsupported".into());
+            }
+            if ty.has_overflow_pair_v2() {
+                return Err(
+                    "constant of a payload enum carrying an overflow pair is unsupported".into(),
+                );
             }
             if aty.layout().encoding() == AdtTagEncoding::Empty {
                 return Err("uninhabited payload enum has no constants".into());
