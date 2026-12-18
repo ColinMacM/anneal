@@ -112,12 +112,26 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .optionIsNone _ => false
   | .optionTake _ => false
   | .optionUnwrap _ => false
+  | .optionUnwrapOr _ => false
+  | .optionOkOr _ _ => false
   | .tryBranchResult _ _ => false
   | .tryBranchOption _ => false
   | .fromResidualResult _ _ => false
   | .fromResidualOption _ => false
+  | .intFromInt _ _ _ _ => false
+  | .intFromBool _ _ => false
+  | .floatAbs _ => false
+  | .floatToBits _ => false
+  | .floatFromBits _ => false
+  | .floatMin _ => false
+  | .floatMax _ => false
+  | .floatClamp _ => false
+  | .floatNextDown _ => false
+  | .floatNextUp _ => false
   | .defaultVal _ => false
   | .refIntPartialEq _ _ _ => false
+  | .refValPartialEq _ _ => false
+  | .optionPartialEq _ _ _ => false
   | .refIntOrdCmp _ _ => false
   | .unitPartialEq _ => false
   | .scalarClone _ => false
@@ -681,9 +695,15 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | manuallyDropDeref _ _
   | strAsBytes | ptrCast _
   | optionIsSome _ | optionIsNone _
-  | optionTake _ | optionUnwrap _ | tryBranchResult _ _
-  | tryBranchOption _ | fromResidualResult _ _ | fromResidualOption _
-  | defaultVal _ | refIntPartialEq _ _ _ | refIntOrdCmp _ _
+  | optionTake _ | optionUnwrap _ | optionUnwrapOr _ | optionOkOr _ _
+  | tryBranchResult _ _ | tryBranchOption _
+  | fromResidualResult _ _ | fromResidualOption _
+  | intFromInt _ _ _ _ | intFromBool _ _
+  | floatAbs _ | floatToBits _ | floatFromBits _
+  | floatMin _ | floatMax _ | floatClamp _
+  | floatNextDown _ | floatNextUp _
+  | defaultVal _ | refIntPartialEq _ _ _ | refValPartialEq _ _
+  | optionPartialEq _ _ _ | refIntOrdCmp _ _
   | unitPartialEq _
   | scalarClone _
   | ptrIsNull _ _

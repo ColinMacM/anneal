@@ -525,40 +525,34 @@ theorem evalFloatBinOpRvalueV2_slot_inv {bl : List MirTy}
       evalOperandToSlotV2 bl l m a = .ok (ta, some va, la, ma) ∧
       evalOperandToSlotV2 bl la ma b = .ok (tb, some vb, l1, m1) := by
   unfold evalFloatBinOpRvalueV2 at h
-  cases hOp : isFloatCmpBinOp op with
-  | false =>
-    rw [hOp] at h
+  dsimp only at h
+  split at h
+  · cases h
+  split at h
+  · cases h
+  cases hA : evalOperandToSlotV2 bl l m a with
+  | error e =>
+    rw [hA] at h
     cases h
-  | true =>
-    rw [hOp] at h
-    cases hDst : MirTy.beq ty .bool with
-    | false =>
-      rw [hDst] at h
-      cases h
-    | true =>
-      rw [hDst] at h
-      rw [ite_bool_false (b := !true || !true) rfl] at h
-      cases hA : evalOperandToSlotV2 bl l m a with
-      | error e =>
-        rw [hA] at h
-        cases h
-      | ok ra =>
-        rw [hA] at h
-        cases ra with
-        | mk ta r2 =>
-          cases r2 with
-          | mk oa r3 =>
-            cases r3 with
-            | mk la ma =>
-              dsimp only at h
-              cases hFL : floatWidthOfTy? ta with
-              | none =>
-                rw [hFL] at h
-                cases h
-              | some lw =>
-                rw [hFL] at h
-                dsimp only at h
-                cases oa with
+  | ok ra =>
+    rw [hA] at h
+    cases ra with
+    | mk ta r2 =>
+      cases r2 with
+      | mk oa r3 =>
+        cases r3 with
+        | mk la ma =>
+          dsimp only at h
+          cases hFL : floatWidthOfTy? ta with
+          | none =>
+            rw [hFL] at h
+            cases h
+          | some lw =>
+            rw [hFL] at h
+            dsimp only at h
+            split at h
+            · cases h
+            cases oa with
                 | none => cases h
                 | some va =>
                   dsimp only at h

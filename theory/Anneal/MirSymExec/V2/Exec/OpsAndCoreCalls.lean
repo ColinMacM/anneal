@@ -402,9 +402,15 @@ matching `projectValFieldV2`. -/
   | .manuallyDropDeref _ _
   | .strAsBytes | .ptrCast _
   | .optionIsSome _ | .optionIsNone _
-  | .optionTake _ | .optionUnwrap _ | .tryBranchResult _ _
-  | .tryBranchOption _ | .fromResidualResult _ _ | .fromResidualOption _
-  | .defaultVal _ | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _
+  | .optionTake _ | .optionUnwrap _ | .optionUnwrapOr _ | .optionOkOr _ _
+  | .tryBranchResult _ _ | .tryBranchOption _
+  | .fromResidualResult _ _ | .fromResidualOption _
+  | .intFromInt _ _ _ _ | .intFromBool _ _
+  | .floatAbs _ | .floatToBits _ | .floatFromBits _
+  | .floatMin _ | .floatMax _ | .floatClamp _
+  | .floatNextDown _ | .floatNextUp _
+  | .defaultVal _ | .refIntPartialEq _ _ _ | .refValPartialEq _ _
+  | .optionPartialEq _ _ _ | .refIntOrdCmp _ _
   | .unitPartialEq _
   | .scalarClone _
   | .ptrIsNull _ _

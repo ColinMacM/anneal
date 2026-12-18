@@ -798,6 +798,23 @@ pub(in crate::extract) fn try_verify_sysroot_partial_eq_call<'tcx>(
                 pointee: pt1,
             },
         ) => {
+            if matches!((&**pt0, &**pt1), (ir::Ty::AdtEnum(_), ir::Ty::AdtEnum(_)))
+                && pt0 == pt1
+                && let ty::Ref(_, r0, _) = sig.inputs()[0].kind()
+                && let ty::Ref(_, r1, _) = sig.inputs()[1].kind()
+                && r0 == r1
+                && let ty::Adt(adt_def, adt_args) = r0.kind()
+                && tcx.is_lang_item(adt_def.did(), rustc_hir::LangItem::Option)
+                && let Some(elem_raw) = adt_args.first().and_then(|a| a.as_type())
+                && let Ok(elem_ty) = ty(tcx, elem_raw)
+                && elem_ty.is_array_eq_elem_supported()
+            {
+                return Ok(Some(ir::CoreCallOp::OptionPartialEq {
+                    opt_ty: (**pt0).clone(),
+                    elem: elem_ty,
+                    is_ne,
+                }));
+            }
             let (
                 ir::Ty::Ref {
                     mutability: ir::Mutability::Shared,

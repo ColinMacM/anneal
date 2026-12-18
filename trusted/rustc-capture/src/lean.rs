@@ -1218,6 +1218,11 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             "(Trusted.MirAst.CoreCallOp.refValPartialEq {} {is_ne})",
             ty_at(tys, ty, indent)
         ),
+        CoreCallOp::OptionPartialEq { opt_ty, elem, is_ne } => format!(
+            "(Trusted.MirAst.CoreCallOp.optionPartialEq {} {} {is_ne})",
+            ty_at(tys, opt_ty, indent),
+            ty_at(tys, elem, indent)
+        ),
         CoreCallOp::RefIntOrdCmp { int_ty } => format!(
             "(Trusted.MirAst.CoreCallOp.refIntOrdCmp Trusted.MirAst.IntWidth.{} {})",
             int_ty.width.lean_name(),

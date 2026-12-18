@@ -2007,17 +2007,17 @@ impl Ty {
     /// that owns no heap buffer.
     pub fn is_ref_enum_field_v2(&self) -> bool {
         match self {
-            Self::Ref { mutability: Mutability::Shared, pointee } => {
-                !matches!(
-                    &**pointee,
-                    Self::Slice { .. }
-                        | Self::Str
-                        | Self::FmtFormatter
-                        | Self::Ref { .. }
-                        | Self::RawPtr { .. }
-                        | Self::DynTrait { .. }
-                ) && self.is_supported_v2_local()
-            }
+            Self::Ref { mutability: Mutability::Shared, pointee } => match &**pointee {
+                Self::Slice { elem } => elem.is_sized_no_ref() || elem.is_owned_data(),
+                Self::Str => true,
+                Self::FmtFormatter
+                | Self::Ref { .. }
+                | Self::RawPtr { .. }
+                | Self::DynTrait { .. } => false,
+                _ => self.is_supported_v2_local(),
+            },
+            Self::Struct(sty) => sty.fields().iter().all(Self::is_ref_enum_field_v2),
+            Self::AdtEnum(aty) => aty.variants().iter().all(Self::is_ref_enum_field_v2),
             _ => self.is_owned_data() && !self.has_heap_handle_v2(),
         }
     }
@@ -2038,7 +2038,7 @@ impl Ty {
                 if !f.is_ref_enum_field_v2() {
                     return false;
                 }
-                has_ref |= matches!(f, Self::Ref { .. });
+                has_ref |= f.has_ref_v2();
             }
         }
         has_ref

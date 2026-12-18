@@ -369,6 +369,14 @@ pub enum CoreCallOp {
         ty: Ty,
         is_ne: bool,
     },
+    /// `<core::option::Option<T> as core::cmp::PartialEq>::{eq, ne}` for
+    /// `Option<T>` lowered as `AdtEnum` where `T` satisfies
+    /// `is_array_eq_elem_supported()` (e.g., `Option<f64>`).
+    OptionPartialEq {
+        opt_ty: Ty,
+        elem: Ty,
+        is_ne: bool,
+    },
     /// `<int as core::cmp::Ord>::cmp(&self, other: &Self) -> Ordering` for
     /// primitive integers (`i8..=i128`, `isize`, `u8..=u128`, `usize`).
     RefIntOrdCmp {
@@ -1045,6 +1053,7 @@ impl Terminator {
                     | CoreCallOp::PtrSwap { ty }
                     | CoreCallOp::PartialEqNe { ty }
                     | CoreCallOp::RefValPartialEq { ty, .. }
+                    | CoreCallOp::OptionPartialEq { opt_ty: ty, .. }
                     | CoreCallOp::DefaultVal { ty }
                     | CoreCallOp::ScalarClone { ty } => 1 + ty.ast_nodes(),
                     CoreCallOp::OptionIsSome { inner }

@@ -415,6 +415,7 @@ inductive CoreCallOp where
   | defaultVal (ty : MirTy)
   | refIntPartialEq (width : IntWidth) (signed : Bool) (isNe : Bool)
   | refValPartialEq (ty : MirTy) (isNe : Bool)
+  | optionPartialEq (optTy : MirTy) (elem : MirTy) (isNe : Bool)
   | refIntOrdCmp (width : IntWidth) (signed : Bool)
   | unitPartialEq (isNe : Bool)
   | ptrAdd (mutability : Mutability) (pointee : MirTy)

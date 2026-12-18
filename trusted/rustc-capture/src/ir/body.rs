@@ -3021,6 +3021,17 @@ impl Body {
                                 ) if **inner1 == *ty && **inner2 == *ty
                             )
                             && dst_ty == Ty::Bool => {}
+                        (
+                            CoreCallOp::OptionPartialEq { opt_ty, elem, .. },
+                            [
+                                Ty::Ref { mutability: Mutability::Shared, pointee: pt1 },
+                                Ty::Ref { mutability: Mutability::Shared, pointee: pt2 },
+                            ],
+                        ) if matches!(opt_ty, Ty::AdtEnum(_))
+                            && elem.is_array_eq_elem_supported()
+                            && **pt1 == *opt_ty
+                            && **pt2 == *opt_ty
+                            && dst_ty == Ty::Bool => {}
                         (CoreCallOp::FloatMin { width } | CoreCallOp::FloatMax { width }, [a, b])
                             if *a == Ty::Float { width: *width }
                                 && *b == Ty::Float { width: *width }
@@ -4484,6 +4495,7 @@ impl Body {
                         | CoreCallOp::OptionUnwrap { inner: ty }
                         | CoreCallOp::OptionUnwrapOr { inner: ty }
                         | CoreCallOp::RefValPartialEq { ty, .. }
+                        | CoreCallOp::OptionPartialEq { opt_ty: ty, .. }
                         | CoreCallOp::TryBranchOption { inner: ty }
                         | CoreCallOp::FromResidualOption { inner: ty }
                         | CoreCallOp::VecNew { elem: ty }

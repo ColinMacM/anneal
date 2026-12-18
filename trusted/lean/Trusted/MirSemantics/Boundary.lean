@@ -670,6 +670,7 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .optionUnwrap ty
   | .optionUnwrapOr ty
   | .refValPartialEq ty _
+  | .optionPartialEq ty _ _
   | .tryBranchOption ty
   | .fromResidualOption ty
   | .defaultVal ty
@@ -745,6 +746,10 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .panicAbort | .vecLen | .vecPush | .vecResize | .vecExtendFromSlice
   | .vecIndex | .vecIndexMut | .vecDeref | .vecDerefMut | .vecReserve
   | .boxFromVec | .boxDeref | .boxDerefMut | .boxClone
+  | .intFromInt _ _ _ _ | .intFromBool _ _
+  | .floatAbs _ | .floatToBits _ | .floatFromBits _
+  | .floatMin _ | .floatMax _ | .floatClamp _
+  | .floatNextDown _ | .floatNextUp _
   | .atomicFence | .atomicCompilerFence | .spinLoop => true
 
 /-- Check `tyDynTraitIdsAdmittedV2` on any `MirTy` carried by `CallVia`. -/

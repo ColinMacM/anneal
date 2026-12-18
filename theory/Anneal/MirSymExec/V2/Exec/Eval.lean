@@ -482,7 +482,7 @@ locals and `SymMemV2`. -/
               appendObs opObs [.checkVal sv srcTy])
           else none
       else none
-    | .intToPtr | .ptrToInt | .unsize | .boxAsRef | .transmute | .unsafeFnPointer | .unsupported => none
+    | .intToPtr | .ptrToInt | .intToFloat | .floatToInt | .floatToFloat | .unsize | .boxAsRef | .transmute | .unsafeFnPointer | .unsupported => none
   | .discriminant place =>
     match place.projection with
     | [] =>

@@ -843,15 +843,19 @@ noncomputable def isNestedRefInnerPointeeV2 : MirTy → Bool
   | .box pt => isOwnedDataTyV2 pt
   | pt => isSupportedV2PointeeTy pt || isOwnedDataTyV2 pt
 
-/-- Return `true` when `ty` may be a field of a payload enum with reference
-fields (`isRefEnumTyV2`): a shared reference `&T` to a pointee that an
-admitted 1-level reference may have (`isNestedRefInnerPointeeV2`), or owned
-data that owns no heap buffer. -/
-noncomputable def isRefEnumFieldTyV2 : MirTy → Bool
-  | .ref .shared pt => isNestedRefInnerPointeeV2 pt
-  | ty => isOwnedDataTyV2 ty && !tyHasHeapHandleV2 ty
-
 mutual
+  /-- Return `true` when `ty` may be a field of a payload enum with reference
+  fields (`isRefEnumTyV2`): a shared reference `&T` (thin, slice, or `&str`),
+  a non-recursive struct whose fields all satisfy `isRefEnumFieldTyV2`, or
+  owned data that owns no heap buffer. -/
+  noncomputable def isRefEnumFieldTyV2 : MirTy → Bool
+    | .ref .shared (.slice elemTy) => isSizedNoRefV2Ty elemTy || isOwnedDataTyV2 elemTy
+    | .ref .shared .str => true
+    | .ref .shared pt => isNestedRefInnerPointeeV2 pt
+    | .struct_ _ fs => isRefEnumFieldsV2 fs
+    | .adtEnum _ vs => isRefEnumVariantsV2 vs
+    | ty => isOwnedDataTyV2 ty && !tyHasHeapHandleV2 ty
+
   /-- Every variant in `vs` is a payload struct whose fields all satisfy
   `isRefEnumFieldTyV2`. -/
   noncomputable def isRefEnumVariantsV2 : List MirTy → Bool
@@ -864,11 +868,21 @@ mutual
     | f :: fs => isRefEnumFieldTyV2 f && isRefEnumFieldsV2 fs
 end
 
-/-- Whether some field in `fs` is a reference. -/
-noncomputable def fieldsHaveRefV2 : List MirTy → Bool
-  | [] => false
-  | .ref _ _ :: _ => true
-  | _ :: fs => fieldsHaveRefV2 fs
+mutual
+  /-- Whether `ty` contains a reference (directly or inside a nested struct or
+  enum). -/
+  noncomputable def fieldHasRefV2 : MirTy → Bool
+    | .ref _ _ => true
+    | .struct_ _ fs => fieldsHaveRefV2 fs
+    | .adtEnum _ vs => fieldsHaveRefV2 vs
+    | _ => false
+
+  /-- Whether some field in `fs` contains a reference (directly or inside a
+  nested struct or enum). -/
+  noncomputable def fieldsHaveRefV2 : List MirTy → Bool
+    | [] => false
+    | f :: fs => fieldHasRefV2 f || fieldsHaveRefV2 fs
+end
 
 /-- Whether some payload struct in `vs` has a reference field. -/
 noncomputable def variantsHaveRefFieldV2 : List MirTy → Bool

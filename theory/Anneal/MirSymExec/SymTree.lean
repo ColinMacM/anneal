@@ -517,7 +517,7 @@ private theorem evalRvalue_preserves_noIndirect {tys : List MirTy}
           | ok _ => intro h; cases h; exact hSub
   | cast ck opnd castTy =>
     cases ck with
-    | ptrToPtr | intToPtr | ptrToInt | unsize | unsupported | boxAsRef | transmute | unsafeFnPointer => intro h; cases h
+    | ptrToPtr | intToPtr | ptrToInt | intToFloat | floatToInt | floatToFloat | unsize | unsupported | boxAsRef | transmute | unsafeFnPointer => intro h; cases h
     | intToInt =>
       dsimp only [evalRvalue]
       cases hOp : evalOperandToSlot tys ls entryMemory isIntLikeTy opnd with

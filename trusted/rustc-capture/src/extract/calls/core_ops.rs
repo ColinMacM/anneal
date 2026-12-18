@@ -982,7 +982,8 @@ pub(in crate::extract) fn core_call_op<'tcx>(
         }
         p if p.starts_with("core::convert::num::<impl core::convert::From<")
             || p == "core::convert::<impl core::convert::From<T> for T>::from"
-            || p == "core::convert::<impl core::convert::Into<U> for T>::into" =>
+            || p == "core::convert::<impl core::convert::Into<U> for T>::into"
+            || p == "<T as core::convert::Into<U>>::into" =>
         {
             let sig = tcx.instantiate_bound_regions_with_erased(tcx.normalize_erasing_regions(
                 typing_env,
@@ -1324,6 +1325,20 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .ok_or_else(|| format!("missing Rhs type argument in {path}"))?;
             let self_ty = ty(tcx, self_raw)?;
             let rhs_ty = ty(tcx, rhs_raw)?;
+            if self_raw == rhs_raw
+                && let ty::Adt(adt_def, adt_args) = self_raw.kind()
+                && tcx.is_lang_item(adt_def.did(), rustc_hir::LangItem::Option)
+                && let Some(elem_raw) = adt_args.first().and_then(|a| a.as_type())
+                && let Ok(elem_ty) = ty(tcx, elem_raw)
+                && elem_ty.is_array_eq_elem_supported()
+                && matches!(self_ty, ir::Ty::AdtEnum(_))
+            {
+                return Ok(ir::CoreCallOp::OptionPartialEq {
+                    opt_ty: self_ty,
+                    elem: elem_ty,
+                    is_ne: false,
+                });
+            }
             match (self_ty, rhs_ty) {
                 (
                     ir::Ty::Array { elem: e1, len: n1 },

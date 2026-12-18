@@ -959,7 +959,7 @@ theorem openEvalDetStep_assign_noParam_congr (prog : OpenProgram)
                     hAdt hAssoc ob hNoP r₁.2.2 dst resV]
           | cast kind opnd castTy =>
               cases kind with
-              | unsupported | ptrToPtr | intToPtr | ptrToInt | unsize | boxAsRef | transmute | unsafeFnPointer => rfl
+              | unsupported | ptrToPtr | intToPtr | ptrToInt | intToFloat | floatToInt | floatToFloat | unsize | boxAsRef | transmute | unsafeFnPointer => rfl
               | intToInt =>
                   dsimp only
                   dsimp only [openRvalueNoParam] at hRv
@@ -2208,7 +2208,7 @@ theorem openEvalDetStep_preserves_framesNoParam (prog : OpenProgram)
                               | cast kind opnd castTy =>
                                   cases kind with
                                   | unsupported | ptrToPtr | intToPtr | ptrToInt
-                                  | unsize | boxAsRef | transmute | unsafeFnPointer =>
+                                  | intToFloat | floatToInt | floatToFloat | unsize | boxAsRef | transmute | unsafeFnPointer =>
                                       cases hStep
                                   | intToInt =>
                                       dsimp only at hStep

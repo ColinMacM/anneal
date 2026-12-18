@@ -1026,7 +1026,7 @@ theorem symEvalRvalueWithTreesV2_sound {bodyLocals : List MirTy}
                           rw [hPrimL]; dsimp only; rw [hPrimR]; dsimp only; rw [hBin]
   | cast kind opnd castTy =>
     cases kind with
-    | intToPtr | ptrToInt | unsize | boxAsRef | transmute | unsafeFnPointer | unsupported => cases hRv
+    | intToPtr | ptrToInt | intToFloat | floatToInt | floatToFloat | unsize | boxAsRef | transmute | unsafeFnPointer | unsupported => cases hRv
     | intToInt =>
       dsimp only [symEvalRvalueWithTreesV2] at hRv
       cases hCond : (symMirTyEq dstTy castTy && isIntCastTargetTy castTy) with

@@ -924,6 +924,37 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
             | .ok b => .ok (.bool (if isNe then !b else b))
             | .error k => .error k
       | _, _ => .error .undefined
+  -- `<core::option::Option<T> as PartialEq>::{eq, ne}` where `Option<T>`
+  -- lowered as an `AdtEnum` and `T` satisfies `isArrayEqElemSupported`.
+  | .optionPartialEq optTy elem isNe,
+      [(.ref .shared t1, .ptr p1), (.ref .shared t2, .ptr p2)] =>
+    if !MirTy.beq dstTy .bool || !MirTy.beq optTy t1 || !MirTy.beq optTy t2 ||
+        !isArrayEqElemSupported elem then
+      .error .unsupported
+    else
+      match optTy with
+      | .adtEnum _ _ =>
+        match refValidInMem m .shared optTy (.ptr p1),
+            refValidInMem m .shared optTy (.ptr p2) with
+        | .error k, _ => .error k
+        | _, .error k => .error k
+        | .ok (), .ok () =>
+          match loadRefPointeeV2 m optTy p1, loadRefPointeeV2 m optTy p2 with
+          | .error k, _ => .error k
+          | _, .error k => .error k
+          | .ok (.adtVal i1 (.tuple vs1)), .ok (.adtVal i2 (.tuple vs2)) =>
+            if i1 != i2 then
+              .ok (.bool isNe)
+            else
+              match vs1, vs2 with
+              | [], [] => .ok (.bool (!isNe))
+              | [v1], [v2] =>
+                match arrayValEqV2 elem v1 v2 with
+                | .ok b => .ok (.bool (if isNe then !b else b))
+                | .error k => .error k
+              | _, _ => .error .unsupported
+          | _, _ => .error .undefined
+      | _ => .error .unsupported
   | .partialEqNe ty, [(.ref m1 t1, .ptr p1), (.ref m2 t2, .ptr p2)] =>
     if !MirTy.beq dstTy .bool || !MirTy.beq ty t1 || !MirTy.beq ty t2 ||
         !isArrayEqElemSupported ty then
@@ -1202,6 +1233,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .usizeUncheckedSub | .intToLeBytes _ _ | .intFromLeBytes _ _ | .memSizeOf _
   | .arrayEq _ _
   | .refValPartialEq _ _
+  | .optionPartialEq _ _ _
   | .partialEqNe _
   | .simdSplat _ | .simdFromArray _ | .simdToArray _ =>
     match execCoreCallOp m op args dstTy with

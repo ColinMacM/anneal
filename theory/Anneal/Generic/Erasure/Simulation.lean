@@ -2572,7 +2572,7 @@ private theorem openStep_assign_sim (prog : OpenProgram)
                                           rfl, hOMem, hRel₂⟩
           | cast kind opnd castTy =>
               cases kind with
-              | unsupported | ptrToPtr | intToPtr | ptrToInt | unsize | boxAsRef | transmute | unsafeFnPointer =>
+              | unsupported | ptrToPtr | intToPtr | ptrToInt | intToFloat | floatToInt | floatToFloat | unsize | boxAsRef | transmute | unsafeFnPointer =>
                   exact False.elim (hNoFault .unsupported rfl)
               | intToInt =>
                   dsimp only at hNoFault
