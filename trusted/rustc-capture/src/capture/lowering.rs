@@ -1433,6 +1433,14 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
             .collect();
         for (trait_id, poly_principal, auto_traits) in trait_entries {
             let principal_erased = tcx.instantiate_bound_regions_with_erased(poly_principal);
+            if extract::core_def_path(tcx, principal_erased.def_id).as_deref()
+                == Some("core::fmt::Debug")
+            {
+                // Metadata-only sysroot `dyn core::fmt::Debug`: vtables are
+                // populated strictly from observed concrete unsize pairs, never
+                // by enumerating every `core`/`alloc`/local `impl Debug`.
+                continue;
+            }
             let norm_principal = tcx
                 .try_normalize_erasing_regions(
                     typing_env,
@@ -1662,6 +1670,9 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
             let trait_ref = tcx.instantiate_bound_regions_with_erased(poly_trait_ref);
             let mut methods = Vec::new();
             let mut candidate_ok = true;
+            let is_sysroot_debug = extract::core_def_path(tcx, trait_ref.def_id).as_deref()
+                == Some("core::fmt::Debug");
+            if !is_sysroot_debug {
             for (slot_idx, entry) in tcx.vtable_entries(trait_ref).iter().enumerate() {
                 let VtblEntry::Method(method_inst) = *entry else {
                     continue;
@@ -1794,6 +1805,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                     }
                 };
                 methods.push((slot_idx, requires_mut, method_inst));
+            }
             }
             if candidate_ok {
                 for &(_, _, method_inst) in &methods {

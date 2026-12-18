@@ -438,6 +438,12 @@ fn const_lit_at(lit: &ConstLit, indent: usize) -> String {
                 rodata_bytes_at(bytes, indent + 2)
             )
         }
+        ConstLit::StrArrayRef { strings } => {
+            let rendered = list(strings, |bs| {
+                list(bs, |b| format!("({b} : UInt8)"))
+            });
+            format!("(Trusted.MirAst.ConstLit.strArrayRef {rendered})")
+        }
         ConstLit::FnPtr { callee } => format!("(Trusted.MirAst.ConstLit.fnPtr {callee})"),
     }
 }
@@ -1120,6 +1126,9 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         }
         CoreCallOp::StrAsBytes => "Trusted.MirAst.CoreCallOp.strAsBytes".into(),
         CoreCallOp::FmtWriteStr => "Trusted.MirAst.CoreCallOp.fmtWriteStr".into(),
+        CoreCallOp::FmtDebugCall => "Trusted.MirAst.CoreCallOp.fmtDebugCall".into(),
+        CoreCallOp::FmtBuilderNew => "Trusted.MirAst.CoreCallOp.fmtBuilderNew".into(),
+        CoreCallOp::FmtBuilderStep => "Trusted.MirAst.CoreCallOp.fmtBuilderStep".into(),
         CoreCallOp::SimdSplat { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.simdSplat {})", ty_at(tys, ty, indent))
         }

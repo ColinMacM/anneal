@@ -3472,13 +3472,13 @@ theorem mirEvalConstLit_eq (ty : MirTy) (lit : ConstLit) :
     | scalar bits =>
       dsimp only [mirEvalConstLit, evalConstLit]
       rw [mirTruncateBits_eq_truncateBits]
-    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
   | bool =>
     cases lit with
     | scalar bits =>
       dsimp only [mirEvalConstLit, evalConstLit]
       rw [mirTruncateBits_eq_truncateBits]
-    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
   | unit =>
     cases lit <;> rfl
   | char =>
@@ -3486,14 +3486,14 @@ theorem mirEvalConstLit_eq (ty : MirTy) (lit : ConstLit) :
     | scalar bits =>
       dsimp only [mirEvalConstLit, evalConstLit]
       rw [mirTruncateBits_eq_truncateBits, mirIsUnicodeScalar_eq]
-    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
   | ordering =>
     cases lit with
     | scalar bits =>
       dsimp only [mirEvalConstLit, evalConstLit]
       rw [mirTruncateBits_eq_truncateBits, mirOrderingOfTagBits_eq]
       rfl
-    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
   | enum ety =>
     cases lit with
     | zeroSized =>

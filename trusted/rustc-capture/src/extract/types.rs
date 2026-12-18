@@ -1224,6 +1224,32 @@ pub(super) fn ty_in<'tcx>(
                 )),
             }
         }
+        // `core::fmt::{DebugStruct, DebugTuple, DebugList, DebugSet, DebugMap}`:
+        // opaque formatting builders admitted strictly through authenticated
+        // `Formatter::debug_*` / `Debug*::field|entry|finish` core calls.
+        ty::Adt(adt, args)
+            if adt.is_struct()
+                && args.iter().all(|a| a.as_region().is_some())
+                && matches!(
+                    core_def_path(tcx, adt.did()).as_deref(),
+                    Some(
+                        "core::fmt::builders::DebugStruct"
+                            | "core::fmt::builders::DebugTuple"
+                            | "core::fmt::builders::DebugList"
+                            | "core::fmt::builders::DebugSet"
+                            | "core::fmt::builders::DebugMap"
+                            | "core::fmt::DebugStruct"
+                            | "core::fmt::DebugTuple"
+                            | "core::fmt::DebugList"
+                            | "core::fmt::DebugSet"
+                            | "core::fmt::DebugMap"
+                    )
+                ) =>
+        {
+            ir::StructTy::try_new_synthetic(std_adt_key(t), 0, 0, Vec::new(), Vec::new())
+                .map(ir::Ty::Struct)
+                .map_err(|reason| format!("{reason}: {t:?}"))
+        }
         // `core::convert::Infallible`, the empty enum in `?`'s residuals
         // `Result<Infallible, E>` and `Option<Infallible>`, has no values, as
         // `!` has none.
@@ -1920,7 +1946,8 @@ fn dyn_trait_info<'tcx>(
     let trait_ref = tcx.instantiate_bound_regions_with_erased(principal);
     let trait_did = trait_ref.def_id;
     let trait_path = canonical_def_path(tcx, trait_did);
-    if !trait_did.is_local() {
+    let is_sysroot_debug = core_def_path(tcx, trait_did).as_deref() == Some("core::fmt::Debug");
+    if !trait_did.is_local() && !is_sysroot_debug {
         return Err(format!("non-local dyn trait `{trait_path}` is unsupported"));
     }
     check_trait_def_flags(

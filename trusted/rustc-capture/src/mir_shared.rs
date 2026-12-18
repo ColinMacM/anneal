@@ -1573,6 +1573,78 @@ pub(crate) fn decode_rodata_ref_lit<'tcx>(
             let alloc_id = prov.alloc_id();
             let offset_bytes = usize::try_from(offset.bytes())
                 .map_err(|_| "rodata pointer offset overflows usize")?;
+            if let ir::Ty::Ref {
+                mutability: ir::Mutability::Shared,
+                pointee,
+            } = ty_ir
+                && let ir::Ty::Array { elem, len } = &**pointee
+                && matches!(
+                    &**elem,
+                    ir::Ty::Ref { mutability: ir::Mutability::Shared, pointee: p }
+                        if **p == ir::Ty::Str
+                )
+                && let GlobalAlloc::Memory(const_alloc) = tcx.global_alloc(alloc_id)
+            {
+                let inner = const_alloc.inner();
+                if inner.mutability == Mutability::Not
+                    && tcx.data_layout().endian == Endian::Little
+                {
+                    let mut strings = Vec::with_capacity(*len);
+                    for i in 0..*len {
+                        let elem_off = offset_bytes
+                            .checked_add(i.checked_mul(16).ok_or("str array offset overflow")?)
+                            .ok_or("str array offset overflow")?;
+                        let ptr_range = AllocRange {
+                            start: Size::from_bytes(elem_off),
+                            size: Size::from_bytes(8),
+                        };
+                        let len_range = AllocRange {
+                            start: Size::from_bytes(elem_off + 8),
+                            size: Size::from_bytes(8),
+                        };
+                        let str_ptr_scalar = inner
+                            .read_scalar(&tcx, ptr_range, true)
+                            .map_err(|e| format!("unreadable str array pointer: {e:?}"))?;
+                        let str_len_scalar = inner
+                            .read_scalar(&tcx, len_range, false)
+                            .map_err(|e| format!("unreadable str array length: {e:?}"))?;
+                        let mir::interpret::Scalar::Int(len_int) = str_len_scalar else {
+                            return Err("str array element length has provenance".into());
+                        };
+                        let slen = usize::try_from(len_int.to_bits_unchecked())
+                            .map_err(|_| "str array element length overflows usize")?;
+                        let sbytes = if slen == 0 {
+                            Vec::new()
+                        } else {
+                            let mir::interpret::Scalar::Ptr(sptr, _) = str_ptr_scalar else {
+                                return Err("non-empty str array element lacks pointer provenance".into());
+                            };
+                            let (sprov, soff) = sptr.prov_and_relative_offset();
+                            let GlobalAlloc::Memory(salloc) = tcx.global_alloc(sprov.alloc_id())
+                            else {
+                                return Err("non-memory allocation in str array element".into());
+                            };
+                            let (rbytes, _) =
+                                read_rodata_bytes_from_alloc(&tcx, salloc.inner(), soff, slen)?;
+                            let mut out = Vec::with_capacity(slen);
+                            for rb in rbytes {
+                                match rb {
+                                    ir::RodataByte::Init { byte } => out.push(byte),
+                                    ir::RodataByte::Uninit => {
+                                        return Err("uninit byte in str array element".into());
+                                    }
+                                }
+                            }
+                            out
+                        };
+                        if std::str::from_utf8(&sbytes).is_err() {
+                            return Err("str array element is not valid UTF-8".into());
+                        }
+                        strings.push(sbytes);
+                    }
+                    return Ok(ConstLit::StrArrayRef { strings });
+                }
+            }
             let (bytes, align_log2) = match tcx.global_alloc(alloc_id) {
                 GlobalAlloc::Memory(const_alloc) => {
                     let inner = const_alloc.inner();

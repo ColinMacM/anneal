@@ -252,7 +252,7 @@ theorem evalOpenOperand_noParam_congr (prog : OpenProgram)
           rw [hClosed]
       | none =>
           cases hLit : c.lit with
-          | scalar _ | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ =>
+          | scalar _ | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ =>
               dsimp only [evalOpenOperand]
               rw [hClosed, hLit]
           | zeroSized =>
@@ -1764,7 +1764,7 @@ theorem evalOpenOperand_preserves_defId (prog : OpenProgram) (env : OpenExecEnv)
           | ok _ => intro h; cases h; rfl
       | none =>
           cases hLit : c.lit with
-          | scalar _ | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ =>
+          | scalar _ | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ =>
               dsimp only [evalOpenOperand] at h
               rw [hCl, hLit] at h
               cases h

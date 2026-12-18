@@ -433,6 +433,9 @@ matching `projectValFieldV2`. -/
   | .ptrWrappingByteAdd _ _
   | .ptrWrappingByteSub _ _
   | .fmtWriteStr
+  | .fmtDebugCall
+  | .fmtBuilderNew
+  | .fmtBuilderStep
   | .simdSplat _ | .simdFromArray _ | .simdToArray _
   | .ptrWriteUnaligned _ | .ptrCopyNonoverlapping _ _
   | .ptrCopyFromNonoverlapping _ | .ptrRead _ _ | .ptrWrite _
@@ -497,6 +500,7 @@ matching `projectValFieldV2`. -/
       | .ok (some v) => some v
       | .ok none | .error _ => none
   | .rodataRef _ _ _ _ => none
+  | .strArrayRef _ => none
   | .fnPtr _ => none
 
 end Anneal.MirSymExec.V2

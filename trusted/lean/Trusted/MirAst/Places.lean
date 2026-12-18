@@ -132,6 +132,7 @@ inductive ConstLit where
   | rodataBytes (bytes : List RodataByte)
   | rodataRef (bytes : List RodataByte) (alignLog2 : Nat)
       (offsetBytes : Nat) (sliceLen : Option Nat)
+  | strArrayRef (strings : List (List UInt8))
   | fnPtr (callee : DefId)
 
 /-- Typed constant operand carrying `ty : MirTy` and `lit : ConstLit` directly

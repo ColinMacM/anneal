@@ -1728,26 +1728,26 @@ theorem evalConstLitComp_eq (ty : MirTy) (lit : ConstLit) :
   cases ty with
   | bool =>
     cases lit with
-    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
     | scalar bits =>
       dsimp only [evalConstLitComp, evalConstLit]
       rw [bv128BneComp_eq, truncateBitsComp_eq, uint8BeqComp_eq_beq, uint8BeqComp_eq_beq]
   | int w s =>
     cases lit with
-    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
     | scalar bits =>
       dsimp only [evalConstLitComp, evalConstLit]
       rw [bv128BneComp_eq, truncateBitsComp_eq]
   | char =>
     cases lit with
-    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
     | scalar bits =>
       dsimp only [evalConstLitComp, evalConstLit, isUnicodeScalarComp, isUnicodeScalar]
       rw [bv128BneComp_eq, truncateBitsComp_eq]
       exact rfl
   | ordering =>
     cases lit with
-    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
     | scalar bits =>
       dsimp only [evalConstLitComp, evalConstLit]
       rw [bv128BneComp_eq, truncateBitsComp_eq]
@@ -1757,7 +1757,7 @@ theorem evalConstLitComp_eq (ty : MirTy) (lit : ConstLit) :
   | enum ety =>
     cases lit with
     | zeroSized => dsimp only [evalConstLitComp, evalConstLit]; rw [isZstEnumTyComp_eq]
-    | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => rfl
+    | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => rfl
     | scalar bits =>
       dsimp only [evalConstLitComp, evalConstLit]
       cases ety.tagRepr with

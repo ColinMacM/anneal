@@ -1089,12 +1089,20 @@ pub enum FamilyCoreCallOp {
     OptionIsSome { inner: FamilyTy },
     OptionIsNone { inner: FamilyTy },
     SliceGet { elem: FamilyTy },
+    FmtWriteStr,
+    FmtDebugCall,
+    FmtBuilderNew,
+    FmtBuilderStep,
 }
 
 impl FamilyCoreCallOp {
     pub fn instantiate(&self, args: &FamilyGenArgs) -> Result<ir::CoreCallOp, String> {
         Ok(match self {
             Self::PanicAbort => ir::CoreCallOp::PanicAbort,
+            Self::FmtWriteStr => ir::CoreCallOp::FmtWriteStr,
+            Self::FmtDebugCall => ir::CoreCallOp::FmtDebugCall,
+            Self::FmtBuilderNew => ir::CoreCallOp::FmtBuilderNew,
+            Self::FmtBuilderStep => ir::CoreCallOp::FmtBuilderStep,
             Self::MemSizeOf(ty) => ir::CoreCallOp::MemSizeOf { ty: ty.instantiate(args)? },
             Self::MemZeroed(ty) => ir::CoreCallOp::MemZeroed { ty: ty.instantiate(args)? },
             Self::MemSizeOfVal(pointee) => {

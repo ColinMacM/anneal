@@ -975,7 +975,11 @@ pointers, no `UnsafeCell`, no heap handles) and that carries at least one
 noncomputable def isSharedRefStructOrEnumTy : MirTy → Bool
   | .struct_ _ fs => isRefEnumFieldsV2 fs && fieldsHaveRefV2 fs
   | .adtEnum _ vs => isRefEnumVariantsV2 vs && variantsHaveRefFieldV2 vs
-  | .array elem _ => isSharedRefStructOrEnumTy elem
+  | .array elem _ =>
+    isSharedRefStructOrEnumTy elem ||
+      match elem with
+      | .ref .shared .str | .ref .shared (.dynTrait _) => true
+      | _ => false
   | _ => false
 
 /-- Return `true` when `ty` may appear as a field of a non-recursive
@@ -1162,14 +1166,21 @@ mutual
     | .enum ety => enumAdmitted ety
     | .array elem _ =>
       isSupportedV2DataTy elem || isOwnedDataTyV2 elem ||
-        isPtrOrRefStructTyV2 elem || isSharedRefStructOrEnumTy elem
+        isPtrOrRefStructTyV2 elem || isSharedRefStructOrEnumTy elem ||
+        match elem with
+        | .ref .shared .str | .ref .shared (.dynTrait _) => true
+        | _ => false
     | .tuple fs => isSupportedV2LocalTyList fs
     | .vec elem => isOwnedDataTyV2 elem
     | .box (.slice elem) => isOwnedDataTyV2 elem
     | .box pt => isOwnedDataTyV2 pt
     | .ref m (.slice elem) =>
       isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem ||
-        (isSharedRefStructOrEnumTy elem && Mutability.beq m .shared)
+        (Mutability.beq m .shared &&
+          (isSharedRefStructOrEnumTy elem ||
+            match elem with
+            | .ref .shared .str | .ref .shared (.dynTrait _) => true
+            | _ => false))
     | .rawPtr _ (.slice elem) => isSupportedV2PointeeTy elem
     | .ref _ .str => true
     | .ref _ (.dynTrait _) => true
@@ -1680,7 +1691,11 @@ vtable entries (e.g., `core::convert::Infallible`, `[Infallible; 1]`, or
 `Box<Infallible>`) from satisfying `hasVTableForTraitId` while making
 `ValidEntryArgsV2` vacuously `False`. -/
 noncomputable def isDynV2ConcreteTyCore (ty : MirTy) : Bool :=
-  (isSupportedV2PointeeTy ty || isOwnedDataTyV2 ty) &&
+  (isSupportedV2PointeeTy ty || isOwnedDataTyV2 ty ||
+    isSharedRefStructOrEnumTy ty ||
+    match ty with
+    | .ref .shared pt => isSupportedV2PointeeTy pt || isSharedRefStructOrEnumTy pt
+    | _ => false) &&
     !tyHasDynV2 ty && !isUnsizedTy ty && isInhabitedV2Ty ty && recTyWfV2 none ty
 
 end Trusted.MirSemantics

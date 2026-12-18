@@ -107,6 +107,9 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .memAlignOfVal _ => false
   | .strAsBytes => false
   | .fmtWriteStr => false
+  | .fmtDebugCall => false
+  | .fmtBuilderNew => false
+  | .fmtBuilderStep => false
   | .simdSplat _ => false
   | .simdFromArray _ => false
   | .simdToArray _ => false
@@ -733,6 +736,9 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | ptrNull _ _
   | ptrSliceFromRawParts _ _
   | fmtWriteStr
+  | fmtDebugCall
+  | fmtBuilderNew
+  | fmtBuilderStep
   | simdSplat _ | simdFromArray _ | simdToArray _
   | ptrWriteUnaligned _ | ptrCopyNonoverlapping _ _
   | ptrCopyFromNonoverlapping _

@@ -2084,7 +2084,16 @@ impl Ty {
                 sty.fields().iter().all(Self::is_ref_enum_field_v2) && self.has_ref_v2()
             }
             Self::AdtEnum(_) => self.is_ref_enum_v2(),
-            Self::Array { elem, .. } => elem.is_shared_ref_struct_or_enum(),
+            Self::Array { elem, .. } => {
+                elem.is_shared_ref_struct_or_enum()
+                    || matches!(
+                        &**elem,
+                        Self::Ref {
+                            mutability: Mutability::Shared,
+                            pointee,
+                        } if matches!(&**pointee, Self::Str | Self::DynTrait { .. })
+                    )
+            }
             _ => false,
         }
     }
@@ -2358,6 +2367,13 @@ impl Ty {
                     || elem.is_owned_data()
                     || elem.is_ptr_or_ref_struct_v2()
                     || elem.is_shared_ref_struct_or_enum()
+                    || matches!(
+                        &**elem,
+                        Self::Ref {
+                            mutability: Mutability::Shared,
+                            pointee,
+                        } if matches!(&**pointee, Self::Str | Self::DynTrait { .. })
+                    )
             }
             Self::Struct(_) => {
                 self.is_owned_data()
@@ -2381,7 +2397,14 @@ impl Ty {
                     elem.is_sized_no_ref()
                         || elem.is_owned_data()
                         || (*mutability == Mutability::Shared
-                            && elem.is_shared_ref_struct_or_enum())
+                            && (elem.is_shared_ref_struct_or_enum()
+                                || matches!(
+                                    &**elem,
+                                    Self::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee,
+                                    } if matches!(&**pointee, Self::Str | Self::DynTrait { .. })
+                                )))
                 }
                 Self::Str => true,
                 Self::DynTrait { .. } => true,
@@ -2935,7 +2958,16 @@ impl Ty {
     /// Whether this type is an admissible concrete receiver behind a
     /// `VTableDesc`, mirroring `Trusted.MirSemantics.isDynV2ConcreteTyCore`.
     pub fn is_dyn_v2_concrete_ty(&self) -> bool {
-        (self.is_supported_v2_pointee() || self.is_owned_data())
+        (self.is_supported_v2_pointee()
+            || self.is_owned_data()
+            || self.is_shared_ref_struct_or_enum()
+            || matches!(
+                self,
+                Self::Ref {
+                    mutability: Mutability::Shared,
+                    pointee,
+                } if pointee.is_supported_v2_pointee() || pointee.is_shared_ref_struct_or_enum()
+            ))
             && !self.has_dyn_v2()
             && self.is_sized()
             && self.is_inhabited_v2()
@@ -3474,6 +3506,11 @@ pub enum ConstLit {
         offset_bytes: usize,
         slice_len: Option<usize>,
     },
+    /// Promoted `&'static [&'static str; N]` constant array of immutable UTF-8
+    /// string literals (e.g., `#[derive(Debug)]` field-name tables).
+    StrArrayRef {
+        strings: Vec<Vec<u8>>,
+    },
     /// Constant function pointer (`GlobalAlloc::Function` at offset `0`)
     /// resolving to captured body `Program::bodies[callee]`.
     FnPtr {
@@ -3738,6 +3775,7 @@ pub fn validate_constant(ty: &Ty, lit: &ConstLit) -> Result<(), String> {
             ConstLit::Scalar { .. }
             | ConstLit::RodataBytes { .. }
             | ConstLit::RodataRef { .. }
+            | ConstLit::StrArrayRef { .. }
             | ConstLit::FnPtr { .. },
         ) => Err("zero-sized constant must use ZeroSized literal".into()),
         (Ty::Never, ConstLit::ZeroSized) => {
@@ -3973,6 +4011,25 @@ pub fn validate_constant(ty: &Ty, lit: &ConstLit) -> Result<(), String> {
             }
             Ok(())
         }
+        (
+            Ty::Ref { mutability: Mutability::Shared, pointee },
+            ConstLit::StrArrayRef { strings },
+        ) => match &**pointee {
+            Ty::Array { elem, len }
+                if matches!(
+                    &**elem,
+                    Ty::Ref { mutability: Mutability::Shared, pointee: p } if **p == Ty::Str
+                ) && *len == strings.len() =>
+            {
+                for s in strings {
+                    if std::str::from_utf8(s).is_err() {
+                        return Err("str array ref constant contains non-UTF-8 bytes".into());
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(format!("str array ref constant has unsupported type {ty:?}")),
+        },
         (
             Ty::Ref { mutability: Mutability::Shared, pointee }
             | Ty::RawPtr { mutability: Mutability::Shared, pointee },

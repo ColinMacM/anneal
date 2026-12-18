@@ -394,6 +394,9 @@ inductive CoreCallOp where
   | memAlignOfVal (pointee : MirTy)
   | strAsBytes
   | fmtWriteStr
+  | fmtDebugCall
+  | fmtBuilderNew
+  | fmtBuilderStep
   | ptrCast (mutability : Mutability)
   | optionIsSome (inner : MirTy)
   | optionIsNone (inner : MirTy)

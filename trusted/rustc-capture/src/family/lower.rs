@@ -3700,6 +3700,87 @@ impl<'tcx> LoweringCtx<'tcx> {
                 _ => Err(format!("unsupported sysroot call `{path}` in family capture")),
             };
         }
+        // Authenticated `core::fmt::Debug` / `Formatter` / `Debug*` builder calls.
+        if let Some(core_crate) = crate::mir_shared::sysroot_core_crate(self.tcx)
+            && !callee_did.is_local()
+            && callee_did.krate == core_crate
+            && let Some(assoc) = self.tcx.opt_associated_item(callee_did)
+            && assoc.is_fn()
+        {
+            let method_sym = assoc.name();
+            let method_name = method_sym.as_str();
+            let is_debug_fmt = method_name == "fmt"
+                && (self
+                    .tcx
+                    .trait_of_assoc(callee_did)
+                    .and_then(|td| core_def_path(self.tcx, td))
+                    .as_deref()
+                    == Some("core::fmt::Debug")
+                    || self
+                        .tcx
+                        .impl_of_assoc(callee_did)
+                        .and_then(|id| self.tcx.impl_opt_trait_ref(id))
+                        .and_then(|tr| core_def_path(self.tcx, tr.skip_binder().def_id))
+                        .as_deref()
+                        == Some("core::fmt::Debug"));
+            if is_debug_fmt {
+                return Ok(FamilyCoreCallOp::FmtDebugCall);
+            }
+            if let Some(impl_did) = self.tcx.impl_of_assoc(callee_did)
+                && self.tcx.impl_opt_trait_ref(impl_did).is_none()
+                && let ty::Adt(self_adt, _) = *self.tcx.type_of(impl_did).skip_binder().kind()
+            {
+                let self_path = core_def_path(self.tcx, self_adt.did());
+                if self_path.as_deref() == Some("core::fmt::Formatter") {
+                    match method_name {
+                        "write_str" => return Ok(FamilyCoreCallOp::FmtWriteStr),
+                        "debug_struct_field1_finish"
+                        | "debug_struct_field2_finish"
+                        | "debug_struct_field3_finish"
+                        | "debug_struct_field4_finish"
+                        | "debug_struct_field5_finish"
+                        | "debug_struct_fields_finish"
+                        | "debug_tuple_field1_finish"
+                        | "debug_tuple_field2_finish"
+                        | "debug_tuple_field3_finish"
+                        | "debug_tuple_field4_finish"
+                        | "debug_tuple_field5_finish"
+                        | "debug_tuple_fields_finish" => {
+                            return Ok(FamilyCoreCallOp::FmtDebugCall);
+                        }
+                        "debug_struct" | "debug_tuple" | "debug_list" | "debug_set"
+                        | "debug_map" => {
+                            return Ok(FamilyCoreCallOp::FmtBuilderNew);
+                        }
+                        _ => {}
+                    }
+                } else if matches!(
+                    self_path.as_deref(),
+                    Some(
+                        "core::fmt::builders::DebugStruct"
+                            | "core::fmt::builders::DebugTuple"
+                            | "core::fmt::builders::DebugList"
+                            | "core::fmt::builders::DebugSet"
+                            | "core::fmt::builders::DebugMap"
+                            | "core::fmt::DebugStruct"
+                            | "core::fmt::DebugTuple"
+                            | "core::fmt::DebugList"
+                            | "core::fmt::DebugSet"
+                            | "core::fmt::DebugMap"
+                    )
+                ) {
+                    match method_name {
+                        "field" | "entry" | "key" | "value" => {
+                            return Ok(FamilyCoreCallOp::FmtBuilderStep);
+                        }
+                        "finish" | "finish_non_exhaustive" => {
+                            return Ok(FamilyCoreCallOp::FmtDebugCall);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         match path {
             "core::option::Option::<T>::is_some" => {
                 let inner = self.lower_nested_ty(self.normalize_ty(arg_ty(0)?)?)?;
@@ -6676,7 +6757,20 @@ fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'
         ir::Ty::Never => tcx.types.never,
         ir::Ty::Str => tcx.types.str_,
         ir::Ty::FmtFormatter => {
-            return Err("core::fmt::Formatter is unsupported in family reconstruction".to_owned());
+            let debug_did = tcx
+                .get_diagnostic_item(rustc_span::sym::Debug)
+                .ok_or_else(|| "missing `core::fmt::Debug` diagnostic item".to_owned())?;
+            let fmt_fn = tcx
+                .associated_item_def_ids(debug_did)
+                .iter()
+                .copied()
+                .find(|&d| tcx.item_name(d).as_str() == "fmt")
+                .ok_or_else(|| "missing `core::fmt::Debug::fmt`".to_owned())?;
+            let sig = tcx.fn_sig(fmt_fn).skip_binder().skip_binder();
+            let ty::Ref(_, fmt_ty, _) = *sig.inputs()[1].kind() else {
+                return Err("unexpected `core::fmt::Debug::fmt` formatter parameter".to_owned());
+            };
+            tcx.erase_and_anonymize_regions(fmt_ty)
         }
         ir::Ty::Simd { .. } => {
             return Err("SIMD vector types are unsupported in family reconstruction".to_owned());
@@ -7548,6 +7642,7 @@ fn collect_synthetic_structs_in_ty<'a>(
         | ir::Ty::FnPtr { .. }
         | ir::Ty::Str
         | ir::Ty::FmtFormatter
+        | ir::Ty::DynTrait { .. }
         | ir::Ty::RecSelf { .. }
         | ir::Ty::Enum(_) => {}
         #[allow(unreachable_patterns)]
@@ -7813,7 +7908,11 @@ fn family_uses_param_nested(family: &FamilyBody, slot: usize) -> bool {
                     | FamilyCoreCallOp::IntFromInt { .. }
                     | FamilyCoreCallOp::IntFromBool { .. }
                     | FamilyCoreCallOp::CmpMin(_)
-                    | FamilyCoreCallOp::CmpMax(_) => false,
+                    | FamilyCoreCallOp::CmpMax(_)
+                    | FamilyCoreCallOp::FmtWriteStr
+                    | FamilyCoreCallOp::FmtDebugCall
+                    | FamilyCoreCallOp::FmtBuilderNew
+                    | FamilyCoreCallOp::FmtBuilderStep => false,
                 };
                 op_nested
                     || args.iter().any(|a| operand_uses_param_nested(a, slot))
@@ -8127,7 +8226,11 @@ fn visit_concrete_tys_in_family_block<'a>(
                 | FamilyCoreCallOp::IntFromInt { .. }
                 | FamilyCoreCallOp::IntFromBool { .. }
                 | FamilyCoreCallOp::CmpMin(_)
-                | FamilyCoreCallOp::CmpMax(_) => {}
+                | FamilyCoreCallOp::CmpMax(_)
+                | FamilyCoreCallOp::FmtWriteStr
+                | FamilyCoreCallOp::FmtDebugCall
+                | FamilyCoreCallOp::FmtBuilderNew
+                | FamilyCoreCallOp::FmtBuilderStep => {}
             }
             for a in args {
                 visit_concrete_tys_in_family_operand(a, f)?;

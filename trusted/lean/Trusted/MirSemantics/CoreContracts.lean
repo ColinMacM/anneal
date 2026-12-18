@@ -2343,6 +2343,131 @@ noncomputable def execFmtWriteStrOutcome (m : MemoryState)
     else
       .fault .unsupported
 
+/-- Recognizer for an authenticated synthetic `core::fmt::{DebugStruct,
+DebugTuple, DebugList, DebugSet, DebugMap}` ZST builder struct
+(`size = 0`, `align = 1`, `fields = []`). -/
+noncomputable def isFmtBuilderTyV2 : MirTy → Bool
+  | .struct_ lay fields =>
+    fields.isEmpty && Nat.beq lay.size 0 && Nat.beq lay.alignLog2 0
+  | _ => false
+
+/-- Validate a single evaluated argument of a `core::fmt::Debug` formatting
+helper (`&mut Formatter`, `&mut DebugBuilder`, `&str` with UTF-8, `&dyn Debug`,
+or `&T`). Invalid pointers/references fault `.undefined`; invalid UTF-8 or
+unsupported argument shapes fail closed with `.unsupported`. -/
+noncomputable def validateFmtArgV2 (vtables : List VTableDesc) (m : MemoryState) :
+    (MirTy × Val) → Except FaultKind Unit
+  | (.ref .mut .fmtFormatter, .ptr fmtP) =>
+    if !IntWidth.beq fmtP.width .isize then
+      .error .unsupported
+    else
+      refValidInMem m .mut .fmtFormatter (.ptr fmtP)
+  | (.ref .mut pt, .ptr p) =>
+    if !isFmtBuilderTyV2 pt || !IntWidth.beq p.width .isize then
+      .error .unsupported
+    else
+      refValidInMem m .mut pt (.ptr p)
+  | (.ref .shared .str, .slicePtr strP strLen) =>
+    if !IntWidth.beq strP.width .isize then
+      .error .unsupported
+    else
+      match refValidInMem m .shared .str (.slicePtr strP strLen) with
+      | .error k => .error k
+      | .ok () =>
+        if !strSliceUtf8InMem m strP strLen then
+          .error .unsupported
+        else
+          .ok ()
+  | (.ref .shared (.dynTrait tid), .dynPtr p vtId) =>
+    if !IntWidth.beq p.width .isize then
+      .error .unsupported
+    else
+      refValidInMemWithVTables vtables m .shared (.dynTrait tid) (.dynPtr p vtId)
+  | (.ref .shared pt, v) =>
+    if !checkValV2 v (.ref .shared pt) then
+      .error .unsupported
+    else
+      refValidInMemWithVTables vtables m .shared pt v
+  | _ => .error .unsupported
+
+/-- Validate every evaluated argument of a `core::fmt::Debug` helper. -/
+noncomputable def validateFmtArgsV2 (vtables : List VTableDesc) (m : MemoryState) :
+    List (MirTy × Val) → Except FaultKind Unit
+  | [] => .ok ()
+  | arg :: rest =>
+    match validateFmtArgV2 vtables m arg with
+    | .error k => .error k
+    | .ok () => validateFmtArgsV2 vtables m rest
+
+/-- Execute `CoreCallOp.fmtDebugCall` (`Formatter::debug_*_finish`,
+`Debug*::finish*`, `<T as Debug>::fmt`) at demonic choice `c ∈ {0, 1, 2}`:
+- `c = 0`: `Ok(())`
+- `c = 1`: `Err(core::fmt::Error)`
+- `c = 2`: `.panicked` -/
+noncomputable def execFmtDebugCallOutcome (vtables : List VTableDesc)
+    (m : MemoryState) (args : List (MirTy × Val)) (dstTy : MirTy)
+    (c : Choice) : CoreCallOutcome :=
+  if args.isEmpty || !isFmtResultTyV2 dstTy then
+    .fault .unsupported
+  else
+    match validateFmtArgsV2 vtables m args with
+    | .error k => .fault k
+    | .ok () =>
+      if Nat.beq c 0 then
+        .ok (.adtVal 0 (.tuple [.unit])) m
+      else if Nat.beq c 1 then
+        .ok (.adtVal 1 (.tuple [.tuple []])) m
+      else if Nat.beq c 2 then
+        .panicked
+      else
+        .fault .unsupported
+
+/-- Execute `CoreCallOp.fmtBuilderNew` (`Formatter::debug_{struct,tuple,list,
+set,map}`) at demonic choice `c ∈ {0, 1, 2}`:
+- `c = 0` or `c = 1`: returns the synthetic ZST builder value `.tuple []`
+- `c = 2`: `.panicked` -/
+noncomputable def execFmtBuilderNewOutcome (vtables : List VTableDesc)
+    (m : MemoryState) (args : List (MirTy × Val)) (dstTy : MirTy)
+    (c : Choice) : CoreCallOutcome :=
+  if !isFmtBuilderTyV2 dstTy then
+    .fault .unsupported
+  else
+    match args with
+    | (.ref .mut .fmtFormatter, _) :: _ =>
+      match validateFmtArgsV2 vtables m args with
+      | .error k => .fault k
+      | .ok () =>
+        if Nat.beq c 0 || Nat.beq c 1 then
+          .ok (.tuple []) m
+        else if Nat.beq c 2 then
+          .panicked
+        else
+          .fault .unsupported
+    | _ => .fault .unsupported
+
+/-- Execute `CoreCallOp.fmtBuilderStep` (`DebugStruct::field`, `DebugTuple::field`,
+`DebugList::entry`, etc.) at demonic choice `c ∈ {0, 1, 2}`:
+- `c = 0` or `c = 1`: returns the exact input `&mut DebugBuilder` pointer
+- `c = 2`: `.panicked` -/
+noncomputable def execFmtBuilderStepOutcome (vtables : List VTableDesc)
+    (m : MemoryState) (args : List (MirTy × Val)) (dstTy : MirTy)
+    (c : Choice) : CoreCallOutcome :=
+  match args with
+  | (.ref .mut bTy, .ptr selfP) :: _ =>
+    if !isFmtBuilderTyV2 bTy || !MirTy.beq dstTy (.ref .mut bTy) then
+      .fault .unsupported
+    else
+      match validateFmtArgsV2 vtables m args with
+      | .error k => .fault k
+      | .ok () =>
+        if Nat.beq c 0 || Nat.beq c 1 then
+          .ok (.ptr selfP) m
+        else if Nat.beq c 2 then
+          .panicked
+        else
+          .fault .unsupported
+  | _ => .fault .unsupported
+
 end Trusted.MirSemantics
 
 end

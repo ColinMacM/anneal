@@ -282,6 +282,16 @@ pub enum CoreCallOp {
     /// modeled as a 3-way demonic choice (`Ok(())`, `Err(fmt::Error)`, or
     /// panic/abort) after validating `&mut Formatter` and `&str`.
     FmtWriteStr,
+    /// Authenticated `core::fmt::Debug` formatting call returning `fmt::Result`
+    /// (`Formatter::debug_{struct,tuple}_field*_finish`, `Debug*::finish*`,
+    /// `<T as core::fmt::Debug>::fmt`), modeled as a 3-way demonic choice.
+    FmtDebugCall,
+    /// Authenticated `core::fmt::Formatter::debug_{struct,tuple,list,set,map}`
+    /// builder constructor returning a synthetic ZST builder struct.
+    FmtBuilderNew,
+    /// Authenticated `core::fmt::Debug{Struct,Tuple,List,Set,Map}` builder step
+    /// (`field`, `entry`, `key`, `value`) returning `&mut Self`.
+    FmtBuilderStep,
     /// `core::intrinsics::simd::simd_splat` or
     /// `core::simd::Simd::<T, N>::splat`.
     SimdSplat {
@@ -1211,6 +1221,9 @@ impl Terminator {
                     | CoreCallOp::IntFromNeBytes { .. }
                     | CoreCallOp::StrAsBytes
                     | CoreCallOp::FmtWriteStr
+                    | CoreCallOp::FmtDebugCall
+                    | CoreCallOp::FmtBuilderNew
+                    | CoreCallOp::FmtBuilderStep
                     | CoreCallOp::PtrCast { .. }
                     | CoreCallOp::PanicAbort
                     | CoreCallOp::VecLen

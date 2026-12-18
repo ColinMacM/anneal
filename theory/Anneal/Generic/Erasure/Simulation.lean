@@ -1022,7 +1022,7 @@ private theorem evalOpenOperand_sim (prog : OpenProgram) (env : OpenExecEnv)
           rw [hCl] at hEval
           revert hEval
           cases hLit : c.lit with
-          | scalar _ | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ =>
+          | scalar _ | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ =>
               intro hEval; cases hEval
           | zeroSized =>
               intro hEval

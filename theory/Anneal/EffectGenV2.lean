@@ -1890,6 +1890,9 @@ theorem termE {tg : LocalId → TagV2} {W : PtrVal → Prop}
     | cellGetMut _
     | cellIntoInner _
     | fmtWriteStr
+    | fmtDebugCall
+    | fmtBuilderNew
+    | fmtBuilderStep
     | simdSplat _
     | simdFromArray _
     | simdToArray _ =>

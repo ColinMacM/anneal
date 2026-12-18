@@ -95,6 +95,8 @@ noncomputable def evalOperandToSlotV2 (bodyLocals : List MirTy)
         | .error k => .error k
     | .rodataRef bytes alignLog2 offsetBytes sliceLen =>
       evalRodataRefConstV2 c.ty bytes alignLog2 offsetBytes sliceLen locals mem
+    | .strArrayRef strings =>
+      evalStrArrayRefConstV2 c.ty strings locals mem
     | .fnPtr _ =>
       match evalConstLitV2 c.ty c.lit with
       | .ok v => .ok (c.ty, some v, locals, mem)
@@ -2524,7 +2526,7 @@ noncomputable def evalOperandToSlotTb (bodyLocals : List MirTy)
     | .error k => .error k
     | .ok (ty, optVal, locals1, mem1) =>
       match c.lit with
-      | .rodataRef _ _ _ _ =>
+      | .rodataRef _ _ _ _ | .strArrayRef _ =>
         let st1 := tbRegisterMissingAllocs { st with mem := mem1 } mem1.allocations
         let tv :=
           match optVal with

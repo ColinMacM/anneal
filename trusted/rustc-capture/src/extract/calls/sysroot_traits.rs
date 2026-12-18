@@ -549,6 +549,251 @@ pub(in crate::extract) fn try_verify_sysroot_fmt_write_str_call<'tcx>(
     Ok(Some(ir::CoreCallOp::FmtWriteStr))
 }
 
+fn is_fmt_result_ty(ty: &ir::Ty) -> bool {
+    ty.adt_result_payloads().is_some_and(|(ok, err)| {
+        *ok == ir::Ty::Unit
+            && matches!(
+                err,
+                ir::Ty::Struct(sty)
+                    if sty.fields().is_empty()
+                        && sty.layout().size() == 0
+                        && sty.layout().align_log2() == 0
+            )
+    })
+}
+
+fn is_fmt_builder_ty(ty: &ir::Ty) -> bool {
+    matches!(
+        ty,
+        ir::Ty::Struct(sty)
+            if sty.fields().is_empty()
+                && sty.layout().size() == 0
+                && sty.layout().align_log2() == 0
+    )
+}
+
+fn is_fmt_debug_builder_adt_path(path: Option<&str>) -> bool {
+    matches!(
+        path,
+        Some(
+            "core::fmt::builders::DebugStruct"
+                | "core::fmt::builders::DebugTuple"
+                | "core::fmt::builders::DebugList"
+                | "core::fmt::builders::DebugSet"
+                | "core::fmt::builders::DebugMap"
+                | "core::fmt::DebugStruct"
+                | "core::fmt::DebugTuple"
+                | "core::fmt::DebugList"
+                | "core::fmt::DebugSet"
+                | "core::fmt::DebugMap"
+        )
+    )
+}
+
+/// Recognize and verify authenticated `core::fmt::Debug` formatting calls:
+/// - `Formatter::debug_{struct,tuple}_field{1..5}_finish` → `FmtDebugCall`
+/// - `Formatter::debug_{struct,tuple,list,set,map}` → `FmtBuilderNew`
+/// - `Debug{Struct,Tuple,List,Set,Map}::{field,entry,key,value}` → `FmtBuilderStep`
+/// - `Debug{Struct,Tuple,List,Set,Map}::{finish,finish_non_exhaustive}` → `FmtDebugCall`
+/// - sysroot `<T as core::fmt::Debug>::fmt` → `FmtDebugCall`
+pub(in crate::extract) fn try_verify_sysroot_fmt_debug_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    def_id: DefId,
+    fn_args: ty::GenericArgsRef<'tcx>,
+) -> Result<Option<ir::CoreCallOp>> {
+    let Some(core_crate) = sysroot_core_crate(tcx) else {
+        return Ok(None);
+    };
+    if def_id.is_local() || def_id.krate != core_crate {
+        return Ok(None);
+    }
+    let Some(assoc) = tcx.opt_associated_item(def_id) else {
+        return Ok(None);
+    };
+    if !assoc.is_fn() {
+        return Ok(None);
+    }
+    let method_sym = assoc.name();
+    let method_name = method_sym.as_str();
+
+    // Case 1: sysroot `<T as core::fmt::Debug>::fmt` (trait method or sysroot impl)
+    let is_debug_trait_fmt = method_name == "fmt"
+        && (tcx
+            .trait_of_assoc(def_id)
+            .and_then(|td| core_def_path(tcx, td))
+            .as_deref()
+            == Some("core::fmt::Debug")
+            || tcx
+                .impl_of_assoc(def_id)
+                .and_then(|id| tcx.impl_opt_trait_ref(id))
+                .and_then(|tr| core_def_path(tcx, tr.skip_binder().def_id))
+                .as_deref()
+                == Some("core::fmt::Debug"));
+    if is_debug_trait_fmt {
+        if tcx.intrinsic(def_id).is_some() {
+            return Ok(None);
+        }
+        codegen_attrs_for_def(tcx, def_id, false)?;
+        let bound_sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args);
+        let sig = tcx
+            .try_normalize_erasing_regions(typing_env, bound_sig)
+            .map_err(|_| "core::fmt::Debug::fmt: failed to normalize signature".to_owned())?
+            .skip_binder();
+        if sig.abi() != ExternAbi::Rust || sig.c_variadic() || sig.inputs().len() != 2 {
+            return Ok(None);
+        }
+        let in0 = ty(tcx, sig.inputs()[0])?;
+        let in1 = ty(tcx, sig.inputs()[1])?;
+        let out = ty(tcx, sig.output())?;
+        if matches!(
+            in0,
+            ir::Ty::Ref {
+                mutability: ir::Mutability::Shared,
+                ..
+            }
+        ) && in1
+            == (ir::Ty::Ref {
+                mutability: ir::Mutability::Mut,
+                pointee: Box::new(ir::Ty::FmtFormatter),
+            })
+            && is_fmt_result_ty(&out)
+        {
+            return Ok(Some(ir::CoreCallOp::FmtDebugCall));
+        }
+        return Ok(None);
+    }
+
+    // Case 2: inherent impl on `core::fmt::Formatter` or `core::fmt::Debug*` builders
+    let Some(impl_did) = tcx.impl_of_assoc(def_id) else {
+        return Ok(None);
+    };
+    if tcx.impl_opt_trait_ref(impl_did).is_some() {
+        return Ok(None);
+    }
+    let self_ty = tcx.type_of(impl_did).skip_binder();
+    let ty::Adt(self_adt, _) = *self_ty.kind() else {
+        return Ok(None);
+    };
+    let self_path = core_def_path(tcx, self_adt.did());
+    let candidate_op = if self_path.as_deref() == Some("core::fmt::Formatter") {
+        match method_name {
+            "debug_struct_field1_finish"
+            | "debug_struct_field2_finish"
+            | "debug_struct_field3_finish"
+            | "debug_struct_field4_finish"
+            | "debug_struct_field5_finish"
+            | "debug_struct_fields_finish"
+            | "debug_tuple_field1_finish"
+            | "debug_tuple_field2_finish"
+            | "debug_tuple_field3_finish"
+            | "debug_tuple_field4_finish"
+            | "debug_tuple_field5_finish"
+            | "debug_tuple_fields_finish" => ir::CoreCallOp::FmtDebugCall,
+            "debug_struct" | "debug_tuple" | "debug_list" | "debug_set" | "debug_map" => {
+                ir::CoreCallOp::FmtBuilderNew
+            }
+            _ => return Ok(None),
+        }
+    } else if is_fmt_debug_builder_adt_path(self_path.as_deref()) {
+        match method_name {
+            "field" | "entry" | "key" | "value" => ir::CoreCallOp::FmtBuilderStep,
+            "finish" | "finish_non_exhaustive" => ir::CoreCallOp::FmtDebugCall,
+            _ => return Ok(None),
+        }
+    } else {
+        return Ok(None);
+    };
+
+    if tcx.intrinsic(def_id).is_some() || !fn_args.iter().all(|a| a.as_region().is_some()) {
+        return Ok(None);
+    }
+    codegen_attrs_for_def(tcx, def_id, false)?;
+    let bound_sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args);
+    let sig = tcx
+        .try_normalize_erasing_regions(typing_env, bound_sig)
+        .map_err(|_| {
+            format!(
+                "{}: failed to normalize signature",
+                tcx.def_path_str(def_id)
+            )
+        })?
+        .skip_binder();
+    if sig.abi() != ExternAbi::Rust || sig.c_variadic() || sig.inputs().is_empty() {
+        return Ok(None);
+    }
+    let ins: Vec<ir::Ty> = sig
+        .inputs()
+        .iter()
+        .map(|&t| ty(tcx, t))
+        .collect::<Result<Vec<_>>>()?;
+    let out = ty(tcx, sig.output())?;
+    let valid = match &candidate_op {
+        ir::CoreCallOp::FmtDebugCall => {
+            is_fmt_result_ty(&out)
+                && ins.iter().all(|a| {
+                    matches!(
+                        a,
+                        ir::Ty::Ref {
+                            mutability: ir::Mutability::Mut,
+                            pointee,
+                        } if **pointee == ir::Ty::FmtFormatter || is_fmt_builder_ty(pointee)
+                    ) || matches!(
+                        a,
+                        ir::Ty::Ref {
+                            mutability: ir::Mutability::Shared,
+                            ..
+                        }
+                    )
+                })
+        }
+        ir::CoreCallOp::FmtBuilderNew => {
+            is_fmt_builder_ty(&out)
+                && matches!(
+                    ins.first(),
+                    Some(ir::Ty::Ref {
+                        mutability: ir::Mutability::Mut,
+                        pointee,
+                    }) if **pointee == ir::Ty::FmtFormatter
+                )
+                && ins[1..].iter().all(|a| {
+                    matches!(
+                        a,
+                        ir::Ty::Ref {
+                            mutability: ir::Mutability::Shared,
+                            pointee,
+                        } if **pointee == ir::Ty::Str
+                    )
+                })
+        }
+        ir::CoreCallOp::FmtBuilderStep => {
+            ins.first() == Some(&out)
+                && matches!(
+                    ins.first(),
+                    Some(ir::Ty::Ref {
+                        mutability: ir::Mutability::Mut,
+                        pointee,
+                    }) if is_fmt_builder_ty(pointee)
+                )
+                && ins[1..].iter().all(|a| {
+                    matches!(
+                        a,
+                        ir::Ty::Ref {
+                            mutability: ir::Mutability::Shared,
+                            ..
+                        }
+                    )
+                })
+        }
+        _ => false,
+    };
+    if valid {
+        Ok(Some(candidate_op))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Recognize and verify `<T as core::default::Default>::default` for primitive
 /// integers and `bool` strictly by diagnostic item `DefId` (`sym::Default` /
 /// `sym::default_fn`), sysroot `core` provenance, resolved impl, and

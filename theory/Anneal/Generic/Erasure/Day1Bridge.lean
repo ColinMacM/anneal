@@ -263,7 +263,7 @@ theorem ErasureInternal.evalConstLit_checkVal (mty : MirTy) (lit : ConstLit) (v 
   cases mty with
   | int w s =>
       cases lit with
-      | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => cases h
+      | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => cases h
       | scalar bits =>
           dsimp only [evalConstLit] at h
           revert h
@@ -279,7 +279,7 @@ theorem ErasureInternal.evalConstLit_checkVal (mty : MirTy) (lit : ConstLit) (v 
               rfl
   | bool =>
       cases lit with
-      | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => cases h
+      | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => cases h
       | scalar bits =>
           dsimp only [evalConstLit] at h
           revert h
@@ -298,11 +298,11 @@ theorem ErasureInternal.evalConstLit_checkVal (mty : MirTy) (lit : ConstLit) (v 
                   | false => intro h; cases h
   | unit =>
       cases lit with
-      | scalar _ | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => cases h
+      | scalar _ | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => cases h
       | zeroSized => cases h; rfl
   | char =>
       cases lit with
-      | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => cases h
+      | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => cases h
       | scalar bits =>
           dsimp only [evalConstLit] at h
           revert h
@@ -316,7 +316,7 @@ theorem ErasureInternal.evalConstLit_checkVal (mty : MirTy) (lit : ConstLit) (v 
               | true => intro h; cases h; rfl
   | ordering =>
       cases lit with
-      | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => cases h
+      | zeroSized | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => cases h
       | scalar bits =>
           dsimp only [evalConstLit] at h
           revert h
@@ -330,7 +330,7 @@ theorem ErasureInternal.evalConstLit_checkVal (mty : MirTy) (lit : ConstLit) (v 
               | some ord => intro h; cases h; rfl
   | enum ety =>
       cases lit with
-      | rodataBytes _ | rodataRef _ _ _ _ | fnPtr _ => cases h
+      | rodataBytes _ | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => cases h
       | zeroSized =>
           dsimp only [evalConstLit] at h
           revert h

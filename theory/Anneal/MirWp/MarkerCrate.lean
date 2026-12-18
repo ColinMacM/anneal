@@ -212,7 +212,7 @@ theorem allAt_getElem {α : Type} {P : Nat → α → Prop} :
 
 @[expose] def isZeroSizedLit (lit : ConstLit) : Bool :=
   ConstLit.casesOn lit (fun _ => false) true (fun _ => false)
-    (fun _ _ _ _ => false) (fun _ => false)
+    (fun _ _ _ _ => false) (fun _ => false) (fun _ => false)
 
 @[expose] def isZeroSizedUnitOp : Operand → Bool
   | .copy _ => false | .move _ => false

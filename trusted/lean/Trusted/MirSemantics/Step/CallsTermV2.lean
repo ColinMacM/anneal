@@ -2153,11 +2153,19 @@ noncomputable def evalStepV2 (p : Program) (s : State) :
             .fault .unsupported
   | [] => .fault .unsupported
 
-/-- Extract the payload of a returning `CoreCallOp.fmtWriteStr` terminator. -/
+/-- Extract the payload of a returning demonic `core::fmt` terminator
+(`fmtWriteStr`, `fmtDebugCall`, `fmtBuilderNew`, or `fmtBuilderStep`). -/
 noncomputable def fmtWriteStrTerm? :
-    TerminatorKind → Option (List Operand × Place × BasicBlockId × UnwindAction)
+    TerminatorKind →
+      Option (CoreCallOp × List Operand × Place × BasicBlockId × UnwindAction)
   | .coreCall .fmtWriteStr args dst (some target) unwind =>
-    some (args, dst, target, unwind)
+    some (.fmtWriteStr, args, dst, target, unwind)
+  | .coreCall .fmtDebugCall args dst (some target) unwind =>
+    some (.fmtDebugCall, args, dst, target, unwind)
+  | .coreCall .fmtBuilderNew args dst (some target) unwind =>
+    some (.fmtBuilderNew, args, dst, target, unwind)
+  | .coreCall .fmtBuilderStep args dst (some target) unwind =>
+    some (.fmtBuilderStep, args, dst, target, unwind)
   | _ => none
 
 /-- Whether state `s` is positioned at a returning `CoreCallOp.fmtWriteStr`
@@ -2194,11 +2202,11 @@ noncomputable def ValidChoiceV2 (p : Program) (s : State) (c : Choice) : Prop :=
 `Result<(), core::fmt::Error>` destination before branching on `c`. -/
 noncomputable def evalFmtWriteStrStepV2 (p : Program) (body : Body)
     (frame : FrameState) (callers : List FrameState) (mem : MemoryState)
-    (callerMem : CallerMemory) (args : List Operand) (dst : Place)
-    (target : BasicBlockId) (unwind : UnwindAction) (c : Choice) :
+    (callerMem : CallerMemory) (op : CoreCallOp) (args : List Operand)
+    (dst : Place) (target : BasicBlockId) (unwind : UnwindAction) (c : Choice) :
     StepResult State TerminalOut :=
   if !dst.projection.isEmpty ||
-      !coreCallOperandsAdmittedV2 frame.locals .fmtWriteStr args dst then
+      !coreCallOperandsAdmittedV2 frame.locals op args dst then
     .fault .unsupported
   else
     match getElem? body.locals dst.localId with
@@ -2211,7 +2219,13 @@ noncomputable def evalFmtWriteStrStepV2 (p : Program) (body : Body)
         | none => .fault .unsupported
         | some .dead => .fault .undefined
         | some _ =>
-          match execFmtWriteStrOutcome mem1 typedArgs dstTy c with
+          let outcome := match op with
+            | .fmtWriteStr => execFmtWriteStrOutcome mem1 typedArgs dstTy c
+            | .fmtDebugCall => execFmtDebugCallOutcome p.vtables mem1 typedArgs dstTy c
+            | .fmtBuilderNew => execFmtBuilderNewOutcome p.vtables mem1 typedArgs dstTy c
+            | .fmtBuilderStep => execFmtBuilderStepOutcome p.vtables mem1 typedArgs dstTy c
+            | _ => .fault .unsupported
+          match outcome with
           | .fault k => .fault k
           | .panicked =>
             evalUnwindPanicV2 p body { frame with locals := locals1 } callers
@@ -2224,7 +2238,7 @@ noncomputable def evalFmtWriteStrStepV2 (p : Program) (body : Body)
                 (jumpToBlock { frame with locals := locals2 } mem3 callerMem target)
 
 /-- Choice-indexed Profile v2 small-step evaluator: dispatches returning
-`CoreCallOp.fmtWriteStr` terminators through `evalFmtWriteStrStepV2` at choice
+demonic `core::fmt` terminators through `evalFmtWriteStrStepV2` at choice
 `c` (when deterministic `evalStepV2` fails closed with `.fault .unsupported`)
 and agrees with deterministic `evalStepV2` on every other state. -/
 noncomputable def evalStepV2Choice (p : Program) (c : Choice) (s : State) :
@@ -2239,9 +2253,9 @@ noncomputable def evalStepV2Choice (p : Program) (c : Choice) (s : State) :
         | some bb =>
           if Nat.beq frame.stmtIdx bb.statements.length then
             match fmtWriteStrTerm? bb.terminator with
-            | some (args, dst, target, unwind) =>
+            | some (op, args, dst, target, unwind) =>
               evalFmtWriteStrStepV2 p body frame callers s.mem s.callerMem
-                args dst target unwind c
+                op args dst target unwind c
             | none => .fault .unsupported
           else
             .fault .unsupported

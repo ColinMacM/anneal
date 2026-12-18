@@ -1752,6 +1752,48 @@ noncomputable def evalRodataRefConstV2 (ty : MirTy) (bytes : List RodataByte)
         .ok (ty, some (.ptr ptr), locals, mem1)
     | _, _ => .error .unsupported
 
+/-- Allocate a list of immutable UTF-8 string literals in rodata and encode
+their `&str` fat pointers sequentially. -/
+noncomputable def allocStrArrayElementsV2 :
+    List (List UInt8) → MemoryState → Except FaultKind (List AllocByte × MemoryState)
+  | [], mem => .ok ([], mem)
+  | bs :: rest, mem =>
+    if !Nat.blt bs.length isizeMaxBytes then
+      .error .unsupported
+    else
+      let allocBytes := bs.map (fun b => rodataByteToAllocByte (.init b))
+      let (mem1, aid) := allocRodataMemory mem allocBytes 0
+      let ptr : PtrVal := ⟨some aid, 0, .isize⟩
+      let strVal : Val := .slicePtr ptr (UInt64.ofNat bs.length)
+      if !strSliceUtf8InMem mem1 ptr (UInt64.ofNat bs.length) then
+        .error .unsupported
+      else
+        match encodeValV2 profileV2TargetEndian (.ref .shared .str) strVal with
+        | .error k => .error k
+        | .ok elemBytes =>
+          match allocStrArrayElementsV2 rest mem1 with
+          | .error k => .error k
+          | .ok (restBytes, mem2) => .ok (elemBytes ++ restBytes, mem2)
+
+/-- Evaluate `ConstLit.strArrayRef strings` (`&'static [&'static str; N]`) by
+allocating each UTF-8 string literal in immutable rodata, encoding the
+`[&str; N]` array in immutable rodata, and returning a shared pointer to it. -/
+noncomputable def evalStrArrayRefConstV2 (ty : MirTy) (strings : List (List UInt8))
+    (locals : List LocalSlot) (mem : MemoryState) :
+    Except FaultKind (MirTy × Option Val × List LocalSlot × MemoryState) :=
+  match ty with
+  | .ref .shared (.array (.ref .shared .str) n) =>
+    if !Nat.beq n strings.length then
+      .error .unsupported
+    else
+      match allocStrArrayElementsV2 strings mem with
+      | .error k => .error k
+      | .ok (arrBytes, mem1) =>
+        let (mem2, arrAid) := allocRodataMemory mem1 arrBytes 3
+        let ptr : PtrVal := ⟨some arrAid, 0, .isize⟩
+        .ok (ty, some (.ptr ptr), locals, mem2)
+  | _ => .error .unsupported
+
 
 /-! ### Cluster: PlacesV2 — Tree Borrows Memory & Place Hooks -/
 

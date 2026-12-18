@@ -94,7 +94,7 @@ For fieldless enums (`.enum ety`), constant decoding matches `op_to_const`
 `decodeVal` reuses `evalConstLit` to interpret the bytes read from memory, so
 constant operands and memory reads apply the same validity checks. -/
 noncomputable def evalConstLit : MirTy → ConstLit → Except FaultKind Val
-  | _, .rodataBytes _ | _, .rodataRef _ _ _ _ | _, .fnPtr _ => .error .unsupported
+  | _, .rodataBytes _ | _, .rodataRef _ _ _ _ | _, .strArrayRef _ | _, .fnPtr _ => .error .unsupported
   | .int w s, .scalar bits =>
     if truncateBits w bits != bits then
       .error .unsupported
@@ -2584,7 +2584,8 @@ noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
   -- that is valid at its own mutability (`sliceValidInMemFromV2`).
   | .ref innerMut (.slice elem), .ptr p =>
     if !Mutability.beq reqMut .shared ||
-        (!isSizedNoRefV2Ty elem && !isOwnedDataTyV2 elem) then
+        (!isSizedNoRefV2Ty elem && !isOwnedDataTyV2 elem &&
+          !isSharedRefStructOrEnumTy elem) then
       .error .unsupported
     else
       match p.allocId with

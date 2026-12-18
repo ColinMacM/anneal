@@ -1721,7 +1721,7 @@ theorem evalSymConstV2_sound {bodyLocals : List MirTy}
             cases hC
             dsimp only [evalOperandToSlotV2]
             rw [hSup, Bool.not_true, Bool.false_and, ite_bool_false rfl, hDec]
-    | rodataRef _ _ _ _ | fnPtr _ => cases hC
+    | rodataRef _ _ _ _ | strArrayRef _ | fnPtr _ => cases hC
 
 private theorem symResolveDerefPlaceV2_sliceTail_single
     {localsT : BinTree MirTy} {slotsT : BinTree SymSlotV2} {m : SymMemV2}

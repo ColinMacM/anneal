@@ -1105,6 +1105,7 @@ fn render_ir_ty(ty: &Ty) -> Result<String, String> {
         Ty::Slice { elem } => format!("(Trusted.MirAst.MirTy.slice {})", render_ir_ty(elem)?),
         Ty::Str => "Trusted.MirAst.MirTy.str".to_owned(),
         Ty::FmtFormatter => "Trusted.MirAst.MirTy.fmtFormatter".to_owned(),
+        Ty::DynTrait { trait_id } => format!("(Trusted.MirAst.MirTy.dynTrait {trait_id})"),
         Ty::Simd {
             elem,
             lanes,
@@ -1293,6 +1294,12 @@ fn render_const_lit(lit: &ConstLit) -> Result<String, String> {
                 render_rodata_bytes(bytes)?
             )
         }
+        ConstLit::StrArrayRef { strings } => {
+            let rendered = try_balanced_list(strings, |bs| {
+                try_balanced_list(bs, |b| Ok(format!("({b} : UInt8)")))
+            })?;
+            format!("(Trusted.MirAst.ConstLit.strArrayRef {rendered})")
+        }
         ConstLit::FnPtr { callee } => format!("(Trusted.MirAst.ConstLit.fnPtr {callee})"),
         #[allow(unreachable_patterns)]
         other => {
@@ -1422,6 +1429,10 @@ fn render_statement(stmt: &FamilyStatement) -> Result<String, String> {
 fn render_core_call_op(op: &FamilyCoreCallOp) -> Result<String, String> {
     Ok(match op {
         FamilyCoreCallOp::PanicAbort => "Trusted.MirAst.CoreCallOp.panicAbort".to_owned(),
+        FamilyCoreCallOp::FmtWriteStr => "Trusted.MirAst.CoreCallOp.fmtWriteStr".to_owned(),
+        FamilyCoreCallOp::FmtDebugCall => "Trusted.MirAst.CoreCallOp.fmtDebugCall".to_owned(),
+        FamilyCoreCallOp::FmtBuilderNew => "Trusted.MirAst.CoreCallOp.fmtBuilderNew".to_owned(),
+        FamilyCoreCallOp::FmtBuilderStep => "Trusted.MirAst.CoreCallOp.fmtBuilderStep".to_owned(),
         FamilyCoreCallOp::MemSizeOf(ty) => {
             format!("(Trusted.MirAst.CoreCallOp.memSizeOf {})", render_family_ty(ty)?)
         }

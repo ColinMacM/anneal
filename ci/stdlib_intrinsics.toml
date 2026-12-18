@@ -1843,6 +1843,24 @@ reason = "existing_tier2_unmigrated"
 note = "Nondeterministic 3-way demonic core::fmt::Formatter::write_str contract via ValidChoiceV2."
 
 [[excluded]]
+lean_ctor = "fmtDebugCall"
+rust_variant = "FmtDebugCall"
+reason = "existing_tier2_unmigrated"
+note = "Nondeterministic 3-way demonic core::fmt::Debug formatting call returning fmt::Result via ValidChoiceV2."
+
+[[excluded]]
+lean_ctor = "fmtBuilderNew"
+rust_variant = "FmtBuilderNew"
+reason = "existing_tier2_unmigrated"
+note = "Nondeterministic demonic core::fmt::Formatter::debug_{struct,tuple,list,set,map} constructor via ValidChoiceV2."
+
+[[excluded]]
+lean_ctor = "fmtBuilderStep"
+rust_variant = "FmtBuilderStep"
+reason = "existing_tier2_unmigrated"
+note = "Nondeterministic demonic core::fmt::Debug{Struct,Tuple,List,Set,Map} builder step returning &mut Self via ValidChoiceV2."
+
+[[excluded]]
 lean_ctor = "atomicNew"
 rust_variant = "AtomicNew"
 reason = "existing_tier2_unmigrated"

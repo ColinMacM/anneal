@@ -3153,6 +3153,84 @@ impl Body {
                                                 && sty.layout().align_log2() == 0
                                     )
                             }) => {}
+                        (CoreCallOp::FmtDebugCall, args_slice)
+                            if !args_slice.is_empty()
+                                && args_slice.iter().all(|a| {
+                                    matches!(
+                                        a,
+                                        Ty::Ref {
+                                            mutability: Mutability::Mut,
+                                            pointee,
+                                        } if **pointee == Ty::FmtFormatter
+                                            || matches!(
+                                                &**pointee,
+                                                Ty::Struct(sty)
+                                                    if sty.fields().is_empty()
+                                                        && sty.layout().size() == 0
+                                                        && sty.layout().align_log2() == 0
+                                            )
+                                    ) || matches!(
+                                        a,
+                                        Ty::Ref {
+                                            mutability: Mutability::Shared,
+                                            ..
+                                        }
+                                    )
+                                })
+                                && dst_ty.adt_result_payloads().is_some_and(|(ok, err)| {
+                                    *ok == Ty::Unit
+                                        && matches!(
+                                            err,
+                                            Ty::Struct(sty)
+                                                if sty.fields().is_empty()
+                                                    && sty.layout().size() == 0
+                                                    && sty.layout().align_log2() == 0
+                                        )
+                                }) => {}
+                        (CoreCallOp::FmtBuilderNew, args_slice)
+                            if matches!(
+                                args_slice.first(),
+                                Some(Ty::Ref {
+                                    mutability: Mutability::Mut,
+                                    pointee,
+                                }) if **pointee == Ty::FmtFormatter
+                            ) && args_slice[1..].iter().all(|a| {
+                                matches!(
+                                    a,
+                                    Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee,
+                                    } if **pointee == Ty::Str
+                                )
+                            }) && matches!(
+                                &dst_ty,
+                                Ty::Struct(sty)
+                                    if sty.fields().is_empty()
+                                        && sty.layout().size() == 0
+                                        && sty.layout().align_log2() == 0
+                            ) => {}
+                        (CoreCallOp::FmtBuilderStep, args_slice)
+                            if matches!(
+                                args_slice.first(),
+                                Some(Ty::Ref {
+                                    mutability: Mutability::Mut,
+                                    pointee,
+                                }) if matches!(
+                                    &**pointee,
+                                    Ty::Struct(sty)
+                                        if sty.fields().is_empty()
+                                            && sty.layout().size() == 0
+                                            && sty.layout().align_log2() == 0
+                                )
+                            ) && args_slice[1..].iter().all(|a| {
+                                matches!(
+                                    a,
+                                    Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        ..
+                                    }
+                                )
+                            }) && args_slice.first() == Some(&dst_ty) => {}
                         (CoreCallOp::SimdSplat { ty }, [arg_ty])
                             if matches!(
                                 ty,
@@ -4922,6 +5000,9 @@ impl Body {
                         | CoreCallOp::IntFromNeBytes { .. }
                         | CoreCallOp::StrAsBytes
                         | CoreCallOp::FmtWriteStr
+                        | CoreCallOp::FmtDebugCall
+                        | CoreCallOp::FmtBuilderNew
+                        | CoreCallOp::FmtBuilderStep
                         | CoreCallOp::PtrCast { .. }
                         | CoreCallOp::VecLen
                         | CoreCallOp::VecPush
