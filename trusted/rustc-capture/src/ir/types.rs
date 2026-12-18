@@ -1787,6 +1787,7 @@ impl Ty {
             | Self::Enum(_) => true,
             Self::Array { elem, .. } => elem.is_structural_array_eq_elem(),
             Self::Struct(sty) => sty.fields().iter().all(Self::is_structural_array_eq_elem),
+            Self::AdtEnum(aty) => aty.variants().iter().all(Self::is_structural_array_eq_elem),
             _ => false,
         }
     }

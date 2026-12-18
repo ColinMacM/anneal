@@ -415,6 +415,7 @@ matching `projectValFieldV2`. -/
   | .optionPartialEq _ _ _ | .refIntOrdCmp _ _
   | .unitPartialEq _
   | .scalarClone _
+  | .refClone _
   | .ptrIsNull _ _
   | .ptrIsAligned _ _
   | .ptrReadUnaligned _ _

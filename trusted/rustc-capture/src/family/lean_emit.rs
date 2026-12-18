@@ -599,6 +599,23 @@ pub fn try_emit_lean_family(out: &mut String, slug: &str, body: &FamilyBody) -> 
                     "Anneal.Generics.TraitCalleeLinkedV2 p {id_expr} {params_expr} {ret_expr}"
                 ));
             }
+            CalleeSlotKind::CoreCombinator { ret_ty, arg_tys, .. } => {
+                let params_expr = try_balanced_list(arg_tys, render_family_ty)?;
+                let ret_expr = render_family_ty(ret_ty)?;
+                conjuncts.push(format!(
+                    "Anneal.Generics.TraitCalleeLinkedV2 p {id_expr} {params_expr} {ret_expr}"
+                ));
+            }
+            CalleeSlotKind::FnTraitCall { env_ty, arg_tys, ret_ty, .. } => {
+                let mut all_params = Vec::with_capacity(1 + arg_tys.len());
+                all_params.push(env_ty.clone());
+                all_params.extend(arg_tys.iter().cloned());
+                let params_expr = try_balanced_list(&all_params, render_family_ty)?;
+                let ret_expr = render_family_ty(ret_ty)?;
+                conjuncts.push(format!(
+                    "Anneal.Generics.TraitCalleeLinkedV2 p {id_expr} {params_expr} {ret_expr}"
+                ));
+            }
         }
     }
 
@@ -1447,8 +1464,25 @@ fn render_core_call_op(op: &FamilyCoreCallOp) -> Result<String, String> {
             render_family_ty(elem)?,
             render_array_len(*len)
         ),
+        FamilyCoreCallOp::RefValPartialEq { ty, is_ne } => format!(
+            "(Trusted.MirAst.CoreCallOp.refValPartialEq {} {})",
+            render_family_ty(ty)?,
+            bool_lit(*is_ne)
+        ),
         FamilyCoreCallOp::ScalarClone { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.scalarClone {})", render_family_ty(ty)?)
+        }
+        FamilyCoreCallOp::RefClone { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.refClone {})", render_family_ty(ty)?)
+        }
+        FamilyCoreCallOp::OptionIsSome { inner } => {
+            format!("(Trusted.MirAst.CoreCallOp.optionIsSome {})", render_family_ty(inner)?)
+        }
+        FamilyCoreCallOp::OptionIsNone { inner } => {
+            format!("(Trusted.MirAst.CoreCallOp.optionIsNone {})", render_family_ty(inner)?)
+        }
+        FamilyCoreCallOp::SliceGet { elem } => {
+            format!("(Trusted.MirAst.CoreCallOp.sliceGet {})", render_family_ty(elem)?)
         }
         FamilyCoreCallOp::OptionOkOr { ok, err } => format!(
             "(Trusted.MirAst.CoreCallOp.optionOkOr {} {})",

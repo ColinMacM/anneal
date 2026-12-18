@@ -722,7 +722,7 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .atomicFetchMin ty | .atomicAsPtr ty | .atomicGetMut ty
   | .atomicIntoInner ty
   | .arrayEq ty _ | .structuralArrayEq ty _ | .vecNew ty | .vecWithCapacity ty | .boxNew ty
-  | .partialEqNe ty | .scalarClone ty
+  | .partialEqNe ty | .scalarClone ty | .refClone ty
   | .simdSplat ty | .simdFromArray ty | .simdToArray ty =>
     tyDynTraitIdsAdmittedV2 vtables ty
   | .optionOkOr ok err | .tryBranchResult ok err | .fromResidualResult ok err

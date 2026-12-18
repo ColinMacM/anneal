@@ -140,6 +140,7 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .refIntOrdCmp _ _ => false
   | .unitPartialEq _ => false
   | .scalarClone _ => false
+  | .refClone _ => false
   | .ptrAdd _ _ => true
   | .ptrOffset _ _ => false
   | .ptrSub _ _ => false
@@ -714,6 +715,7 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
   | optionPartialEq _ _ _ | refIntOrdCmp _ _
   | unitPartialEq _
   | scalarClone _
+  | refClone _
   | ptrIsNull _ _
   | ptrIsAligned _ _
   | ptrReadUnaligned _ _

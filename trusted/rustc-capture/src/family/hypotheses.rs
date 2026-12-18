@@ -303,6 +303,37 @@ pub(crate) fn classify_predicates<'tcx>(
                 }
                 let trait_did = trait_pred.def_id();
                 let self_ty = trait_pred.self_ty();
+                let is_fn_trait = is_sysroot_core_item(tcx, trait_did)
+                    && tcx.fn_trait_kind_from_def_id(trait_did).is_some()
+                    && trait_pred.trait_ref.args.len() == 2
+                    && matches!(self_ty.kind(), ty::Param(_));
+                if is_fn_trait {
+                    let tupled = trait_pred.trait_ref.args[1].as_type().ok_or_else(|| {
+                        format!("Fn* trait bound `{raw_text}` missing argument tuple type")
+                    })?;
+                    let norm_tupled = tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::non_body_analysis(tcx, def_id),
+                            ty::Unnormalized::new(tupled),
+                        )
+                        .map_err(|_| format!("unnormalizable Fn* argument tuple in `{raw_text}`"))?;
+                    let ty::Tuple(elems) = *norm_tupled.kind() else {
+                        return Err(format!("Fn* trait bound `{raw_text}` argument is not a tuple"));
+                    };
+                    for elem in elems {
+                        let _ = lower_ty(elem).map_err(|err| {
+                            format!("unsupported Fn* argument type `{elem:?}` in `{raw_text}`: {err}")
+                        })?;
+                    }
+                    let _ = lower_ty(self_ty).map_err(|err| {
+                        format!("unsupported Fn* receiver type `{self_ty:?}` in `{raw_text}`: {err}")
+                    })?;
+                    spec.predicates.push(ClassifiedPredicate {
+                        raw_text,
+                        disposition: PredicateDisposition::Mapped(HypClass::ProgramLink),
+                    });
+                    continue;
+                }
                 let non_region_args: Vec<_> = trait_pred
                     .trait_ref
                     .args
@@ -366,6 +397,47 @@ pub(crate) fn classify_predicates<'tcx>(
                 } else {
                     return Err(format!("unmapped trait predicate `{raw_text}` in family capture"));
                 }
+            }
+            ty::ClauseKind::Projection(proj_pred) => {
+                let proj_did = proj_pred.projection_term.def_id();
+                let self_ty = proj_pred.projection_term.self_ty();
+                let is_fn_once_output = tcx.lang_items().fn_once_output() == Some(proj_did)
+                    && is_sysroot_core_item(tcx, proj_did)
+                    && matches!(self_ty.kind(), ty::Param(_))
+                    && proj_pred.projection_term.args.len() == 2;
+                if !is_fn_once_output {
+                    return Err(format!(
+                        "unmapped projection predicate `{raw_text}` in family capture"
+                    ));
+                }
+                let tupled = proj_pred.projection_term.args[1].as_type().ok_or_else(|| {
+                    format!("FnOnce::Output predicate `{raw_text}` missing argument tuple")
+                })?;
+                let norm_tupled = tcx
+                    .try_normalize_erasing_regions(
+                        ty::TypingEnv::non_body_analysis(tcx, def_id),
+                        ty::Unnormalized::new(tupled),
+                    )
+                    .map_err(|_| format!("unnormalizable FnOnce::Output args in `{raw_text}`"))?;
+                let ty::Tuple(elems) = *norm_tupled.kind() else {
+                    return Err(format!("FnOnce::Output args not a tuple in `{raw_text}`"));
+                };
+                for elem in elems {
+                    let _ = lower_ty(elem).map_err(|err| {
+                        format!(
+                            "unsupported FnOnce::Output arg `{elem:?}` in `{raw_text}`: {err}"
+                        )
+                    })?;
+                }
+                let out_ty = proj_pred.term.as_type().ok_or_else(|| {
+                    format!("FnOnce::Output predicate `{raw_text}` has non-type RHS")
+                })?;
+                let _ = lower_ty(out_ty).map_err(|err| {
+                    format!(
+                        "unsupported FnOnce::Output return type `{out_ty:?}` in `{raw_text}`: {err}"
+                    )
+                })?;
+                PredicateDisposition::Mapped(HypClass::ProgramLink)
             }
             other => {
                 return Err(format!(

@@ -186,6 +186,7 @@ pub enum FamilyGenericArg {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutSlotTarget {
     LocalStruct { struct_id: u32, def_path: String },
+    LocalClosure { def_path: String },
     SyntheticTuple,
     EnumVariant { enum_layout_slot: usize, variant_idx: usize },
 }
@@ -245,6 +246,25 @@ pub enum CalleeSlotKind {
         param_tys: Vec<FamilyTy>,
         ret_ty: FamilyTy,
     },
+    CoreCombinator {
+        combinator_args: Vec<FamilyGenericArg>,
+        ret_ty: FamilyTy,
+        arg_tys: Vec<FamilyTy>,
+    },
+    FnTraitCall {
+        fn_kind: FamilyFnTraitKind,
+        self_slot: usize,
+        env_ty: FamilyTy,
+        arg_tys: Vec<FamilyTy>,
+        ret_ty: FamilyTy,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyFnTraitKind {
+    Fn,
+    FnMut,
+    FnOnce,
 }
 
 /// Direct crate-local callee slot in `GenArgs.callees`.
@@ -803,7 +823,12 @@ pub enum FamilyCoreCallOp {
     CmpMax(ir::IntTy),
     ArrayEq { elem: FamilyTy, len: FamilyArrayLen },
     StructuralArrayEq { elem: FamilyTy, len: FamilyArrayLen },
+    RefValPartialEq { ty: FamilyTy, is_ne: bool },
     ScalarClone { ty: FamilyTy },
+    RefClone { ty: FamilyTy },
+    OptionIsSome { inner: FamilyTy },
+    OptionIsNone { inner: FamilyTy },
+    SliceGet { elem: FamilyTy },
 }
 
 impl FamilyCoreCallOp {
@@ -901,7 +926,18 @@ impl FamilyCoreCallOp {
                 elem: elem.instantiate(args)?,
                 len: len.instantiate(args)?,
             },
+            Self::RefValPartialEq { ty, is_ne } => {
+                ir::CoreCallOp::RefValPartialEq { ty: ty.instantiate(args)?, is_ne: *is_ne }
+            }
             Self::ScalarClone { ty } => ir::CoreCallOp::ScalarClone { ty: ty.instantiate(args)? },
+            Self::RefClone { ty } => ir::CoreCallOp::RefClone { ty: ty.instantiate(args)? },
+            Self::OptionIsSome { inner } => {
+                ir::CoreCallOp::OptionIsSome { inner: inner.instantiate(args)? }
+            }
+            Self::OptionIsNone { inner } => {
+                ir::CoreCallOp::OptionIsNone { inner: inner.instantiate(args)? }
+            }
+            Self::SliceGet { elem } => ir::CoreCallOp::SliceGet { elem: elem.instantiate(args)? },
         })
     }
 }

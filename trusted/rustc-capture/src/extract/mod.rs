@@ -46,7 +46,10 @@ pub(crate) use types::{BodyDynInfo, check_trait_def_flags};
 pub use crate::mir_shared::{enum_id, struct_id};
 
 pub(crate) use atomic::mentions_core_atomic;
-pub(crate) use closures::check_static_closure_def;
+pub(crate) use closures::{
+    check_fresh_tuple_temp, check_plain_closure_def, check_static_closure_def,
+    closure_env_is_readonly, closure_fn_mut_body_is_readonly, mentions_closure, plain_closure_def,
+};
 pub(crate) use generics::{
     alpha_callable_owner_tag, alpha_normalized_def_paths, shadowed_external_crate_prefix,
     untrimmed_visible_def_path,
@@ -720,8 +723,16 @@ fn body_inner_in_mode<'tcx>(
             let local_def =
                 def.as_local().ok_or("closure body must be defined in the local crate")?;
             (
-                closures::closure_body_signature(tcx, local_def, body, typing_env)?,
+                closures::closure_body_signature(tcx, local_def, None, body, typing_env)?,
                 item_identity(tcx, def),
+            )
+        }
+        Some(inst) if tcx.def_kind(def) == rustc_hir::def::DefKind::Closure => {
+            let local_def =
+                def.as_local().ok_or("closure body must be defined in the local crate")?;
+            (
+                closures::closure_body_signature(tcx, local_def, Some(inst), body, typing_env)?,
+                instance_identity(tcx, inst),
             )
         }
         None => {

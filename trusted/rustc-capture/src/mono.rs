@@ -1635,7 +1635,10 @@ fn validate_resolved_instance<'tcx>(
             crate::extract::canonical_def_path_with_args(tcx, resolved_def, instance.args)
         ));
     }
-    if !matches!(tcx.def_kind(resolved_def), DefKind::Fn | DefKind::AssocFn) {
+    let is_admitted_closure = tcx.def_kind(resolved_def) == DefKind::Closure
+        && crate::extract::check_plain_closure_def(tcx, resolved_def).is_ok();
+    if !matches!(tcx.def_kind(resolved_def), DefKind::Fn | DefKind::AssocFn) && !is_admitted_closure
+    {
         return Err(format!(
             "concrete instance `{}` is not a callable function definition",
             crate::extract::canonical_def_path_with_args(tcx, resolved_def, instance.args)

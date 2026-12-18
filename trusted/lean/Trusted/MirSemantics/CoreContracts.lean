@@ -1093,7 +1093,8 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
   match op, args with
   | .sliceIsEmpty elem, [(.ref reqMut (.slice inElem), .slicePtr p len)] =>
     if !MirTy.beq elem inElem || !MirTy.beq dstTy .bool ||
-        !isSizedNoRefV2Ty elem then
+        !(isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem ||
+          (isSharedRefStructOrEnumTy elem && Mutability.beq reqMut .shared)) then
       .error .unsupported
     else
       match refValidInMem m reqMut (.slice elem) (.slicePtr p len) with
@@ -1762,6 +1763,21 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
             | .error k => .error k
             | .ok (some v) => .ok (v, m)
             | .ok none => .error .undefined
+  | .refClone ty, [(.ref .shared pt, .ptr p)] =>
+    let refTy := MirTy.ref .shared ty
+    if !MirTy.beq refTy pt || !MirTy.beq dstTy refTy then
+      .error .unsupported
+    else
+      match refValidInMem m .shared refTy (.ptr p) with
+      | .error k => .error k
+      | .ok () =>
+        match p.allocId with
+        | none => .error .undefined
+        | some aid =>
+          match loadIndirectV2 m refTy ⟨aid, p.offsetBytes.toNat⟩ with
+          | .error k => .error k
+          | .ok (some v) => .ok (v, m)
+          | .ok none => .error .undefined
   | .ptrWriteUnaligned ty, [(.rawPtr argMut argPt, .ptr p), (valTy, v)] =>
     if !Mutability.beq argMut .mut || !MirTy.beq ty argPt ||
         !MirTy.beq ty valTy || !MirTy.beq dstTy .unit || isUnsizedTy ty ||

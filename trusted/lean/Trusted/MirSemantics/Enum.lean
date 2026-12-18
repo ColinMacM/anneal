@@ -603,6 +603,7 @@ mutual
     | .enum ety => enumAdmitted ety
     | .array elem _ => isStructuralArrayEqElemV2 elem
     | .struct_ _ fs => isStructuralArrayEqElemListV2 fs
+    | .adtEnum _ vs => isStructuralArrayEqElemListV2 vs
     | _ => false
 
   noncomputable def isStructuralArrayEqElemListV2 : List MirTy → Bool

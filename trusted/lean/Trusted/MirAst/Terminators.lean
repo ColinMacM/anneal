@@ -477,6 +477,7 @@ inductive CoreCallOp where
   | boxNew (pointee : MirTy)
   | partialEqNe (ty : MirTy)
   | scalarClone (ty : MirTy)
+  | refClone (ty : MirTy)
   | unsafeCellNew (inner : MirTy)
   | unsafeCellGet (inner : MirTy)
   | unsafeCellRawGet (inner : MirTy)

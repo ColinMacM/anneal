@@ -1471,7 +1471,7 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
   | .sliceIndexRange _ _, _ | .sliceIndexRangeFrom _ _, _
   | .sliceIsEmpty _, _ | .sliceSplitAt _ _, _
   | .sliceAsPtr _, _ | .sliceAsMutPtr _, _
-  | .refIntPartialEq _ _ _, _ | .refValPartialEq _ _, _ | .optionPartialEq _ _ _, _ | .structuralArrayEq _ _, _ | .refIntOrdCmp _ _, _
+  | .refIntPartialEq _ _ _, _ | .refValPartialEq _ _, _ | .optionPartialEq _ _ _, _ | .structuralArrayEq _ _, _ | .refIntOrdCmp _ _, _ | .refClone _, _
   | .manuallyDropDeref _ _, _ | .strAsBytes, _ =>
     .ok (argRefValAccesses mem argVals)
   | .refSlicePartialEq elem _,

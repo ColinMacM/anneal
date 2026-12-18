@@ -337,7 +337,7 @@ pub(super) fn whole_crate_item(
         // closure value. Closures inside a stubbed body are body-internal
         // children, admitted above without capture, like the stubbed body.
         DefKind::Closure if has_body => {
-            let root = extract::check_static_closure_def(tcx, def.to_def_id())
+            let root = extract::check_plain_closure_def(tcx, def.to_def_id())
                 .map(|_| tcx.typeck_root_def_id_local(def))?;
             if stub_index.is_stubbed(root) || exclusion_index.excluded_for_local(root).is_some() {
                 return Err(

@@ -66,7 +66,7 @@ const CLOSURE_SYNTHETIC_PARAMS: usize = 3;
 
 /// Whether `t` mentions a closure type anywhere, including inside references,
 /// aggregates, and generic arguments.
-pub(super) fn mentions_closure(t: ty::Ty<'_>) -> bool {
+pub(crate) fn mentions_closure(t: ty::Ty<'_>) -> bool {
     t.walk().any(|arg| arg.as_type().is_some_and(|inner| matches!(inner.kind(), ty::Closure(..))))
 }
 
@@ -81,13 +81,16 @@ pub(super) fn mentions_closure(t: ty::Ty<'_>) -> bool {
 /// fixed by type checking; with a non-generic parent the closure therefore
 /// has exactly one type, and its MIR body exactly one instantiation. A
 /// closure inside a constant, static, or generic function is refused.
-pub(crate) fn check_static_closure_def(tcx: TyCtxt<'_>, def: DefId) -> Result<LocalDefId> {
+pub(crate) fn check_plain_closure_def(
+    tcx: TyCtxt<'_>,
+    def: DefId,
+) -> Result<(LocalDefId, LocalDefId)> {
     let path = super::generics::canonical_def_path(tcx, def);
     let Some(local) = def.as_local() else {
         return Err(format!("closure `{path}` is defined outside the local crate"));
     };
     let mut cur = local;
-    loop {
+    let enclosing_fn = loop {
         if tcx.def_kind(cur) != DefKind::Closure
             || tcx.is_coroutine(cur.to_def_id())
             || !matches!(
@@ -110,23 +113,25 @@ pub(crate) fn check_static_closure_def(tcx: TyCtxt<'_>, def: DefId) -> Result<Lo
         let parent = tcx.local_parent(cur);
         match tcx.def_kind(parent) {
             DefKind::Closure => cur = parent,
-            DefKind::Fn | DefKind::AssocFn => {
-                if !is_uninstantiated_callable(tcx, parent.to_def_id()) {
-                    return Err(format!(
-                        "closures in generic functions (`{path}`) are unsupported"
-                    ));
-                }
-                break;
-            }
+            DefKind::Fn | DefKind::AssocFn => break parent,
             other => {
                 return Err(format!(
                     "closures outside functions (`{path}` in a {other:?}) are unsupported"
                 ));
             }
         }
-    }
+    };
     if tcx.codegen_fn_attrs(def).flags.contains(CodegenFnAttrFlags::TRACK_CALLER) {
         return Err(format!("#[track_caller] closure `{path}` is unsupported"));
+    }
+    Ok((local, enclosing_fn))
+}
+
+pub(crate) fn check_static_closure_def(tcx: TyCtxt<'_>, def: DefId) -> Result<LocalDefId> {
+    let (local, parent) = check_plain_closure_def(tcx, def)?;
+    if !is_uninstantiated_callable(tcx, parent.to_def_id()) {
+        let path = super::generics::canonical_def_path(tcx, def);
+        return Err(format!("closures in generic functions (`{path}`) are unsupported"));
     }
     Ok(local)
 }
@@ -159,7 +164,7 @@ pub(super) fn closure_ty<'tcx>(
     _args: ty::GenericArgsRef<'tcx>,
     visiting: &mut Vec<RecVisit>,
 ) -> Result<ir::Ty> {
-    let local_def = check_static_closure_def(tcx, def)?;
+    let (local_def, parent_fn) = check_plain_closure_def(tcx, def)?;
     if t.has_non_region_param() || t.has_non_region_infer() || t.references_error() {
         return Err(format!("generic or erroneous closure type {t:?} is unsupported"));
     }
@@ -214,7 +219,10 @@ pub(super) fn closure_ty<'tcx>(
                 "a recursive occurrence inside closure upvar {index} of {t:?} is unsupported"
             ));
         }
-        if !field_ty.is_owned_data() && !field_ty.is_ptr_or_ref_struct_field_v2() {
+        if !field_ty.is_owned_data()
+            && !field_ty.is_ptr_or_ref_struct_field_v2()
+            && !field_ty.is_ref_enum_field_v2()
+        {
             return Err(format!(
                 "closure upvar {index} of type {upvar:?} is outside Profile v2 struct fields: \
                  {t:?}"
@@ -241,7 +249,16 @@ pub(super) fn closure_ty<'tcx>(
     let size = usize::try_from(layout.size.bytes())
         .map_err(|_| format!("closure size overflows usize in {t:?}"))?;
     let align_log2 = layout.align.abi.bytes().trailing_zeros();
-    let key = format!("anneal:closure:v1:{}", item_identity(tcx, def));
+    let key = if is_uninstantiated_callable(tcx, parent_fn.to_def_id()) {
+        format!("anneal:closure:v1:{}", item_identity(tcx, def))
+    } else {
+        let gens = tcx.generics_of(def);
+        let parent_args = tcx.mk_args(&args[..gens.parent_count.min(args.len())]);
+        format!(
+            "anneal:closure:v1:rust-path-v1::{}",
+            crate::mir_shared::canonical_def_path_with_args(tcx, def, parent_args)
+        )
+    };
     let all_owned = fields.iter().all(ir::Ty::is_owned_data);
     let sty = if all_owned {
         ir::StructTy::try_new_synthetic(key, size, align_log2, field_offsets, fields)
@@ -250,7 +267,10 @@ pub(super) fn closure_ty<'tcx>(
     }
     .map_err(|reason| format!("{reason}: {t:?}"))?;
     let struct_ty = ir::Ty::Struct(sty);
-    if !struct_ty.is_owned_data() && !struct_ty.is_ptr_or_ref_struct_v2() {
+    if !struct_ty.is_owned_data()
+        && !struct_ty.is_ptr_or_ref_struct_v2()
+        && !struct_ty.is_shared_ref_struct_or_enum()
+    {
         return Err(format!(
             "closure upvars mix unsupported reference, raw-pointer, or heap-handle fields: {t:?}"
         ));
@@ -276,7 +296,7 @@ pub(super) fn closure_ty<'tcx>(
     Ok(struct_ty)
 }
 
-pub(super) fn closure_env_is_readonly(body: &mir::Body<'_>) -> bool {
+pub(crate) fn closure_env_is_readonly(body: &mir::Body<'_>) -> bool {
     if body.tainted_by_errors.is_some()
         || body.coroutine.is_some()
         || body.spread_arg.is_some()
@@ -392,7 +412,7 @@ pub(super) fn closure_env_is_readonly(body: &mir::Body<'_>) -> bool {
     true
 }
 
-pub(super) fn closure_fn_mut_body_is_readonly<'tcx>(
+pub(crate) fn closure_fn_mut_body_is_readonly<'tcx>(
     tcx: TyCtxt<'tcx>,
     local_def: LocalDefId,
 ) -> Result<bool> {
@@ -732,8 +752,8 @@ pub(super) fn closure_aggregate<'tcx>(
 
 /// A call of a static closure's body: the closure definition and the
 /// untupled argument list (environment first).
-pub(super) struct ClosureCall {
-    pub(super) callee: LocalDefId,
+pub(super) struct ClosureCall<'tcx> {
+    pub(super) callee: crate::extract::generics::LocalCallTarget<'tcx>,
     pub(super) args: Vec<ir::Operand>,
 }
 
@@ -987,7 +1007,7 @@ pub(super) fn closure_call<'tcx>(
     generic_args: ty::GenericArgsRef<'tcx>,
     args: &[rustc_span::Spanned<mir::Operand<'tcx>>],
     temps: &mut ClosureTemps<'tcx>,
-) -> Result<Option<ClosureCall>> {
+) -> Result<Option<ClosureCall<'tcx>>> {
     enum EnvAdapter {
         Direct,
         ReborrowMutToShared,
@@ -1001,7 +1021,7 @@ pub(super) fn closure_call<'tcx>(
     let ty::Closure(closure_def, closure_args) = *closure_ty.kind() else {
         return Ok(None);
     };
-    let local = check_static_closure_def(tcx, closure_def)?;
+    let (local, parent_fn) = check_plain_closure_def(tcx, closure_def)?;
     let path = super::generics::canonical_def_path(tcx, closure_def);
     let Some(closure_kind) = closure_args.as_closure().kind_ty().to_opt_closure_kind() else {
         return Err(format!("closure `{path}` has no inferred kind"));
@@ -1158,7 +1178,15 @@ pub(super) fn closure_call<'tcx>(
         temps,
         &mut lowered,
     )?;
-    Ok(Some(ClosureCall { callee: local, args: lowered }))
+    let callee = if is_uninstantiated_callable(tcx, parent_fn.to_def_id()) {
+        crate::extract::generics::LocalCallTarget::Def(local)
+    } else {
+        crate::extract::generics::LocalCallTarget::Instance(ty::Instance {
+            def: ty::InstanceKind::Item(closure_def),
+            args: closure_args,
+        })
+    };
+    Ok(Some(ClosureCall { callee, args: lowered }))
 }
 
 fn untuple_rust_call_args<'tcx>(
@@ -1445,7 +1473,7 @@ pub(super) fn erase<'tcx>(
 /// call's own block after its storage markers there, and otherwise mentioned
 /// only by storage markers, debug info, and the call's `move`. The call is
 /// located by identity, so a terminator that is not in `body` is refused.
-fn check_fresh_tuple_temp<'tcx>(
+pub(crate) fn check_fresh_tuple_temp<'tcx>(
     body: &mir::Body<'tcx>,
     term: &mir::TerminatorKind<'tcx>,
     destination: mir::Place<'tcx>,
@@ -1523,13 +1551,22 @@ fn check_fresh_tuple_temp<'tcx>(
 pub(super) fn closure_body_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
+    instance: Option<ty::Instance<'tcx>>,
     body: &mir::Body<'tcx>,
     typing_env: TypingEnv<'tcx>,
 ) -> Result<ty::FnSig<'tcx>> {
-    check_static_closure_def(tcx, def.to_def_id())?;
+    let (_, parent_fn) = check_plain_closure_def(tcx, def.to_def_id())?;
     let path = super::generics::canonical_def_path(tcx, def);
-    let closure_ty =
-        erase(tcx, typing_env, tcx.type_of(def).instantiate_identity().skip_norm_wip())?;
+    let raw_closure_ty = match instance {
+        None => {
+            if !is_uninstantiated_callable(tcx, parent_fn.to_def_id()) {
+                return Err(format!("closures in generic functions (`{path}`) are unsupported"));
+            }
+            tcx.type_of(def).instantiate_identity().skip_norm_wip()
+        }
+        Some(inst) => ty::Ty::new_closure(tcx, def.to_def_id(), inst.args),
+    };
+    let closure_ty = erase(tcx, typing_env, raw_closure_ty)?;
     let ty::Closure(closure_def, closure_args) = *closure_ty.kind() else {
         return Err(format!("closure `{path}` has non-closure type {closure_ty:?}"));
     };
@@ -1578,7 +1615,7 @@ pub(super) fn closure_body_signature<'tcx>(
 /// If `t` is a plain closure value `C`, `&C`, or `&mut C`, return the inner
 /// closure `DefId`. Any type that embeds a closure inside another wrapper
 /// (tuple, struct, array, `Option`, raw pointer, nested ref) returns `None`.
-pub(super) fn plain_closure_def(t: ty::Ty<'_>) -> Option<DefId> {
+pub(crate) fn plain_closure_def(t: ty::Ty<'_>) -> Option<DefId> {
     match *t.kind() {
         ty::Closure(def, _) => Some(def),
         ty::Ref(_, pointee, _) => match *pointee.kind() {
@@ -1690,8 +1727,9 @@ pub(super) fn check_closure_escapes<'tcx>(
         }
         if (1..=body.arg_count).contains(&index) {
             let is_own_env = index == 1 && own_closure == Some(closure_def);
-            let is_mono_param =
-                instance.is_some() && check_static_closure_def(tcx, closure_def).is_ok();
+            let is_mono_param = instance.is_some()
+                && check_plain_closure_def(tcx, closure_def).is_ok()
+                && !decl.ty.has_non_region_param();
             if !is_own_env && !is_mono_param {
                 return Err(format!(
                     "passing a closure ({:?}) as an argument is unsupported",

@@ -190,7 +190,18 @@ mutual
       valEqListWith (structuralValEqV2 elem) xs ys
     | .struct_ _ fs, .tuple xs, .tuple ys =>
       structuralValEqFieldsV2 fs xs ys
+    | .adtEnum _ vs, .adtVal i1 p1, .adtVal i2 p2 =>
+      if Nat.beq i1 i2 then
+        structuralValEqVariantV2 vs i1 p1 p2
+      else
+        .ok false
     | _, _, _ => .error .unsupported
+
+  noncomputable def structuralValEqVariantV2 :
+      List MirTy → Nat → Val → Val → Except FaultKind Bool
+    | vty :: _, 0, p1, p2 => structuralValEqV2 vty p1 p2
+    | _ :: vs, n + 1, p1, p2 => structuralValEqVariantV2 vs n p1 p2
+    | [], _, _, _ => .error .unsupported
 
   noncomputable def structuralValEqFieldsV2 :
       List MirTy → List Val → List Val → Except FaultKind Bool
@@ -1027,7 +1038,7 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
       [(.ref .shared (.ref .shared t1), .ptr p1),
        (.ref .shared (.ref .shared t2), .ptr p2)] =>
     if !MirTy.beq dstTy .bool || !MirTy.beq ty t1 || !MirTy.beq ty t2 ||
-        !isArrayEqElemSupported ty then
+        !(isArrayEqElemSupported ty || isStructuralArrayEqElemV2 ty) then
       .error .unsupported
     else
       match loadRefPointeeV2 m (.ref .shared ty) p1,
@@ -1044,7 +1055,10 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
           | .error k, _ => .error k
           | _, .error k => .error k
           | .ok v1, .ok v2 =>
-            match arrayValEqV2 ty v1 v2 with
+            let eqRes :=
+              if isArrayEqElemSupported ty then arrayValEqV2 ty v1 v2
+              else structuralValEqV2 ty v1 v2
+            match eqRes with
             | .ok b => .ok (.bool (if isNe then !b else b))
             | .error k => .error k
       | _, _ => .error .undefined
@@ -1429,7 +1443,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .tryBranchOption _ | .fromResidualResult _ _ | .fromResidualOption _
   | .defaultVal _ | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _
   | .unitPartialEq _
-  | .scalarClone _ | .vecNew _
+  | .scalarClone _ | .refClone _ | .vecNew _
   | .vecWithCapacity _ | .vecLen | .vecPush | .vecResize | .vecExtendFromSlice
   | .vecIndex | .vecIndexMut | .vecDeref | .vecDerefMut | .vecReserve
   | .boxFromVec | .boxDeref | .boxDerefMut | .boxClone | .boxNew _

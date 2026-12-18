@@ -411,6 +411,9 @@ pub enum CoreCallOp {
     ScalarClone {
         ty: Ty,
     },
+    RefClone {
+        ty: Ty,
+    },
     PtrAdd {
         mutability: Mutability,
         pointee: Ty,
@@ -1115,7 +1118,8 @@ impl Terminator {
                     | CoreCallOp::RefValPartialEq { ty, .. }
                     | CoreCallOp::OptionPartialEq { opt_ty: ty, .. }
                     | CoreCallOp::DefaultVal { ty }
-                    | CoreCallOp::ScalarClone { ty } => 1 + ty.ast_nodes(),
+                    | CoreCallOp::ScalarClone { ty }
+                    | CoreCallOp::RefClone { ty } => 1 + ty.ast_nodes(),
                     CoreCallOp::OptionIsSome { inner }
                     | CoreCallOp::OptionIsNone { inner }
                     | CoreCallOp::OptionTake { inner }

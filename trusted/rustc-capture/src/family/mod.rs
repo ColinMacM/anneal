@@ -36,7 +36,7 @@ pub use hypotheses::{
 pub use ir::{
     CalleeSlot, CalleeSlotKind, ConstParamKind, ConstParamSlot, EnumLayoutSlot, FamilyArrayLen,
     FamilyBlock, FamilyBody, FamilyCallVia, FamilyConst, FamilyConstVal, FamilyCoreCallOp,
-    FamilyEnumKind,
+    FamilyEnumKind, FamilyFnTraitKind,
     FamilyEnumLayoutVal, FamilyGenArgs, FamilyGenericArg, FamilyOperand, FamilyPlace,
     FamilyPlaceElem, FamilyRvalue, FamilySchema, FamilyStatement, FamilyStructLayoutVal,
     FamilyTerminator, FamilyTy, LayoutSlot, LayoutSlotTarget, StructReprKind, TyParamSlot,

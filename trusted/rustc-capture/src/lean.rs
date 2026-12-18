@@ -1254,6 +1254,9 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         CoreCallOp::ScalarClone { ty } => {
             format!("(Trusted.MirAst.CoreCallOp.scalarClone {})", ty_at(tys, ty, indent))
         }
+        CoreCallOp::RefClone { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.refClone {})", ty_at(tys, ty, indent))
+        }
         CoreCallOp::UnsafeCellNew { inner } => {
             format!("(Trusted.MirAst.CoreCallOp.unsafeCellNew {})", ty_at(tys, inner, indent))
         }

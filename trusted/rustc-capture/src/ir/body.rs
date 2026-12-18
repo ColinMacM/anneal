@@ -2930,8 +2930,11 @@ impl Body {
                                     mutability: *mutability,
                                     pointee: Box::new(Ty::Slice { elem: Box::new(elem.clone()) }),
                                 } => {}
-                        (CoreCallOp::SliceIsEmpty { elem }, [Ty::Ref { pointee, .. }])
-                            if elem.is_sized_no_ref()
+                        (CoreCallOp::SliceIsEmpty { elem }, [Ty::Ref { mutability, pointee }])
+                            if (elem.is_sized_no_ref()
+                                || elem.is_owned_data()
+                                || (elem.is_shared_ref_struct_or_enum()
+                                    && *mutability == Mutability::Shared))
                                 && matches!(&**pointee, Ty::Slice { elem: e } if **e == *elem)
                                 && dst_ty == Ty::Bool => {}
                         (
@@ -3265,7 +3268,8 @@ impl Body {
                                 Ty::Ref { mutability: Mutability::Shared, pointee: pt1 },
                                 Ty::Ref { mutability: Mutability::Shared, pointee: pt2 },
                             ],
-                        ) if ty.is_array_eq_elem_supported()
+                        ) if (ty.is_array_eq_elem_supported()
+                            || ty.is_structural_array_eq_elem())
                             && matches!(
                                 (&**pt1, &**pt2),
                                 (
@@ -3400,6 +3404,14 @@ impl Body {
                         ) if ty.is_array_eq_elem_supported()
                             && **pointee == *ty
                             && dst_ty == *ty => {}
+                        (
+                            CoreCallOp::RefClone { ty },
+                            [Ty::Ref { mutability: Mutability::Shared, pointee }],
+                        ) if matches!(
+                            &**pointee,
+                            Ty::Ref { mutability: Mutability::Shared, pointee: inner }
+                                if **inner == *ty
+                        ) && dst_ty == **pointee => {}
                         (CoreCallOp::UnsafeCellNew { inner }, [arg_ty])
                             if (mode == AliasingMode::TreeBorrowsV3
                                 && *arg_ty == *inner
@@ -4824,6 +4836,7 @@ impl Body {
                         | CoreCallOp::VecWithCapacity { elem: ty }
                         | CoreCallOp::PartialEqNe { ty }
                         | CoreCallOp::ScalarClone { ty }
+                        | CoreCallOp::RefClone { ty }
                         | CoreCallOp::UnsafeCellNew { inner: ty }
                         | CoreCallOp::UnsafeCellGet { inner: ty }
                         | CoreCallOp::UnsafeCellRawGet { inner: ty }

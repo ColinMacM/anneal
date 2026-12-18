@@ -678,7 +678,9 @@ pub(crate) fn is_admitted_core_combinator(tcx: TyCtxt<'_>, def: DefId) -> bool {
         Some(
             "core::result::Result::<T, E>::map"
                 | "core::result::Result::<T, E>::map_err"
+                | "core::option::Option::<T>::map"
                 | "core::option::Option::<T>::is_some_and"
+                | "<core::result::Result<T, F> as core::ops::try_trait::FromResidual<core::result::Result<core::convert::Infallible, E>>>::from_residual"
         )
     )
 }

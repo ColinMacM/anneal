@@ -555,12 +555,22 @@ pub(super) fn terminator<'tcx>(
                 args,
                 closure_temps,
             )? {
-                return Ok(RawTerminator::LocalCall {
-                    callee: call.callee,
-                    args: call.args,
-                    dst: local(destination)?,
-                    target: Some(target_bb.as_u32()),
-                    unwind: unwind_action(*unwind, "call", call_unwind_mode)?,
+                let unwind = unwind_action(*unwind, "call", call_unwind_mode)?;
+                return Ok(match call.callee {
+                    LocalCallTarget::Def(callee) => RawTerminator::LocalCall {
+                        callee,
+                        args: call.args,
+                        dst: local(destination)?,
+                        target: Some(target_bb.as_u32()),
+                        unwind,
+                    },
+                    LocalCallTarget::Instance(inst) => RawTerminator::InstanceCall {
+                        slot: instance_slot(instances, inst),
+                        args: call.args,
+                        dst: local(destination)?,
+                        target: Some(target_bb.as_u32()),
+                        unwind,
+                    },
                 });
             }
             // A `FnOnce::call_once` call on a concrete crate-local `ty::FnDef`

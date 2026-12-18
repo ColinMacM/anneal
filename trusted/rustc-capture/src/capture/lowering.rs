@@ -875,10 +875,19 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 .lock()
                 .map_err(|_| Failure::tool("capture hook mutex poisoned"))?
                 .contains(&key);
-            if self.allow_families
-                && is_root
-                && !extract::is_uninstantiated_callable(tcx, target.to_def_id())
-            {
+            let route_to_family = if tcx.def_kind(target) == DefKind::Closure {
+                self.allow_families
+                    && extract::check_plain_closure_def(tcx, target.to_def_id()).is_ok_and(
+                        |(_, parent_fn)| {
+                            !extract::is_uninstantiated_callable(tcx, parent_fn.to_def_id())
+                        },
+                    )
+            } else {
+                self.allow_families
+                    && is_root
+                    && !extract::is_uninstantiated_callable(tcx, target.to_def_id())
+            };
+            if route_to_family {
                 let family_result = if !observed {
                     Err("compiler did not provide Runtime(PostCleanup) MIR".into())
                 } else if steal.is_stolen() {

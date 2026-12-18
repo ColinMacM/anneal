@@ -164,22 +164,108 @@ fn verify_structural_partial_eq_inner<'tcx>(
             }
             visiting.push(adt.did());
             let body = steal.borrow();
-            let res = verify_structural_partial_eq_mir(
-                tcx,
-                typing_env,
-                norm_ty,
-                adt,
-                adt_args,
-                &ir_ty,
-                &body,
-                visiting,
-            );
+            let res = if matches!(ir_ty, ir::Ty::AdtEnum(_)) {
+                verify_derived_adt_enum_partial_eq(
+                    tcx,
+                    typing_env,
+                    norm_ty,
+                    adt,
+                    adt_args,
+                    impl_did,
+                    &body,
+                    visiting,
+                )
+            } else {
+                verify_structural_partial_eq_mir(
+                    tcx,
+                    typing_env,
+                    norm_ty,
+                    adt,
+                    adt_args,
+                    &ir_ty,
+                    &body,
+                    visiting,
+                )
+            };
             visiting.pop();
             res?;
             Ok(ir_ty)
         }
         _ => Err(format!("unsupported structural PartialEq type `{norm_ty:?}`")),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_derived_adt_enum_partial_eq<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    adt_ty: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    adt_args: ty::GenericArgsRef<'tcx>,
+    impl_did: DefId,
+    body: &mir::Body<'tcx>,
+    visiting: &mut Vec<DefId>,
+) -> Result<()> {
+    let context = format!("structural AdtEnum PartialEq::eq for `{adt_ty:?}`");
+    if !adt.is_enum()
+        || !tcx.impl_of_assoc(impl_did).is_some_and(|i| tcx.is_automatically_derived(i))
+    {
+        return Err(format!("{context}: requires automatically derived PartialEq on enum"));
+    }
+    if body.arg_count != 2
+        || body.tainted_by_errors.is_some()
+        || body.coroutine.is_some()
+        || body.spread_arg.is_some()
+        || body.basic_blocks.iter().any(|bb| bb.is_cleanup)
+    {
+        return Err(format!("{context}: unexpected MIR body shape"));
+    }
+    for variant in adt.variants() {
+        for f in &variant.fields {
+            let fraw = tcx
+                .try_normalize_erasing_regions(typing_env, f.ty(tcx, adt_args))
+                .map_err(|_| format!("{context}: unnormalizable field `{}`", f.name))?;
+            verify_structural_partial_eq_inner(tcx, typing_env, fraw, visiting)?;
+        }
+    }
+    for bb in body.basic_blocks.iter() {
+        if let Some(term) = &bb.terminator {
+            match &term.kind {
+                mir::TerminatorKind::Goto { .. }
+                | mir::TerminatorKind::SwitchInt { .. }
+                | mir::TerminatorKind::Return
+                | mir::TerminatorKind::Unreachable => {}
+                mir::TerminatorKind::Call {
+                    func: mir::Operand::Constant(c),
+                    target: Some(_),
+                    unwind,
+                    ..
+                } if !matches!(unwind, mir::UnwindAction::Cleanup(_)) => {
+                    let ty::FnDef(call_did, _) = *c.const_.ty().kind() else {
+                        return Err(format!("{context}: non-FnDef call in derived PartialEq"));
+                    };
+                    let is_peq_eq = core_def_path(tcx, call_did).as_deref()
+                        == Some("core::cmp::PartialEq::eq")
+                        || tcx
+                            .opt_associated_item(call_did)
+                            .and_then(|item| item.trait_item_def_id())
+                            .and_then(|tid| core_def_path(tcx, tid))
+                            .as_deref()
+                            == Some("core::cmp::PartialEq::eq");
+                    if !is_peq_eq {
+                        return Err(format!(
+                            "{context}: unexpected call `{}` in derived PartialEq",
+                            tcx.def_path_str(call_did)
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!("{context}: unexpected terminator `{other:?}`"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
