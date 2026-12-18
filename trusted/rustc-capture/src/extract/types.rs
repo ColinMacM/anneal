@@ -30,7 +30,7 @@ use super::{
     atomic::{is_core_atomic, raw_ptr_pointee_ty},
     calls::{
         CoreRange, core_def_path, core_or_alloc_def_path, core_range, is_core_manually_drop_adt,
-        is_core_option, is_global_allocator, top_level_non_null_ty,
+        is_core_option, is_core_slice_iter_adt, is_global_allocator, top_level_non_null_ty,
     },
     canonical_def_path,
     generics::{
@@ -247,10 +247,15 @@ fn fn_ptr_ty<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> Result<ir::Ty> {
 /// Whether `adt` is the authenticated sysroot `core::marker::PhantomData`
 /// (`#[lang = "phantom_data"]`), pinned to the sysroot `core` crate via
 /// [`core_def_path`].
-fn is_core_phantom_data_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+pub(crate) fn is_core_phantom_data_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
     adt.is_struct()
         && adt.is_phantom_data()
         && core_def_path(tcx, adt.did()).as_deref() == Some("core::marker::PhantomData")
+}
+
+pub(crate) fn is_core_assert_param_is_eq_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+    adt.is_struct()
+        && core_def_path(tcx, adt.did()).as_deref() == Some("core::cmp::AssertParamIsEq")
 }
 
 /// Lower authenticated sysroot `core::marker::PhantomData<T>` to
@@ -321,7 +326,7 @@ fn phantom_data_ty<'tcx>(
 /// Whether `t` contains a runtime reference or raw pointer value, skipping
 /// inside `ty::FnDef`, `ty::FnPtr`, and `core::marker::PhantomData` arguments
 /// because none of those store any reference or raw pointer in memory.
-fn contains_value_ptr_or_ref<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
+pub(crate) fn contains_value_ptr_or_ref<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
     let mut walk = t.walk();
     while let Some(arg) = walk.next() {
         if let Some(inner) = arg.as_type() {
@@ -329,7 +334,10 @@ fn contains_value_ptr_or_ref<'tcx>(tcx: TyCtxt<'tcx>, t: ty::Ty<'tcx>) -> bool {
                 ty::FnDef(..) | ty::FnPtr(..) => {
                     walk.skip_current_subtree();
                 }
-                ty::Adt(adt, _) if is_core_phantom_data_adt(tcx, *adt) => {
+                ty::Adt(adt, _)
+                    if is_core_phantom_data_adt(tcx, *adt)
+                        || is_core_assert_param_is_eq_adt(tcx, *adt) =>
+                {
                     walk.skip_current_subtree();
                 }
                 ty::Ref(..) | ty::RawPtr(..) => return true,
@@ -1052,6 +1060,13 @@ pub(super) fn ty_in<'tcx>(
         {
             manually_drop_ty(tcx, t, adt, args, visiting)
         }
+        ty::Adt(adt, args)
+            if args.len() == 2
+                && args[0].as_region().is_some()
+                && is_core_slice_iter_adt(tcx, adt) =>
+        {
+            slice_iter_ty(tcx, t, adt, args, visiting)
+        }
         // `core::marker::PhantomData<T>` (`#[lang = "phantom_data"]`) lowers to
         // `MirTy.unit` after verifying concreteness, `Freeze`, `Unpin`, and a
         // 1-aligned ZST layout. Enclosing ADTs check `is_freeze`, `is_unpin`,
@@ -1059,6 +1074,47 @@ pub(super) fn ty_in<'tcx>(
         // fields.
         ty::Adt(adt, args) if args.len() == 1 && is_core_phantom_data_adt(tcx, adt) => {
             phantom_data_ty(tcx, t, adt, args)
+        }
+        ty::Adt(adt, args) if args.len() == 1 && is_core_assert_param_is_eq_adt(tcx, adt) => {
+            if adt.has_dtor(tcx) || adt.non_enum_variant().fields.len() != 1 {
+                return Err(format!("unexpected AssertParamIsEq definition shape: {t:?}"));
+            }
+            let typing_env = TypingEnv::fully_monomorphized();
+            let norm = tcx
+                .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(t))
+                .map_err(|_| format!("unnormalizable AssertParamIsEq type: {t:?}"))?;
+            if norm.has_non_region_param()
+                || norm.has_aliases()
+                || norm.has_non_region_infer()
+                || norm.has_placeholders()
+                || norm.has_escaping_bound_vars()
+                || norm.references_error()
+            {
+                return Err(format!("non-concrete AssertParamIsEq type is unsupported: {t:?}"));
+            }
+            if norm.has_unsafe_fields() || !norm.is_freeze(tcx, typing_env) {
+                return Err(format!(
+                    "interior-mutable or unsafe-field AssertParamIsEq is unsupported: {t:?}"
+                ));
+            }
+            if !norm.is_unpin(tcx, typing_env) {
+                return Err(format!("!Unpin AssertParamIsEq is unsupported: {t:?}"));
+            }
+            let layout = tcx
+                .layout_of(typing_env.as_query_input(norm))
+                .map_err(|err| format!("failed to compute AssertParamIsEq layout for {t:?}: {err}"))?;
+            if layout.is_unsized()
+                || layout.is_uninhabited()
+                || layout.size.bytes() != 0
+                || layout.align.abi.bytes() != 1
+            {
+                return Err(format!(
+                    "AssertParamIsEq layout (size {}, align {}) disagrees with 1-aligned ZST: {t:?}",
+                    layout.size.bytes(),
+                    layout.align.abi.bytes(),
+                ));
+            }
+            Ok(ir::Ty::Unit)
         }
         // A static closure is the struct of its upvars
         // ([`super::closures::closure_ty`]).
@@ -2752,6 +2808,92 @@ fn manually_drop_ty<'tcx>(
         align_log2,
         vec![0],
         vec![inner_ty],
+    )
+    .map_err(|reason| format!("{reason}: {t:?}"))?;
+    Ok(ir::Ty::Struct(sty))
+}
+
+fn slice_iter_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+    adt: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    visiting: &mut Vec<RecVisit>,
+) -> Result<ir::Ty> {
+    let typing_env = TypingEnv::fully_monomorphized();
+    if adt.has_dtor(tcx) || t.needs_drop(tcx, typing_env) {
+        return Err(format!("slice::Iter with drop glue is unsupported: {t:?}"));
+    }
+    if t.has_unsafe_fields() || !t.is_freeze(tcx, typing_env) || !t.is_unpin(tcx, typing_env) {
+        return Err(format!(
+            "interior-mutable, !Unpin, or unsafe-field slice::Iter is unsupported: {t:?}"
+        ));
+    }
+    let layout = tcx
+        .layout_of(typing_env.as_query_input(t))
+        .map_err(|err| format!("failed to compute slice::Iter layout for {t:?}: {err}"))?;
+    if layout.is_uninhabited()
+        || layout.is_unsized()
+        || layout.size.bytes() != 16
+        || layout.align.abi.bytes() != 8
+    {
+        return Err(format!(
+            "slice::Iter layout (size {}, align {}, unsized {}, uninhabited {}) disagrees with \
+             modeled 16-byte 8-aligned iterator: {t:?}",
+            layout.size.bytes(),
+            layout.align.abi.bytes(),
+            layout.is_unsized(),
+            layout.is_uninhabited(),
+        ));
+    }
+    let elem_raw = args
+        .get(1)
+        .and_then(|arg| arg.as_type())
+        .ok_or_else(|| format!("missing slice::Iter element type argument: {t:?}"))?;
+    let elem_raw = tcx
+        .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(elem_raw))
+        .map_err(|_| format!("unnormalizable slice::Iter element type in {t:?}"))?;
+    let elem_layout = tcx
+        .layout_of(typing_env.as_query_input(elem_raw))
+        .map_err(|err| format!("failed to compute layout for {elem_raw:?}: {err}"))?;
+    if elem_layout.is_unsized() {
+        return Err(format!("unsized slice::Iter element type: {t:?}"));
+    }
+    let elem_ty = ty_in(tcx, elem_raw, visiting)?;
+    if !elem_ty.rec_ty_wf(None) {
+        return Err(format!(
+            "a recursive occurrence inside slice::Iter {t:?} is unsupported"
+        ));
+    }
+    if !(elem_ty.is_sized_no_ref()
+        || elem_ty.is_owned_data()
+        || elem_ty.is_shared_ref_struct_or_enum())
+    {
+        return Err(format!(
+            "unsupported slice::Iter element type {elem_ty:?} in {t:?}"
+        ));
+    }
+    let (elem_size, elem_align_log2) = elem_ty
+        .v2_layout()
+        .ok_or_else(|| format!("slice::Iter element type in {t:?} lacks layout"))?;
+    if elem_layout.size.bytes() != elem_size as u64
+        || elem_layout.align.abi.bytes().trailing_zeros() != elem_align_log2
+    {
+        return Err(format!(
+            "slice::Iter element model layout disagrees with rustc in {t:?}"
+        ));
+    }
+    let slice_ref_ty = ir::Ty::Ref {
+        mutability: ir::Mutability::Shared,
+        pointee: Box::new(ir::Ty::Slice { elem: Box::new(elem_ty) }),
+    };
+    let key = std_adt_key(tcx.erase_and_anonymize_regions(t));
+    let sty = ir::StructTy::try_new_synthetic_ptr_or_ref(
+        key,
+        16,
+        3,
+        vec![0],
+        vec![slice_ref_ty],
     )
     .map_err(|reason| format!("{reason}: {t:?}"))?;
     Ok(ir::Ty::Struct(sty))

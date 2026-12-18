@@ -664,6 +664,28 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
               | .error k => .error k
               | .ok p' => .ok (.optionVal (some (.ptr p')))
     | _ => .error .unsupported
+  | .sliceIterNew elem,
+      [(.ref .shared (.slice inElem), .slicePtr p len)] =>
+    if !(isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem ||
+          isSharedRefStructOrEnumTy elem) ||
+        !MirTy.beq elem inElem ||
+        !isSliceIterStructV2 dstTy elem then
+      .error .unsupported
+    else
+      match refValidInMem m .shared (.slice elem) (.slicePtr p len) with
+      | .error k => .error k
+      | .ok () => .ok (.tuple [.slicePtr p len])
+  | .sliceIterNew elem,
+      [(inIterTy, .tuple [.slicePtr p len])] =>
+    if !(isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem ||
+          isSharedRefStructOrEnumTy elem) ||
+        !MirTy.beq inIterTy dstTy ||
+        !isSliceIterStructV2 dstTy elem then
+      .error .unsupported
+    else
+      match refValidInMem m .shared (.slice elem) (.slicePtr p len) with
+      | .error k => .error k
+      | .ok () => .ok (.tuple [.slicePtr p len])
   | .ptrAdd reqMut pointee,
       [(.rawPtr argMut argPt, .ptr p), (.int .isize false, .scalar countSv)] =>
     if !Mutability.beq reqMut argMut || !MirTy.beq pointee argPt ||
@@ -1277,7 +1299,8 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .sliceLen | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _
   | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
-  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceGet _ | .ptrAdd _ _
+  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceGet _
+  | .sliceIterNew _ | .ptrAdd _ _
   | .ptrOffset _ _ | .ptrSub _ _ | .ptrWrappingOffset _ _ | .ptrWrappingAdd _ _
   | .ptrWrappingSub _ _ | .ptrByteOffset _ _ | .ptrByteAdd _ _
   | .ptrByteSub _ _ | .ptrWrappingByteOffset _ _ | .ptrWrappingByteAdd _ _
@@ -1306,6 +1329,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
     match execCoreCallOp m op args dstTy with
     | .ok v => .ok v m
     | .error k => .fault k
+  | .sliceIterNext _
   | .sliceIndexRange _ _ | .sliceIndexRangeFrom _ _ | .sliceIsEmpty _
   | .sliceSplitAt _ _ | .numIsMultipleOf _ _ | .numNextMultipleOf _ _
   | .numDivCeil _ _ | .numCheckedAdd _ _ | .numCheckedMul _ _

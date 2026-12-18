@@ -758,6 +758,17 @@ pub(crate) fn is_core_manually_drop_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) ->
     !def.is_local() && Some(def.krate) == sysroot_core_crate(tcx) && adt.is_manually_drop()
 }
 
+/// Return `true` when `adt` is sysroot `core::slice::iter::Iter`
+/// (`#[rustc_diagnostic_item = "SliceIter"]`), pinned to the authenticated
+/// sysroot `core` crate via [`core_def_path`].
+pub(crate) fn is_core_slice_iter_adt(tcx: TyCtxt<'_>, adt: ty::AdtDef<'_>) -> bool {
+    adt.is_struct()
+        && matches!(
+            core_def_path(tcx, adt.did()).as_deref(),
+            Some("core::slice::iter::Iter" | "core::slice::Iter")
+        )
+}
+
 /// Refuse a `Cast` whose target type is `NonNull`, which would build a
 /// `NonNull` other than through the calls `non_null_core_call_op` admits:
 /// a `transmute` (which [`cast_kind`] refuses anyway) or an unsizing

@@ -780,7 +780,7 @@ fn run(mut args: Args) -> Result<serde_json::Value, Failure> {
     shard_config.validate().map_err(Failure::tool)?;
     let verify_shard_plan =
         resolve_verify_shard_plan(args.verify_shard_plan.take(), &mut resolver)?;
-    let capture::CaptureArtifacts { mut manifest, ffi_exports } =
+    let capture::CaptureArtifacts { mut manifest, ffi_exports, families_lean } =
         capture::run(&args, &declared_env, &declared_externs, &sysroot, &verified)?;
     let prepared_shards =
         shard::maybe_shard_manifest(&mut manifest, shard_config).map_err(Failure::tool)?;
@@ -804,11 +804,18 @@ fn run(mut args: Args) -> Result<serde_json::Value, Failure> {
         None => None,
     };
     let ffi_export_count = ffi_exports.as_ref().map_or(0, |m| m.exports.len());
+    let family_count = manifest.selected_families.len();
     let (destination, shard_count) = match prepared_shards {
         None => {
             let lean = lean::render(&manifest.program);
             let destination = publication
-                .publish_with_options(&json, lean.as_bytes(), None, ffi_exports_bytes.as_deref())
+                .publish_with_options(
+                    &json,
+                    lean.as_bytes(),
+                    None,
+                    ffi_exports_bytes.as_deref(),
+                    families_lean.as_deref().map(str::as_bytes),
+                )
                 .map_err(Failure::io)?;
             (destination, 0usize)
         }
@@ -822,6 +829,7 @@ fn run(mut args: Args) -> Result<serde_json::Value, Failure> {
                         shard_sources: &prepared.shard_sources,
                     }),
                     ffi_exports_bytes.as_deref(),
+                    families_lean.as_deref().map(str::as_bytes),
                 )
                 .map_err(Failure::io)?;
             (destination, prepared.manifest.total_shards)
@@ -835,6 +843,14 @@ fn run(mut args: Args) -> Result<serde_json::Value, Failure> {
         "census_count": manifest.census.len(),
         "source_count": manifest.source_files.len(),
     });
+    if families_lean.is_some() {
+        let obj = response.as_object_mut().expect("object literal");
+        obj.insert(
+            "families_lean".to_owned(),
+            serde_json::json!(destination.join("Families.lean")),
+        );
+        obj.insert("family_count".to_owned(), serde_json::json!(family_count));
+    }
     if ffi_export_count > 0 {
         let obj = response.as_object_mut().expect("object literal");
         obj.insert(

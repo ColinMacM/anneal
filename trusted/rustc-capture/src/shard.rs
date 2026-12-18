@@ -1143,6 +1143,7 @@ mod tests {
             source_files: Vec::new(),
             census: Vec::new(),
             selected,
+            selected_families: Vec::new(),
             unsupported: Vec::new(),
             program: ir::Program::try_new(
                 Scope::Crate { excluded_traits: BTreeSet::new() },

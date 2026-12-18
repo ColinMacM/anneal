@@ -43,9 +43,10 @@ use super::{
         FamilySkelTerm, FamilySkelUnOp, FamilySkelVal,
     },
     ir::{
-        ConstParamKind, FamilyArrayLen, FamilyBlock, FamilyBody, FamilyConst, FamilyConstVal,
-        FamilyCoreCallOp, FamilyGenArgs, FamilyOperand, FamilyPlace, FamilyPlaceElem, FamilyRvalue,
-        FamilyStatement, FamilyStructLayoutVal, FamilyTerminator, FamilyTy, StructReprKind,
+        CalleeSlotKind, ConstParamKind, FamilyArrayLen, FamilyBlock, FamilyBody, FamilyConst,
+        FamilyConstVal, FamilyCoreCallOp, FamilyEnumLayoutVal, FamilyGenArgs, FamilyGenericArg,
+        FamilyOperand, FamilyPlace, FamilyPlaceElem, FamilyRvalue, FamilyStatement,
+        FamilyStructLayoutVal, FamilyTerminator, FamilyTy, StructReprKind,
     },
 };
 use crate::ir::{
@@ -363,6 +364,7 @@ pub fn try_emit_lean_family(out: &mut String, slug: &str, body: &FamilyBody) -> 
     conjuncts.push(format!("a.tys.length = {}", body.schema.tys.len()));
     conjuncts.push(format!("a.consts.length = {}", body.schema.consts.len()));
     conjuncts.push(format!("a.layouts.length = {}", body.schema.layouts.len()));
+    conjuncts.push(format!("a.enumLayouts.length = {}", body.schema.enum_layouts.len()));
     conjuncts.push(format!("a.callees.length = {}", body.schema.callees.len()));
 
     for hyp in &body.hypotheses.builtins {
@@ -535,15 +537,61 @@ pub fn try_emit_lean_family(out: &mut String, slug: &str, body: &FamilyBody) -> 
         conjuncts.push(format!("Anneal.Generics.ConstSkel.ConstOk {} {prog_expr} []", ca.fuel));
     }
 
+    for elayout in &body.schema.enum_layouts {
+        let elayout_expr = render_enum_layout_slot(elayout.slot);
+        let enum_ty_expr = format!(
+            "(Trusted.MirAst.MirTy.adtEnum {elayout_expr} {})",
+            try_balanced_list(&elayout.variants, render_family_ty)?
+        );
+        conjuncts
+            .push(format!("(Trusted.MirSemantics.layoutOfArrayV2 {enum_ty_expr}).isSome = true"));
+    }
     for callee in &body.schema.callees {
         let id_expr = format!("(a.callees[{}]?.getD (0 : Trusted.MirAst.DefId))", callee.slot);
-        let escaped = escape_lean_string(&callee.expected_identity);
-        conjuncts.push(format!(
-            "(∃ calleeBody : Trusted.MirAst.Body, \
-              Trusted.MirSemantics.getElem? p.bodies {id_expr} = some calleeBody ∧ \
-              calleeBody.identity = {escaped} ∧ \
-              Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true)"
-        ));
+        match &callee.kind {
+            CalleeSlotKind::Closed { expected_identity } => {
+                let escaped = escape_lean_string(expected_identity);
+                conjuncts.push(format!(
+                    "(∃ calleeBody : Trusted.MirAst.Body, \
+                      Trusted.MirSemantics.getElem? p.bodies {id_expr} = some calleeBody ∧ \
+                      calleeBody.identity = {escaped} ∧ \
+                      Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true)"
+                ));
+            }
+            CalleeSlotKind::OpenFamily { callee_slug, callee_args } => {
+                let safe_callee_slug = lean_ident(callee_slug);
+                let mut callee_tys = Vec::new();
+                let mut callee_consts = Vec::new();
+                for arg in callee_args {
+                    match arg {
+                        FamilyGenericArg::LifetimeErased => {}
+                        FamilyGenericArg::Type(fty) => {
+                            callee_tys.push(render_family_ty(fty)?);
+                        }
+                        FamilyGenericArg::LocalZeroVariantEnum { .. } => {
+                            callee_tys.push(render_ir_ty(&Ty::Never)?);
+                        }
+                        FamilyGenericArg::CoreEnum { .. } => {
+                            return Err("CoreEnum generic arg in open callee is unsupported".into());
+                        }
+                        FamilyGenericArg::Const(fconst, kind) => {
+                            callee_consts.push(render_family_const_int(fconst, *kind)?);
+                        }
+                    }
+                }
+                let tys_expr = balanced_list(&callee_tys, Clone::clone);
+                let consts_expr = balanced_list(&callee_consts, Clone::clone);
+                conjuncts.push(format!(
+                    "(∃ calleeArgs : Anneal.Generics.GenArgs, \
+                      calleeArgs.tys = {tys_expr} ∧ \
+                      calleeArgs.consts = {consts_expr} ∧ \
+                      hyp_{safe_callee_slug} p calleeArgs ∧ \
+                      Trusted.MirSemantics.getElem? p.bodies {id_expr} = \
+                        some (bodyOf_{safe_callee_slug} calleeArgs) ∧ \
+                      Trusted.MirSemantics.bodyCallAdmittedV2 (bodyOf_{safe_callee_slug} calleeArgs) = true)"
+                ));
+            }
+        }
     }
 
     let _ = writeln!(
@@ -585,6 +633,7 @@ pub fn try_emit_lean_gen_args(
         FamilyConstVal::Unsigned(u) => format!("{u}"),
     });
     let layouts_str = balanced_list(&args.layouts, render_struct_layout_val);
+    let enum_layouts_str = balanced_list(&args.enum_layouts, render_enum_layout_val);
     let callees_str = balanced_list(&args.callees, usize::to_string);
     let escaped_name = escape_lean_string(&args.inst_name);
     let _ = writeln!(
@@ -593,6 +642,7 @@ pub fn try_emit_lean_gen_args(
            tys := {tys_str},\n\
            consts := {consts_str},\n\
            layouts := {layouts_str},\n\
+           enumLayouts := {enum_layouts_str},\n\
            callees := {callees_str},\n\
            instName := {escaped_name}\n\
          }}\n"
@@ -707,7 +757,157 @@ fn render_family_ty(ty: &FamilyTy) -> Result<String, String> {
             render_layout_slot(*layout_slot),
             try_balanced_list(fields, render_family_ty)?
         ),
+        FamilyTy::AdtEnum { enum_layout_slot, variants } => format!(
+            "(Trusted.MirAst.MirTy.adtEnum {} {})",
+            render_enum_layout_slot(*enum_layout_slot),
+            try_balanced_list(variants, render_family_ty)?
+        ),
     })
+}
+
+fn render_enum_layout_slot(slot: usize) -> String {
+    format!(
+        "(a.enumLayouts[{slot}]?.getD ({{ id := 0, size := 0, alignLog2 := 0, \
+         discrWidth := Trusted.MirAst.IntWidth.i8, discrSigned := false, discriminants := [], \
+         tagOffset := 0, tagWidth := Trusted.MirAst.IntWidth.i8, tagSigned := false, \
+         tagValidStart := 0, tagValidEnd := 0, \
+         encoding := Trusted.MirAst.AdtTagEncoding.empty }} : Trusted.MirAst.AdtEnumLayout))"
+    )
+}
+
+fn render_enum_layout_val(val: &FamilyEnumLayoutVal) -> String {
+    let l = &val.layout;
+    let encoding = match l.encoding() {
+        crate::ir::AdtTagEncoding::Empty => "Trusted.MirAst.AdtTagEncoding.empty".to_owned(),
+        crate::ir::AdtTagEncoding::Single => "Trusted.MirAst.AdtTagEncoding.single".to_owned(),
+        crate::ir::AdtTagEncoding::Direct => "Trusted.MirAst.AdtTagEncoding.direct".to_owned(),
+        crate::ir::AdtTagEncoding::Niche { untagged, first, last, start } => {
+            format!("(Trusted.MirAst.AdtTagEncoding.niche {untagged} {first} {last} {start})")
+        }
+    };
+    let (valid_start, valid_end) = l.tag_valid_range();
+    let discrs = balanced_list(l.discriminants(), u128::to_string);
+    format!(
+        "{{ id := {}, size := {}, alignLog2 := {}, \
+         discrWidth := Trusted.MirAst.IntWidth.{}, discrSigned := {}, \
+         discriminants := {discrs}, tagOffset := {}, \
+         tagWidth := Trusted.MirAst.IntWidth.{}, tagSigned := {}, \
+         tagValidStart := {valid_start}, tagValidEnd := {valid_end}, \
+         encoding := {encoding} }}",
+        l.id(),
+        l.size(),
+        l.align_log2(),
+        l.discr().width.lean_name(),
+        l.discr().signed,
+        l.tag_offset(),
+        l.tag().width.lean_name(),
+        l.tag().signed,
+    )
+}
+
+fn render_family_const_int(val: &FamilyConst, kind: ConstParamKind) -> Result<String, String> {
+    match val {
+        FamilyConst::ConstParam { slot, .. } => Ok(format!("(a.consts[{slot}]?.getD (0 : Int))")),
+        FamilyConst::Concrete(ConstLit::Scalar { bits }) => match kind {
+            ConstParamKind::Bool => Ok(if *bits == 0 { "0".to_owned() } else { "1".to_owned() }),
+            ConstParamKind::Char => Ok(bits.to_string()),
+            ConstParamKind::Int(ity) if ity.signed => {
+                let width = ity.width.bits();
+                let signed = if width == 128 {
+                    *bits as i128
+                } else {
+                    let shift = 128 - width;
+                    ((*bits << shift) as i128) >> shift
+                };
+                if signed < 0 {
+                    Ok(format!("({signed} : Int)"))
+                } else {
+                    Ok(signed.to_string())
+                }
+            }
+            ConstParamKind::Int(_) => Ok(bits.to_string()),
+        },
+        FamilyConst::Concrete(other) => Err(format!(
+            "non-scalar concrete const `{other:?}` in open callee generic args"
+        )),
+    }
+}
+
+pub fn topo_sort_families(families: &[(String, FamilyBody)]) -> Result<Vec<usize>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut slug_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, (slug, _)) in families.iter().enumerate() {
+        let safe = lean_ident(slug);
+        if slug_to_idx.insert(safe.clone(), idx).is_some() {
+            return Err(format!("duplicate family slug `{safe}` in Families.lean emission"));
+        }
+    }
+
+    let n = families.len();
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for (caller_idx, (caller_slug, body)) in families.iter().enumerate() {
+        for callee in &body.schema.callees {
+            if let CalleeSlotKind::OpenFamily { callee_slug, .. } = &callee.kind {
+                let safe_callee = lean_ident(callee_slug);
+                let Some(&callee_idx) = slug_to_idx.get(&safe_callee) else {
+                    return Err(format!(
+                        "family `{caller_slug}` references open callee family `{safe_callee}` \
+                         which is absent from Families.lean"
+                    ));
+                };
+                if callee_idx == caller_idx {
+                    return Err(format!(
+                        "recursive generic family `{caller_slug}` is unsupported in \
+                         Families.lean topological ordering"
+                    ));
+                }
+                if dependents[callee_idx].insert(caller_idx) {
+                    indegree[caller_idx] += 1;
+                }
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_first() {
+        order.push(u);
+        for &v in &dependents[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+
+    if order.len() != n {
+        let cycle_slugs: Vec<&str> = (0..n)
+            .filter(|&i| indegree[i] > 0)
+            .map(|i| families[i].0.as_str())
+            .collect();
+        return Err(format!(
+            "cyclic open-callee dependency among generic families: {}",
+            cycle_slugs.join(", ")
+        ));
+    }
+    Ok(order)
+}
+
+pub fn try_emit_lean_families_ordered(
+    out: &mut String,
+    namespace: &str,
+    families: &[(String, FamilyBody)],
+) -> Result<(), String> {
+    let order = topo_sort_families(families)?;
+    emit_lean_prelude(out, namespace)?;
+    for idx in order {
+        let (slug, body) = &families[idx];
+        try_emit_lean_family(out, slug, body)?;
+    }
+    emit_lean_epilogue(out, namespace)?;
+    Ok(())
 }
 
 fn render_array_len(len: FamilyArrayLen) -> String {
@@ -1051,6 +1251,11 @@ fn render_rvalue(rv: &FamilyRvalue) -> Result<String, String> {
             render_family_ty(ty)?,
             try_balanced_list(fields, render_operand)?
         ),
+        FamilyRvalue::AggregateAdtEnum { ty, variant_idx, fields } => format!(
+            "(Trusted.MirAst.Rvalue.aggregateAdtEnum {} {variant_idx} {})",
+            render_family_ty(ty)?,
+            try_balanced_list(fields, render_operand)?
+        ),
         FamilyRvalue::Repeat { operand, elem_ty, count } => format!(
             "(Trusted.MirAst.Rvalue.repeat_ {} {} {})",
             render_operand(operand)?,
@@ -1152,6 +1357,73 @@ fn render_core_call_op(op: &FamilyCoreCallOp) -> Result<String, String> {
             mutability_name(*mutability)?,
             render_family_ty(elem)?
         ),
+        FamilyCoreCallOp::FloatAbs { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatAbs Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::FloatToBits { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatToBits Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::FloatFromBits { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatFromBits Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::FloatMin { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatMin Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::FloatMax { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatMax Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::FloatClamp { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatClamp Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::FloatNextDown { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatNextDown Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::FloatNextUp { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatNextUp Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::FloatCopysign { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatCopysign Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        FamilyCoreCallOp::ResultIsOk { ok_ty, err_ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.resultIsOk {} {})",
+            render_family_ty(ok_ty)?,
+            render_family_ty(err_ty)?
+        ),
+        FamilyCoreCallOp::ResultIsErr { ok_ty, err_ty } => format!(
+            "(Trusted.MirAst.CoreCallOp.resultIsErr {} {})",
+            render_family_ty(ok_ty)?,
+            render_family_ty(err_ty)?
+        ),
+        FamilyCoreCallOp::TryBranchResult { ok, err } => format!(
+            "(Trusted.MirAst.CoreCallOp.tryBranchResult {} {})",
+            render_family_ty(ok)?,
+            render_family_ty(err)?
+        ),
+        FamilyCoreCallOp::FromResidualResult { ok, err } => format!(
+            "(Trusted.MirAst.CoreCallOp.fromResidualResult {} {})",
+            render_family_ty(ok)?,
+            render_family_ty(err)?
+        ),
+        FamilyCoreCallOp::UnitPartialEq { is_ne } => {
+            format!("(Trusted.MirAst.CoreCallOp.unitPartialEq {is_ne})")
+        }
+        FamilyCoreCallOp::ArrayEq { elem, len } => format!(
+            "(Trusted.MirAst.CoreCallOp.arrayEq {} {})",
+            render_family_ty(elem)?,
+            render_array_len(*len)
+        ),
+        FamilyCoreCallOp::ScalarClone { ty } => {
+            format!("(Trusted.MirAst.CoreCallOp.scalarClone {})", render_family_ty(ty)?)
+        }
     })
 }
 
@@ -1801,6 +2073,7 @@ mod tests {
                 tys: Vec::new(),
                 consts: Vec::new(),
                 layouts: Vec::new(),
+                enum_layouts: Vec::new(),
                 callees: Vec::new(),
                 dropped_tys: Vec::new(),
                 size_of_tys: Vec::new(),
@@ -1853,6 +2126,7 @@ mod tests {
                 tys: vec![TyParamSlot { slot: 0, rust_index: 0, name: "T".to_owned() }],
                 consts: Vec::new(),
                 layouts: Vec::new(),
+                enum_layouts: Vec::new(),
                 callees: Vec::new(),
                 dropped_tys: Vec::new(),
                 size_of_tys: Vec::new(),
@@ -1931,6 +2205,7 @@ mod tests {
             ],
             consts: Vec::new(),
             layouts: Vec::new(),
+            enum_layouts: Vec::new(),
             callees: Vec::new(),
             inst_name: "rust-path-v1::sample::<u32>".to_owned(),
         };
@@ -2012,6 +2287,7 @@ mod tests {
                 tys: vec![TyParamSlot { slot: 0, rust_index: 0, name: "T".to_owned() }],
                 consts: Vec::new(),
                 layouts: Vec::new(),
+                enum_layouts: Vec::new(),
                 callees: Vec::new(),
                 dropped_tys: Vec::new(),
                 size_of_tys: vec![FamilyTy::Param(0)],

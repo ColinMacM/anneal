@@ -204,7 +204,7 @@ impl ExclusionIndex {
     /// constants, `ReifyFnPointer`/`ClosureFnPointer`/`Unsize` coercions,
     /// `required_consts`, promoted bodies, local/constant types, and global
     /// allocations).
-    pub(in crate::capture) fn check_body_disjoint<'tcx>(
+    pub(crate) fn check_body_disjoint<'tcx>(
         &self,
         tcx: TyCtxt<'tcx>,
         typing_env: TypingEnv<'tcx>,

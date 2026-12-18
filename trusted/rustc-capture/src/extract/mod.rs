@@ -19,9 +19,9 @@ mod closures;
 mod drops;
 mod generics;
 mod places;
-mod rvalues;
+pub(crate) mod rvalues;
 mod tb_meta;
-mod types;
+pub(crate) mod types;
 
 #[cfg(test)]
 mod tests;

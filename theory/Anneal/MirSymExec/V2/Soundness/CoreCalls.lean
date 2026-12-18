@@ -55,6 +55,8 @@ open Anneal.LoopInvV2 Anneal.SccSharding
   | .sliceGetUncheckedRange => false
   | .sliceGetUncheckedIndex => false
   | .sliceGet _ => false
+  | .sliceIterNew _ => false
+  | .sliceIterNext _ => false
   | .sliceIndexRange _ _ => false
   | .sliceIndexRangeFrom _ _ => false
   | .sliceIsEmpty _ => false
@@ -675,7 +677,8 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
               rw [hBl]
               rfl
   | sliceGetUncheckedRangeTo | sliceGetUncheckedRangeFrom
-  | sliceGetUncheckedRange | sliceGetUncheckedIndex | sliceGet _ | sliceIndexRange _ _
+  | sliceGetUncheckedRange | sliceGetUncheckedIndex | sliceGet _
+  | sliceIterNew _ | sliceIterNext _ | sliceIndexRange _ _
   | sliceIndexRangeFrom _ _ | sliceIsEmpty _ | sliceSplitAt _ _
   | numIsMultipleOf _ _ | numNextMultipleOf _ _ | numDivCeil _ _
   | numCheckedAdd _ _ | numCheckedMul _ _ | numCheckedSub _ _

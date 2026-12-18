@@ -2350,22 +2350,41 @@ noncomputable def sharedRefValValidInMem (m : MemoryState) :
     match layoutOfTyV2 elem with
     | none => .error .unsupported
     | some lay =>
-      match sliceRefRawCheck m false lay.size lay.alignLog2 p len with
-      | .error k => .error k
-      | .ok optAlloc =>
-        if Nat.beq len.toNat 0 || Nat.beq lay.size 0 then .ok ()
-        else
-          match optAlloc with
-          | none => .error .undefined
-          | some a =>
-            if isSharedRefStructOrEnumTy elem then
-              match decodeElemsV2 elem a.bytes lay.size
-                  p.offsetBytes.toNat len.toNat with
-              | .error k => .error k
-              | .ok vs => checkAllValsWith (sharedRefValValidInMem m fuel elem) vs
-            else
-              validateSliceElemsV2 elem a.bytes lay.size
-                p.offsetBytes.toNat len.toNat
+      if Nat.blt 0 len.toNat && !isInhabitedV2Ty elem then
+        .error .undefined
+      else
+        match sliceRefRawCheck m false lay.size lay.alignLog2 p len with
+        | .error k => .error k
+        | .ok optAlloc =>
+          if Nat.beq len.toNat 0 || Nat.beq lay.size 0 then .ok ()
+          else
+            match optAlloc with
+            | none => .error .undefined
+            | some a =>
+              if isSharedRefStructOrEnumTy elem then
+                match decodeElemsV2 elem a.bytes lay.size
+                    p.offsetBytes.toNat len.toNat with
+                | .error k => .error k
+                | .ok vs => checkAllValsWith (sharedRefValValidInMem m fuel elem) vs
+              else
+                match validateSliceElemsV2 elem a.bytes lay.size
+                    p.offsetBytes.toNat len.toNat with
+                | .error k => .error k
+                | .ok () =>
+                  if !tyHasHeapHandleV2 elem then
+                    .ok ()
+                  else
+                    match decodeElemsV2 elem a.bytes lay.size
+                        p.offsetBytes.toNat len.toNat with
+                    | .error k => .error k
+                    | .ok vs =>
+                      match recAllValsV2
+                          (fun vis v =>
+                            recOwnedValidAtV2 m false
+                              (m.allocations.length + 2) vis elem v)
+                          [a.allocId] vs with
+                      | .ok _ => .ok ()
+                      | .error k => .error k
   | fuel + 1, .struct_ _ fs, .tuple vs =>
     checkAllFieldsWith (sharedRefValValidInMem m fuel) fs vs
   | fuel + 1, .adtEnum _ vs, .adtVal i pv =>
@@ -2375,6 +2394,34 @@ noncomputable def sharedRefValValidInMem (m : MemoryState) :
   | fuel + 1, .array elem _, .array vs =>
     checkAllValsWith (sharedRefValValidInMem m fuel elem) vs
   | _ + 1, _, _ => .ok ()
+
+/-- Validate a thin `.shared` or `.mut` reference `p` to an
+`isSharedRefStructOrEnumTy` pointee `pt` against memory `m`: checks
+allocation liveness, bounds, alignment, mutability (requiring `a.mutability = .mut`
+when `reqMut = .mut` and `lay.size > 0`), decodes `pt`, and validates all
+inner `.shared` references via `sharedRefValValidInMem`. -/
+noncomputable def sharedRefPtrValidInMem (m : MemoryState)
+    (reqMut : Mutability) (pt : MirTy) (p : PtrVal) :
+    Except FaultKind Unit :=
+  match layoutOfTyV2 pt, p.allocId with
+  | some lay, some aid =>
+    match findAllocation aid m.allocations with
+    | none => .error .undefined
+    | some a =>
+      if !a.live || !isInBounds a p.offsetBytes.toNat lay.size ||
+          !isAligned a p.offsetBytes.toNat lay.alignLog2 then
+        .error .undefined
+      else if Mutability.beq reqMut .mut && Nat.blt 0 lay.size &&
+          !Mutability.beq a.mutability .mut then
+        .error .undefined
+      else
+        match decodeValV2 profileV2TargetEndian pt
+            ((a.bytes.drop p.offsetBytes.toNat).take lay.size) with
+        | .ok (some dv) =>
+          sharedRefValValidInMem m (m.allocations.length + 3) pt dv
+        | .ok none => .error .undefined
+        | .error k => .error k
+  | _, _ => .error .undefined
 
 noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (v : Val) : Except FaultKind Unit :=
@@ -2580,8 +2627,8 @@ noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
             | .error k => .error k
   | _, .ptr p =>
     if !isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee then
-      if isSharedRefStructOrEnumTy pointee && Mutability.beq reqMut .shared then
-        sharedRefValValidInMem m (m.allocations.length + 4) (.ref .shared pointee) (.ptr p)
+      if isSharedRefStructOrEnumTy pointee then
+        sharedRefPtrValidInMem m reqMut pointee p
       else
         .error .unsupported
     else

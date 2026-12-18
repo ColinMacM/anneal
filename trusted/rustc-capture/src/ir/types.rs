@@ -500,7 +500,7 @@ impl StructTy {
         fields: Vec<Ty>,
     ) -> Result<Self, String> {
         Self::try_new_with(id, size, align_log2, field_offsets, fields, |f| {
-            f.is_owned_data() || f.is_ptr_or_ref_struct_field_v2()
+            f.is_owned_data() || f.is_ptr_or_ref_struct_field_v2() || f.is_ref_enum_field_v2()
         })
     }
 
@@ -679,6 +679,10 @@ impl StructTy {
     /// monomorphized sysroot struct lowered to `MirTy.struct_`).
     pub fn is_synthetic(&self) -> bool {
         self.synthetic.is_some()
+    }
+
+    pub fn synthetic_key(&self) -> Option<&str> {
+        self.synthetic.as_deref()
     }
 
     pub fn layout(&self) -> &StructLayout {
@@ -2288,7 +2292,11 @@ impl Ty {
                     || elem.is_owned_data()
                     || elem.is_ptr_or_ref_struct_v2()
             }
-            Self::Struct(_) => self.is_owned_data() || self.is_ptr_or_ref_struct_v2(),
+            Self::Struct(_) => {
+                self.is_owned_data()
+                    || self.is_ptr_or_ref_struct_v2()
+                    || self.is_shared_ref_struct_or_enum()
+            }
             Self::Union(_) => self.is_supported_v2_data(),
             Self::Tuple { fields } => fields.iter().all(Self::is_supported_v2_local),
             // As in Lean, the payload itself must be owned data, so a bare
@@ -2336,8 +2344,7 @@ impl Ty {
                 other => {
                     other.is_supported_v2_pointee()
                         || other.is_owned_data()
-                        || (*mutability == Mutability::Shared
-                            && other.is_shared_ref_struct_or_enum())
+                        || other.is_shared_ref_struct_or_enum()
                 }
             },
             Self::RawPtr { pointee, .. } => match &**pointee {
@@ -2549,11 +2556,16 @@ impl Ty {
         }
     }
 
-    /// Whether this type is or contains a two-level `&&T` reference,
-    /// mirroring `Trusted.MirSemantics.tyHasNestedRefV2`.
+    /// Whether this type is or contains a two-level `&&T` reference or a
+    /// mutable reference to a shared-ref struct/enum (`&mut S` where
+    /// `S.is_shared_ref_struct_or_enum()`), mirroring
+    /// `Trusted.MirSemantics.tyHasNestedRefV2`.
     pub fn has_nested_ref_v2(&self) -> bool {
         match self {
-            Self::Ref { pointee, .. } => matches!(pointee.as_ref(), Self::Ref { .. }),
+            Self::Ref { mutability, pointee } => {
+                matches!(pointee.as_ref(), Self::Ref { .. })
+                    || (*mutability == Mutability::Mut && pointee.is_shared_ref_struct_or_enum())
+            }
             Self::Tuple { fields } => fields.iter().any(Self::has_nested_ref_v2),
             Self::Option { elem } => elem.has_nested_ref_v2(),
             Self::UnsafeCell { inner } => inner.has_nested_ref_v2(),

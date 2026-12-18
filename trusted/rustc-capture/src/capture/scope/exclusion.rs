@@ -41,7 +41,7 @@ pub(in crate::capture) const MAX_INSTANTIATION_DEPTH: u32 = 32;
 /// exclusion set (every admitted `Impl { of_trait: true }` for an excluded
 /// trait plus every local definition nested beneath one via the parent chain).
 #[derive(Default)]
-pub(in crate::capture) struct ExclusionIndex {
+pub(crate) struct ExclusionIndex {
     pub(in crate::capture) excluded_traits: HashMap<DefId, ir::ExcludedTrait>,
     pub(in crate::capture) excluded_defs: HashMap<LocalDefId, ir::ExcludedTrait>,
 }

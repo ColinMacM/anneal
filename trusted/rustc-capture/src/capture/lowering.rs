@@ -762,7 +762,9 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
     struct LocalCaptureState<'a, 'tcx> {
         features: FeaturePolicy<'a>,
         allow_foreign_exports: bool,
+        allow_families: bool,
         aliasing_mode: ir::AliasingMode,
+        declared_env: &'a BTreeMap<String, String>,
         exclusion_index: &'a ExclusionIndex,
         stub_index: &'a StubIndex,
         crate_facts: &'a tripwires::CrateFacts<'a>,
@@ -771,6 +773,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
         /// instantiation of a generic function, whose definition's MIR is
         /// polymorphic in the instance's arguments.
         raw_instances: Vec<Option<ty::Instance<'tcx>>>,
+        raw_families: Vec<(LocalDefId, String, crate::family::FamilyBody)>,
         body_indices: BTreeMap<u32, usize>,
         /// The body index of each captured instance of a generic function.
         instance_indices: HashMap<ty::Instance<'tcx>, usize>,
@@ -786,6 +789,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
         unsize_pairs: Vec<(u32, ty::Ty<'tcx>)>,
         unsize_seen: HashSet<(u32, ty::Ty<'tcx>)>,
         selected: Vec<ir::SelectedBody>,
+        selected_families: Vec<ir::SelectedFamily>,
         unsupported: Vec<ir::Unsupported>,
     }
 
@@ -871,6 +875,45 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 .lock()
                 .map_err(|_| Failure::tool("capture hook mutex poisoned"))?
                 .contains(&key);
+            if self.allow_families
+                && is_root
+                && !extract::is_uninstantiated_callable(tcx, target.to_def_id())
+            {
+                let family_result = if !observed {
+                    Err("compiler did not provide Runtime(PostCleanup) MIR".into())
+                } else if steal.is_stolen() {
+                    Err("Runtime(PostCleanup) MIR was already stolen before capture".into())
+                } else {
+                    crate::family::lower::lower_family_in_capture(
+                        tcx,
+                        target,
+                        self.crate_facts,
+                        self.exclusion_index,
+                        self.declared_env.clone(),
+                    )
+                };
+                match family_result {
+                    Ok(lowered) => {
+                        for next_callee in lowered.closed_local_callees {
+                            self.callee_queue.push_back(next_callee);
+                        }
+                        for inst in lowered.closed_instance_callees {
+                            self.instance_queue.push_back((inst, 1));
+                        }
+                        let slug = crate::family::lean_emit::lean_ident(&path);
+                        self.selected_families.push(ir::SelectedFamily {
+                            def_id: key,
+                            path: path.clone(),
+                            slug,
+                        });
+                        self.raw_families.push((target, path, lowered.body));
+                    }
+                    Err(reason) => {
+                        self.unsupported.push(ir::Unsupported { def_id: key, path, reason });
+                    }
+                }
+                return Ok(());
+            }
             let result = if !observed {
                 Err("compiler did not provide Runtime(PostCleanup) MIR".into())
             } else if steal.is_stolen() {
@@ -1271,12 +1314,15 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
     let mut state = LocalCaptureState {
         features: feature_policy,
         allow_foreign_exports: args.allow_foreign_exports,
+        allow_families: matches!(scope, ir::Scope::Crate { .. }),
         aliasing_mode,
+        declared_env,
         exclusion_index: &exclusion_index,
         stub_index: &stub_index,
         crate_facts: &crate_facts,
         raw_bodies: Vec::new(),
         raw_instances: Vec::new(),
+        raw_families: Vec::new(),
         body_indices: BTreeMap::new(),
         instance_indices: HashMap::new(),
         instance_body_indices: HashMap::new(),
@@ -1289,6 +1335,7 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
         unsize_pairs: Vec::new(),
         unsize_seen: HashSet::new(),
         selected: Vec::new(),
+        selected_families: Vec::new(),
         unsupported,
     };
     let mut visited_callees: BTreeSet<u32> = BTreeSet::new();
@@ -1855,6 +1902,20 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
                 });
             }
         }
+        for (def, path, _) in &state.raw_families {
+            if let Err(reason) = exclusion_index.check_mentioned_items(
+                tcx,
+                def.to_def_id(),
+                None,
+                TypingEnv::non_body_analysis(tcx, def.to_def_id()),
+            ) {
+                state.unsupported.push(ir::Unsupported {
+                    def_id: def.local_def_index.as_u32(),
+                    path: path.clone(),
+                    reason,
+                });
+            }
+        }
     }
     if tcx.dcx().has_errors().is_some() {
         return Err(Failure::compiler("late compiler diagnostics prohibit capture"));
@@ -1866,6 +1927,8 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
     let body_indices = state.body_indices;
     let instance_body_indices = state.instance_body_indices;
     let selected = state.selected;
+    let selected_families = state.selected_families;
+    let raw_families = state.raw_families;
     let unsupported = state.unsupported;
     let mut vtables: Vec<ir::VTableDesc> = Vec::with_capacity(pending_vtable_specs.len());
     for (trait_id, concrete_ty, size, align_log2, methods_raw) in pending_vtable_specs {
@@ -2109,6 +2172,32 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
              overflow checks or Assert terminators",
         ));
     }
+    let families_lean = if raw_families.is_empty() {
+        None
+    } else {
+        let mut seen_slugs: BTreeMap<&str, &str> = BTreeMap::new();
+        for (sf, (_, path, _)) in selected_families.iter().zip(&raw_families) {
+            if let Some(prev_path) = seen_slugs.insert(sf.slug.as_str(), path.as_str()) {
+                return Err(Failure::unsupported(format!(
+                    "generic family Lean slug collision `{}` between `{prev_path}` and `{path}`",
+                    sf.slug
+                )));
+            }
+        }
+        let mut out = String::new();
+        let pairs: Vec<(String, crate::family::FamilyBody)> = selected_families
+            .iter()
+            .zip(raw_families)
+            .map(|(sf, (_, _, body))| (sf.slug.clone(), body))
+            .collect();
+        crate::family::lean_emit::try_emit_lean_families_ordered(
+            &mut out,
+            "CapturedFamilies",
+            &pairs,
+        )
+        .map_err(Failure::unsupported)?;
+        Some(out)
+    };
     let ffi_exports = crate::ffi_exports::assemble_manifest(
         tcx,
         &args.target,
@@ -2161,9 +2250,11 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
             source_files,
             census,
             selected,
+            selected_families,
             unsupported,
             program,
         },
         ffi_exports,
+        families_lean,
     })
 }

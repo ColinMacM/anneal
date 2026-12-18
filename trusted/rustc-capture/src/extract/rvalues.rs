@@ -315,7 +315,7 @@ pub(super) fn operand_with_fn_ptrs<'tcx>(
 /// Decode a by-value array or non-zero-sized struct constant into its byte
 /// image, cross-checking the model layout size against `rustc`'s layout and
 /// refusing provenance (see [`read_rodata_bytes_from_alloc`]).
-pub(super) fn decode_rodata_bytes_lit<'tcx>(
+pub(crate) fn decode_rodata_bytes_lit<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
     value: mir::ConstValue,

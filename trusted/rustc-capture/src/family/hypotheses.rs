@@ -48,6 +48,7 @@ pub enum PredicateDisposition {
     ThreadIsolation,
     UnpinOrAuto,
     MaybeSized,
+    UnusedSafeTraitBound,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,12 +299,14 @@ pub(crate) fn classify_predicates<'tcx>(
                     ));
                 }
                 let trait_did = trait_pred.def_id();
-                if trait_pred.trait_ref.args.len() != 1 {
+                let self_ty = trait_pred.self_ty();
+                let is_reflexive_binary_bound = trait_pred.trait_ref.args.len() == 2
+                    && trait_pred.trait_ref.args[1].as_type() == Some(self_ty);
+                if trait_pred.trait_ref.args.len() != 1 && !is_reflexive_binary_bound {
                     return Err(format!(
                         "multi-parameter trait bound `{raw_text}` is unmapped in family capture"
                     ));
                 }
-                let self_ty = trait_pred.self_ty();
 
                 if tcx.lang_items().copy_trait() == Some(trait_did)
                     && is_sysroot_core_item(tcx, trait_did)
@@ -337,6 +340,10 @@ pub(crate) fn classify_predicates<'tcx>(
                     || is_irrelevant_auto_trait(tcx, trait_did)
                 {
                     PredicateDisposition::UnpinOrAuto
+                } else if tcx.trait_def(trait_did).safety == rustc_hir::Safety::Safe
+                    && matches!(self_ty.kind(), ty::Param(_))
+                {
+                    PredicateDisposition::UnusedSafeTraitBound
                 } else {
                     return Err(format!("unmapped trait predicate `{raw_text}` in family capture"));
                 }

@@ -751,6 +751,14 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             "(Trusted.MirAst.CoreCallOp.sliceGet {})",
             ty_at(tys, elem, indent)
         ),
+        CoreCallOp::SliceIterNew { elem } => format!(
+            "(Trusted.MirAst.CoreCallOp.sliceIterNew {})",
+            ty_at(tys, elem, indent)
+        ),
+        CoreCallOp::SliceIterNext { elem } => format!(
+            "(Trusted.MirAst.CoreCallOp.sliceIterNext {})",
+            ty_at(tys, elem, indent)
+        ),
         CoreCallOp::PtrAdd { mutability, pointee } => format!(
             "(Trusted.MirAst.CoreCallOp.ptrAdd Trusted.MirAst.Mutability.{} {})",
             mutability.lean_name(),

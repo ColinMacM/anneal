@@ -178,18 +178,64 @@ pub enum StructReprKind {
 pub enum FamilyGenericArg {
     LifetimeErased,
     Type(FamilyTy),
+    LocalZeroVariantEnum { def_path: String },
+    CoreEnum { kind: FamilyEnumKind, args: Vec<FamilyGenericArg> },
     Const(FamilyConst, ConstParamKind),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutSlotTarget {
+    LocalStruct { struct_id: u32, def_path: String },
+    SyntheticTuple,
+    EnumVariant { enum_layout_slot: usize, variant_idx: usize },
 }
 
 /// Struct-layout slot in `GenArgs.layouts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayoutSlot {
     pub slot: usize,
-    pub struct_id: u32,
-    pub def_path: String,
+    pub target: LayoutSlotTarget,
     pub repr: StructReprKind,
     pub generic_args: Vec<FamilyGenericArg>,
     pub fields: Vec<FamilyTy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilyEnumKind {
+    Local { enum_id: u32, def_path: String },
+    CoreResult,
+    CoreControlFlow,
+    CoreOption,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumLayoutSlot {
+    pub slot: usize,
+    pub kind: FamilyEnumKind,
+    pub generic_args: Vec<FamilyGenericArg>,
+    pub variants: Vec<FamilyTy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilyEnumLayoutVal {
+    pub layout: ir::AdtEnumLayout,
+    pub local: bool,
+    pub instance: Option<(String, u32)>,
+}
+
+/// Linking discipline for a crate-local callee slot in `GenArgs.callees`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CalleeSlotKind {
+    /// Non-generic crate-local function or closed concrete instantiation
+    /// (e.g. `math::dot::<4>`, `math::normalize::<3>`).
+    Closed { expected_identity: String },
+    /// Open call to another crate-local generic family
+    /// (e.g. `compose::<A, B, C>`, `rotate_pair::<M, N>`).
+    OpenFamily {
+        callee_slug: String,
+        /// Maps caller's generic args to callee's `ty` and `const` args.
+        callee_args: Vec<FamilyGenericArg>,
+    },
 }
 
 /// Direct crate-local callee slot in `GenArgs.callees`.
@@ -197,7 +243,7 @@ pub struct LayoutSlot {
 pub struct CalleeSlot {
     pub slot: usize,
     pub def_path: String,
-    pub expected_identity: String,
+    pub kind: CalleeSlotKind,
 }
 
 /// Complete schema mapping a crate-local generic item's parameters and
@@ -209,6 +255,7 @@ pub struct FamilySchema {
     pub tys: Vec<TyParamSlot>,
     pub consts: Vec<ConstParamSlot>,
     pub layouts: Vec<LayoutSlot>,
+    pub enum_layouts: Vec<EnumLayoutSlot>,
     pub callees: Vec<CalleeSlot>,
     pub dropped_tys: Vec<FamilyTy>,
     pub size_of_tys: Vec<FamilyTy>,
@@ -235,7 +282,7 @@ pub struct FamilyStructLayoutVal {
     pub align_log2: u32,
     pub field_offsets: Vec<usize>,
     pub key: String,
-    pub instance_def: u32,
+    pub instance_def: Option<u32>,
 }
 
 /// Closed `Anneal.Generics.GenArgs` record for one concrete instantiation.
@@ -244,6 +291,7 @@ pub struct FamilyGenArgs {
     pub tys: Vec<ir::Ty>,
     pub consts: Vec<FamilyConstVal>,
     pub layouts: Vec<FamilyStructLayoutVal>,
+    pub enum_layouts: Vec<FamilyEnumLayoutVal>,
     pub callees: Vec<usize>,
     pub inst_name: String,
 }
@@ -302,6 +350,10 @@ pub enum FamilyTy {
         layout_slot: usize,
         fields: Vec<FamilyTy>,
     },
+    AdtEnum {
+        enum_layout_slot: usize,
+        variants: Vec<FamilyTy>,
+    },
 }
 
 impl FamilyTy {
@@ -317,6 +369,7 @@ impl FamilyTy {
             Self::Array { elem, len } => elem.has_param() || len.has_param(),
             Self::Tuple(fields) => fields.iter().any(Self::has_param),
             Self::Struct { fields, .. } => fields.iter().any(Self::has_param),
+            Self::AdtEnum { variants, .. } => variants.iter().any(Self::has_param),
         }
     }
 
@@ -356,14 +409,16 @@ impl FamilyTy {
                     .ok_or_else(|| format!("missing layout slot {layout_slot} in GenArgs"))?;
                 let inst_fields =
                     fields.iter().map(|f| f.instantiate(args)).collect::<Result<Vec<_>, _>>()?;
-                let sty = ir::StructTy::try_new_synthetic(
+                let mut sty = ir::StructTy::try_new_synthetic(
                     layout.key.clone(),
                     layout.size,
                     layout.align_log2,
                     layout.field_offsets.clone(),
                     inst_fields,
-                )?
-                .with_instance_def(layout.instance_def)?;
+                )?;
+                if let Some(inst_def) = layout.instance_def {
+                    sty = sty.with_instance_def(inst_def)?;
+                }
                 if sty.layout().id() != layout.id {
                     return Err(format!(
                         "layout slot {layout_slot} id {} disagrees with synthetic key `{}`",
@@ -371,6 +426,31 @@ impl FamilyTy {
                     ));
                 }
                 ir::Ty::Struct(sty)
+            }
+            Self::AdtEnum { enum_layout_slot, variants } => {
+                let eval = args.enum_layouts.get(*enum_layout_slot).ok_or_else(|| {
+                    format!("missing enum layout slot {enum_layout_slot} in GenArgs")
+                })?;
+                let inst_variants =
+                    variants.iter().map(|v| v.instantiate(args)).collect::<Result<Vec<_>, _>>()?;
+                let l = &eval.layout;
+                let mut aety = ir::AdtEnumTy::try_new(
+                    l.id(),
+                    eval.local,
+                    l.size(),
+                    l.align_log2(),
+                    l.discr(),
+                    l.discriminants().to_vec(),
+                    l.tag_offset(),
+                    l.tag(),
+                    l.tag_valid_range(),
+                    l.encoding(),
+                    inst_variants,
+                )?;
+                if let Some((key, def)) = &eval.instance {
+                    aety = aety.with_instance_key(key.clone(), *def)?;
+                }
+                ir::Ty::AdtEnum(Box::new(aety))
             }
         })
     }
@@ -476,6 +556,7 @@ pub enum FamilyRvalue {
     AggregateTuple { fields: Vec<FamilyOperand> },
     AggregateArray { elem_ty: FamilyTy, elems: Vec<FamilyOperand> },
     AggregateStruct { ty: FamilyTy, fields: Vec<FamilyOperand> },
+    AggregateAdtEnum { ty: FamilyTy, variant_idx: usize, fields: Vec<FamilyOperand> },
     Repeat { operand: FamilyOperand, elem_ty: FamilyTy, count: FamilyArrayLen },
 }
 
@@ -533,6 +614,14 @@ impl FamilyRvalue {
             },
             Self::AggregateStruct { ty, fields } => ir::Rvalue::AggregateStruct {
                 ty: ty.instantiate(args)?,
+                fields: fields
+                    .iter()
+                    .map(|f| f.instantiate(args))
+                    .collect::<Result<Vec<_>, _>>()?,
+            },
+            Self::AggregateAdtEnum { ty, variant_idx, fields } => ir::Rvalue::AggregateAdtEnum {
+                ty: ty.instantiate(args)?,
+                variant_idx: *variant_idx,
                 fields: fields
                     .iter()
                     .map(|f| f.instantiate(args))
@@ -638,6 +727,22 @@ pub enum FamilyCoreCallOp {
     SliceLen,
     SliceIsEmpty(FamilyTy),
     SliceSplitAt { mutability: ir::Mutability, elem: FamilyTy },
+    FloatAbs { width: ir::FloatWidth },
+    FloatToBits { width: ir::FloatWidth },
+    FloatFromBits { width: ir::FloatWidth },
+    FloatMin { width: ir::FloatWidth },
+    FloatMax { width: ir::FloatWidth },
+    FloatClamp { width: ir::FloatWidth },
+    FloatNextDown { width: ir::FloatWidth },
+    FloatNextUp { width: ir::FloatWidth },
+    FloatCopysign { width: ir::FloatWidth },
+    ResultIsOk { ok_ty: FamilyTy, err_ty: FamilyTy },
+    ResultIsErr { ok_ty: FamilyTy, err_ty: FamilyTy },
+    TryBranchResult { ok: FamilyTy, err: FamilyTy },
+    FromResidualResult { ok: FamilyTy, err: FamilyTy },
+    UnitPartialEq { is_ne: bool },
+    ArrayEq { elem: FamilyTy, len: FamilyArrayLen },
+    ScalarClone { ty: FamilyTy },
 }
 
 impl FamilyCoreCallOp {
@@ -690,6 +795,37 @@ impl FamilyCoreCallOp {
                 mutability: *mutability,
                 elem: elem.instantiate(args)?,
             },
+            Self::FloatAbs { width } => ir::CoreCallOp::FloatAbs { width: *width },
+            Self::FloatToBits { width } => ir::CoreCallOp::FloatToBits { width: *width },
+            Self::FloatFromBits { width } => ir::CoreCallOp::FloatFromBits { width: *width },
+            Self::FloatMin { width } => ir::CoreCallOp::FloatMin { width: *width },
+            Self::FloatMax { width } => ir::CoreCallOp::FloatMax { width: *width },
+            Self::FloatClamp { width } => ir::CoreCallOp::FloatClamp { width: *width },
+            Self::FloatNextDown { width } => ir::CoreCallOp::FloatNextDown { width: *width },
+            Self::FloatNextUp { width } => ir::CoreCallOp::FloatNextUp { width: *width },
+            Self::FloatCopysign { width } => ir::CoreCallOp::FloatCopysign { width: *width },
+            Self::ResultIsOk { ok_ty, err_ty } => ir::CoreCallOp::ResultIsOk {
+                ok_ty: ok_ty.instantiate(args)?,
+                err_ty: err_ty.instantiate(args)?,
+            },
+            Self::ResultIsErr { ok_ty, err_ty } => ir::CoreCallOp::ResultIsErr {
+                ok_ty: ok_ty.instantiate(args)?,
+                err_ty: err_ty.instantiate(args)?,
+            },
+            Self::TryBranchResult { ok, err } => ir::CoreCallOp::TryBranchResult {
+                ok: ok.instantiate(args)?,
+                err: err.instantiate(args)?,
+            },
+            Self::FromResidualResult { ok, err } => ir::CoreCallOp::FromResidualResult {
+                ok: ok.instantiate(args)?,
+                err: err.instantiate(args)?,
+            },
+            Self::UnitPartialEq { is_ne } => ir::CoreCallOp::UnitPartialEq { is_ne: *is_ne },
+            Self::ArrayEq { elem, len } => ir::CoreCallOp::ArrayEq {
+                elem: elem.instantiate(args)?,
+                len: len.instantiate(args)?,
+            },
+            Self::ScalarClone { ty } => ir::CoreCallOp::ScalarClone { ty: ty.instantiate(args)? },
         })
     }
 }

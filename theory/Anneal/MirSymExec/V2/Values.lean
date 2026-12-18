@@ -283,8 +283,8 @@ private noncomputable def sliceNonIntBody (m : MemoryState) (isMut : Bool)
 private noncomputable def refPtrBody (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (p : PtrVal) : Except FaultKind Unit :=
   if !isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee then
-    if isSharedRefStructOrEnumTy pointee && Mutability.beq reqMut .shared then
-      sharedRefValValidInMem m (m.allocations.length + 4) (.ref .shared pointee) (.ptr p)
+    if isSharedRefStructOrEnumTy pointee then
+      sharedRefPtrValidInMem m reqMut pointee p
     else
       .error .unsupported
   else
@@ -660,20 +660,14 @@ private theorem refsStay_of_refValid_callerScope {cm : CallerMemory}
                 unfold refPtrBody at hOk
                 split at hOk
                 · split at hOk
-                  · rename_i hSh
-                    have hSh1 : isSharedRefStructOrEnumTy pt = true := (Bool.and_eq_true _ _ |>.mp hSh).1
-                    cases pt with
-                    | str | slice _ => cases hSh1
-                    | _ =>
-                      unfold sharedRefValValidInMem at hOk
-                      rw [ite_bool_true hSh1] at hOk
-                      cases hLay : layoutOfTyV2 _ with
-                      | none => rw [hLay] at hOk; cases hOk
-                      | some lay =>
-                        rw [hLay] at hOk; dsimp only at hOk
-                        cases hF : findAllocation aid mem.allocations with
-                        | none => rw [hF] at hOk; cases hOk
-                        | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
+                  · unfold sharedRefPtrValidInMem at hOk
+                    cases hLay : layoutOfTyV2 pt with
+                    | none => rw [hLay] at hOk; cases hOk
+                    | some lay =>
+                      rw [hLay] at hOk; dsimp only at hOk
+                      cases hF : findAllocation aid mem.allocations with
+                      | none => rw [hF] at hOk; dsimp only at hOk; cases hOk
+                      | some _ => exact findAllocation_caller_isSome_of_callerScope hScope hF
                   · cases hOk
                 · cases hLay : layoutOfTyV2 pt with
                   | none => rw [hLay] at hOk; dsimp only at hOk; cases hOk
@@ -788,6 +782,7 @@ private theorem refsStay_of_refValid_callerScope {cm : CallerMemory}
                     | none => rw [hLay] at hOk; cases hOk
                     | some lay =>
                       rw [hLay] at hOk; dsimp only at hOk
+                      let ⟨_, hOk⟩ := ite_err_eq_ok hOk
                       cases hRes : sliceRefRawCheck mem
                           false lay.size lay.alignLog2
                           ⟨some aid, pOff, pW⟩ len with

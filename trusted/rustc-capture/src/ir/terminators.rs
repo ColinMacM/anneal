@@ -192,6 +192,12 @@ pub enum CoreCallOp {
     SliceGet {
         elem: Ty,
     },
+    SliceIterNew {
+        elem: Ty,
+    },
+    SliceIterNext {
+        elem: Ty,
+    },
     SliceIndexRange {
         mutability: Mutability,
         elem: Ty,
@@ -1036,6 +1042,8 @@ impl Terminator {
                     | CoreCallOp::MemAlignOfVal { pointee }
                     | CoreCallOp::BoxNew { pointee } => 1 + pointee.ast_nodes(),
                     CoreCallOp::SliceGet { elem }
+                    | CoreCallOp::SliceIterNew { elem }
+                    | CoreCallOp::SliceIterNext { elem }
                     | CoreCallOp::SliceIndexRange { elem, .. }
                     | CoreCallOp::SliceIndexRangeFrom { elem, .. }
                     | CoreCallOp::SliceIsEmpty { elem }

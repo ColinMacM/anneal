@@ -53,6 +53,7 @@ structure GenArgs where
   tys : List MirTy
   consts : List Int
   layouts : List StructLayout
+  enumLayouts : List AdtEnumLayout := []
   callees : List DefId
   instName : String
 
@@ -69,17 +70,25 @@ noncomputable def structLayoutListBeq :
   | x :: xs, y :: ys => StructLayout.beq x y && structLayoutListBeq xs ys
   | _, _ => false
 
+/-- Elementwise structural equality on `List AdtEnumLayout`. -/
+noncomputable def adtEnumLayoutListBeq :
+    List AdtEnumLayout → List AdtEnumLayout → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => AdtEnumLayout.beq x y && adtEnumLayoutListBeq xs ys
+  | _, _ => false
+
 /-- Exact structural equality on `GenArgs`. -/
 noncomputable def GenArgs.beq (a b : GenArgs) : Bool :=
   MirTy.beqList a.tys b.tys &&
     intListBeq a.consts b.consts &&
     structLayoutListBeq a.layouts b.layouts &&
+    adtEnumLayoutListBeq a.enumLayouts b.enumLayouts &&
     natListBeq a.callees b.callees &&
     (a.instName == b.instName)
 
 /-- Empty `GenArgs` for a non-generic body treated as a singleton family. -/
 def GenArgs.empty (instName : String) : GenArgs :=
-  { tys := [], consts := [], layouts := [], callees := [],
+  { tys := [], consts := [], layouts := [], enumLayouts := [], callees := [],
     instName := instName }
 
 /-! ## 2. Body Families, Program Well-Formedness, and Claim Shapes -/
@@ -182,6 +191,7 @@ inductive PredicateDisposition where
   | threadIsolation
   | unpinOrAuto
   | maybeSized
+  | unusedSafeTraitBound
 
 /-- Tagged hypothesis entry pairing a `HypClass` tag with its `Prop`. -/
 structure HypItem where

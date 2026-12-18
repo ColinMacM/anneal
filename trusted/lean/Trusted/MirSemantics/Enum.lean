@@ -616,23 +616,6 @@ noncomputable def isOptionPayloadSupportedV2 (inner : MirTy) : Bool :=
   | .ref _ _ => true
   | _ => isNicheFreeOptionPayloadV2 inner
 
-mutual
-  /-- Return `true` when `ty` is or contains a two-level reference (`&&T`).
-  `BodyStaticAdmittedV2` and `bodyCallAdmittedV2` reject such types in
-  function signatures (return place `_0` and parameters `_1..=argumentCount`)
-  so `&&T` exists only as an intra-body local, keeping 1-level
-  `ValidEntryArgsV2`, `refsStayInCallerMem`, `hasEscapingRodataPtr`, and
-  `refAccessSpans` complete. -/
-  noncomputable def tyHasNestedRefV2 : MirTy → Bool
-    | .ref _ (.ref _ _) => true
-    | .tuple fs => tyListHasNestedRefV2 fs
-    | .option inner | .unsafeCell inner => tyHasNestedRefV2 inner
-    | _ => false
-
-  noncomputable def tyListHasNestedRefV2 : List MirTy → Bool
-    | [] => false
-    | t :: ts => tyHasNestedRefV2 t || tyListHasNestedRefV2 ts
-end
 
 /-- Return `true` when `ty` is a sized Profile v2 pointee or slice-element type
 containing no nested references or raw pointers and having a fixed, guaranteed
@@ -987,6 +970,27 @@ noncomputable def isSharedRefStructOrEnumTy : MirTy → Bool
   | _ => false
 
 mutual
+  /-- Return `true` when `ty` is or contains a two-level reference (`&&T`) or
+  a mutable reference to a shared-ref struct/enum (`&mut S` where
+  `isSharedRefStructOrEnumTy S`, such as `&mut core::slice::Iter<'a, T>`).
+  `BodyStaticAdmittedV2` and `bodyCallAdmittedV2` reject such types in
+  function signatures (return place `_0` and parameters `_1..=argumentCount`)
+  so they exist only as intra-body locals, keeping 1-level `ValidEntryArgsV2`,
+  `refsStayInCallerMem`, `hasEscapingRodataPtr`, and `refAccessSpans`
+  complete. -/
+  noncomputable def tyHasNestedRefV2 : MirTy → Bool
+    | .ref _ (.ref _ _) => true
+    | .ref .mut pt => isSharedRefStructOrEnumTy pt
+    | .tuple fs => tyListHasNestedRefV2 fs
+    | .option inner | .unsafeCell inner => tyHasNestedRefV2 inner
+    | _ => false
+
+  noncomputable def tyListHasNestedRefV2 : List MirTy → Bool
+    | [] => false
+    | t :: ts => tyHasNestedRefV2 t || tyListHasNestedRefV2 ts
+end
+
+mutual
   noncomputable def tyHasPtrOrRefLeafV2 : MirTy → Bool
     | .ref _ _ | .rawPtr _ _ | .dynTrait _ | .dynMetadata _ => true
     | .array elem _ => tyHasPtrOrRefLeafV2 elem
@@ -1150,9 +1154,9 @@ mutual
       isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem
     | .ref .shared (.ref _ .str) => true
     | .ref .shared (.ref _ pt) => isNestedRefInnerPointeeV2 pt
-    | .ref m pt =>
+    | .ref _ pt =>
       isSupportedV2PointeeTy pt || isOwnedDataTyV2 pt ||
-        (isSharedRefStructOrEnumTy pt && Mutability.beq m .shared)
+        isSharedRefStructOrEnumTy pt
     -- A raw `*const str` / `*mut str` is a wide `(ptr, byte_len)` pointer
     -- with no validity invariant on its target: unlike `&str` / `&mut str`,
     -- neither dereferenceability nor initialization is required, so both
@@ -1166,7 +1170,8 @@ mutual
         isOwnedDataTyV2 (.option inner) ||
         isSharedRefStructOrEnumTy inner
     | .struct_ l fs =>
-      isOwnedDataTyV2 (.struct_ l fs) || isPtrOrRefStructTyV2 (.struct_ l fs)
+      isOwnedDataTyV2 (.struct_ l fs) || isPtrOrRefStructTyV2 (.struct_ l fs) ||
+        isSharedRefStructOrEnumTy (.struct_ l fs)
     | .union_ l fs => isSupportedV2DataTy (.union_ l fs)
     | .recAdt id defn => isOwnedDataTyV2 (.recAdt id defn)
     | .adtEnum l vs =>

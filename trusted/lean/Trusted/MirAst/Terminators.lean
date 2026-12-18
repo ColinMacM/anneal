@@ -338,6 +338,8 @@ inductive CoreCallOp where
   | sliceGetUncheckedRange
   | sliceGetUncheckedIndex
   | sliceGet (elem : MirTy)
+  | sliceIterNew (elem : MirTy)
+  | sliceIterNext (elem : MirTy)
   | sliceIndexRange (mutability : Mutability) (elem : MirTy)
   | sliceIndexRangeFrom (mutability : Mutability) (elem : MirTy)
   | sliceIsEmpty (elem : MirTy)

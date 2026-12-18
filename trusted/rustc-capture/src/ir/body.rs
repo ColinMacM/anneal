@@ -2383,6 +2383,47 @@ impl Body {
                                         pointee: Box::new(elem.clone()),
                                     }),
                                 } => {}
+                        (CoreCallOp::SliceIterNew { elem }, [arg_ty])
+                            if (elem.is_sized_no_ref()
+                                || elem.is_owned_data()
+                                || elem.is_shared_ref_struct_or_enum())
+                                && {
+                                    let slice_ref = Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee: Box::new(Ty::Slice {
+                                            elem: Box::new(elem.clone()),
+                                        }),
+                                    };
+                                    matches!(
+                                        &dst_ty,
+                                        Ty::Struct(sty) if sty.is_transparent_wrapper_of(&slice_ref)
+                                    ) && (*arg_ty == slice_ref || *arg_ty == dst_ty)
+                                } => {}
+                        (
+                            CoreCallOp::SliceIterNext { elem },
+                            [Ty::Ref { mutability: Mutability::Mut, pointee }],
+                        ) if (elem.is_sized_no_ref()
+                            || elem.is_owned_data()
+                            || elem.is_shared_ref_struct_or_enum())
+                            && {
+                                let slice_ref = Ty::Ref {
+                                    mutability: Mutability::Shared,
+                                    pointee: Box::new(Ty::Slice {
+                                        elem: Box::new(elem.clone()),
+                                    }),
+                                };
+                                matches!(
+                                    &**pointee,
+                                    Ty::Struct(sty) if sty.is_transparent_wrapper_of(&slice_ref)
+                                )
+                            }
+                            && dst_ty
+                                == Ty::Option {
+                                    elem: Box::new(Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee: Box::new(elem.clone()),
+                                    }),
+                                } => {}
                         (
                             CoreCallOp::PtrAdd { mutability, pointee },
                             [Ty::RawPtr { mutability: arg_mut, pointee: arg_pt }, count_ty],
@@ -3175,7 +3216,7 @@ impl Body {
                         (
                             CoreCallOp::ScalarClone { ty },
                             [Ty::Ref { mutability: Mutability::Shared, pointee }],
-                        ) if matches!(ty, Ty::Bool | Ty::Char | Ty::Int(_))
+                        ) if ty.is_array_eq_elem_supported()
                             && **pointee == *ty
                             && dst_ty == *ty => {}
                         (CoreCallOp::UnsafeCellNew { inner }, [arg_ty])
@@ -3589,7 +3630,9 @@ impl Body {
                                 ));
                             }
                         }
-                        CoreCallOp::MemSwap { .. } | CoreCallOp::OptionTake { .. } => {
+                        CoreCallOp::MemSwap { .. }
+                        | CoreCallOp::OptionTake { .. }
+                        | CoreCallOp::SliceIterNext { .. } => {
                             check_move_disjoint(args, dst.local)?
                         }
                         CoreCallOp::ManuallyDropNew { ty }
@@ -4545,6 +4588,8 @@ impl Body {
                         | CoreCallOp::BoxNew { pointee: ty }
                         | CoreCallOp::ArrayEq { elem: ty, .. }
                         | CoreCallOp::SliceGet { elem: ty }
+                        | CoreCallOp::SliceIterNew { elem: ty }
+                        | CoreCallOp::SliceIterNext { elem: ty }
                         | CoreCallOp::SliceIndexRange { elem: ty, .. }
                         | CoreCallOp::SliceIndexRangeFrom { elem: ty, .. }
                         | CoreCallOp::SliceIsEmpty { elem: ty }

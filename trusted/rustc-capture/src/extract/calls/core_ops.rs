@@ -17,7 +17,11 @@ use crate::extract::types::{current_aliasing_mode, ty, ty_in, ty_nested};
 use crate::ir::{self, IntTy, IntWidth};
 
 use super::{
-    core_def_path, core_or_alloc_def_path, is_core_manually_drop_adt, is_global_allocator, is_nonnull_ptr_ty, non_null_core_call_op, parse_core_cmp_ord_int_clamp, parse_core_num_impl_method, sysroot_core_crate, try_verify_sysroot_default_call, try_verify_sysroot_fmt_write_str_call, try_verify_sysroot_ord_cmp_call, try_verify_sysroot_partial_eq_call,
+    core_def_path, core_or_alloc_def_path, is_core_manually_drop_adt, is_core_slice_iter_adt,
+    is_global_allocator, is_nonnull_ptr_ty, non_null_core_call_op, parse_core_cmp_ord_int_clamp,
+    parse_core_num_impl_method, sysroot_core_crate, try_verify_sysroot_default_call,
+    try_verify_sysroot_fmt_write_str_call, try_verify_sysroot_ord_cmp_call,
+    try_verify_sysroot_partial_eq_call,
 };
 
 /// Verify that `rustc`'s computed layout for `raw_ty` is sized and agrees in
@@ -189,6 +193,139 @@ fn try_manually_drop_core_call_op<'tcx>(
         } else {
             ir::CoreCallOp::ManuallyDropIntoInner { ty: inner_ty }
         }));
+    }
+
+    Ok(None)
+}
+
+fn try_slice_iter_core_call_op<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    def_id: DefId,
+    fn_args: ty::GenericArgsRef<'tcx>,
+) -> Result<Option<ir::CoreCallOp>> {
+    let validate_elem = |elem_raw: ty::Ty<'tcx>, context: &str| -> Result<ir::Ty> {
+        let elem_raw = tcx
+            .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(elem_raw))
+            .map_err(|_| format!("unnormalizable slice::Iter element type in {context}"))?;
+        let elem = ty(tcx, elem_raw)?;
+        if !(elem.is_sized_no_ref()
+            || elem.is_owned_data()
+            || elem.is_shared_ref_struct_or_enum())
+        {
+            return Err(format!("unsupported {context} element type {elem:?}"));
+        }
+        verify_v2_layout_matches(tcx, typing_env, context, elem_raw, &elem, "element")?;
+        Ok(elem)
+    };
+
+    if core_def_path(tcx, def_id).as_deref() == Some("core::slice::<impl [T]>::iter") {
+        let elem_raw = fn_args
+            .first()
+            .and_then(|a| a.as_type())
+            .ok_or_else(|| "missing slice element type in core::slice::<impl [T]>::iter".to_string())?;
+        let elem = validate_elem(elem_raw, "core::slice::<impl [T]>::iter")?;
+        return Ok(Some(ir::CoreCallOp::SliceIterNew { elem }));
+    }
+
+    let trait_item_did = tcx
+        .opt_associated_item(def_id)
+        .and_then(|item| item.trait_item_def_id())
+        .unwrap_or(def_id);
+    let Some(trait_item_path) = core_def_path(tcx, trait_item_did) else {
+        return Ok(None);
+    };
+
+    if matches!(
+        trait_item_path.as_str(),
+        "core::iter::traits::collect::IntoIterator::into_iter"
+            | "core::iter::IntoIterator::into_iter"
+    ) {
+        let sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args).skip_norm_wip();
+        let sig = tcx.instantiate_bound_regions_with_erased(sig);
+        let [self_raw] = sig.inputs() else {
+            return Ok(None);
+        };
+        let self_norm = tcx
+            .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(*self_raw))
+            .unwrap_or(*self_raw);
+        let elem_raw = match *self_norm.kind() {
+            ty::Ref(_, inner, rustc_ast::Mutability::Not) => match *inner.kind() {
+                ty::Slice(elem) => elem,
+                _ => return Ok(None),
+            },
+            ty::Adt(adt, adt_args)
+                if adt_args.len() == 2
+                    && adt_args[0].as_region().is_some()
+                    && is_core_slice_iter_adt(tcx, adt) =>
+            {
+                let Some(elem) = adt_args[1].as_type() else {
+                    return Ok(None);
+                };
+                elem
+            }
+            _ => return Ok(None),
+        };
+        let Ok(Some(inst)) = ty::Instance::try_resolve(tcx, typing_env, def_id, fn_args) else {
+            return Err(format!(
+                "failed to resolve slice IntoIterator::into_iter impl for `{}`",
+                tcx.def_path_str(def_id)
+            ));
+        };
+        if !matches!(inst.def, ty::InstanceKind::Item(did) if !did.is_local() && Some(did.krate) == sysroot_core_crate(tcx)) {
+            return Err(format!(
+                "slice IntoIterator::into_iter resolved outside sysroot core: `{}`",
+                tcx.def_path_str(inst.def_id())
+            ));
+        }
+        let elem = validate_elem(elem_raw, "core::iter::IntoIterator::into_iter")?;
+        return Ok(Some(ir::CoreCallOp::SliceIterNew { elem }));
+    }
+
+    if matches!(
+        trait_item_path.as_str(),
+        "core::iter::traits::iterator::Iterator::next" | "core::iter::Iterator::next"
+    ) {
+        let sig = tcx.fn_sig(def_id).instantiate(tcx, fn_args).skip_norm_wip();
+        let sig = tcx.instantiate_bound_regions_with_erased(sig);
+        let [arg_raw] = sig.inputs() else {
+            return Ok(None);
+        };
+        let arg_norm = tcx
+            .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(*arg_raw))
+            .unwrap_or(*arg_raw);
+        let ty::Ref(_, self_raw, rustc_ast::Mutability::Mut) = *arg_norm.kind() else {
+            return Ok(None);
+        };
+        let self_norm = tcx
+            .try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(self_raw))
+            .unwrap_or(self_raw);
+        let ty::Adt(adt, adt_args) = *self_norm.kind() else {
+            return Ok(None);
+        };
+        if adt_args.len() != 2
+            || adt_args[0].as_region().is_none()
+            || !is_core_slice_iter_adt(tcx, adt)
+        {
+            return Ok(None);
+        }
+        let Some(elem_raw) = adt_args[1].as_type() else {
+            return Ok(None);
+        };
+        let Ok(Some(inst)) = ty::Instance::try_resolve(tcx, typing_env, def_id, fn_args) else {
+            return Err(format!(
+                "failed to resolve slice::Iter Iterator::next impl for `{}`",
+                tcx.def_path_str(def_id)
+            ));
+        };
+        if !matches!(inst.def, ty::InstanceKind::Item(did) if !did.is_local() && Some(did.krate) == sysroot_core_crate(tcx)) {
+            return Err(format!(
+                "slice::Iter Iterator::next resolved outside sysroot core: `{}`",
+                tcx.def_path_str(inst.def_id())
+            ));
+        }
+        let elem = validate_elem(elem_raw, "core::slice::Iter::next")?;
+        return Ok(Some(ir::CoreCallOp::SliceIterNext { elem }));
     }
 
     Ok(None)
@@ -419,6 +556,9 @@ pub(in crate::extract) fn core_call_op<'tcx>(
         return Ok(op);
     }
     if let Some(op) = try_manually_drop_core_call_op(tcx, typing_env, def_id, fn_args)? {
+        return Ok(op);
+    }
+    if let Some(op) = try_slice_iter_core_call_op(tcx, typing_env, def_id, fn_args)? {
         return Ok(op);
     }
     if let Some(op) = try_verify_sysroot_fmt_write_str_call(tcx, typing_env, def_id, fn_args)? {
@@ -1636,13 +1776,22 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 ty: ir::Ty::Int(IntTy { width: IntWidth::Isize, signed: false }),
             })
         }
+        "core::marker::<impl core::clone::Clone for core::marker::PhantomData<T>>::clone" => {
+            Ok(ir::CoreCallOp::ScalarClone { ty: ir::Ty::Unit })
+        }
+        "core::marker::<impl core::cmp::PartialEq for core::marker::PhantomData<T>>::eq" => {
+            Ok(ir::CoreCallOp::UnitPartialEq { is_ne: false })
+        }
+        "core::marker::<impl core::cmp::PartialEq for core::marker::PhantomData<T>>::ne" => {
+            Ok(ir::CoreCallOp::UnitPartialEq { is_ne: true })
+        }
         "core::clone::Clone::clone" => {
             let self_raw = fn_args
                 .first()
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing Self type argument in {path}"))?;
             let self_ty = ty(tcx, self_raw)?;
-            if matches!(self_ty, ir::Ty::Bool | ir::Ty::Char | ir::Ty::Int(_)) {
+            if matches!(self_ty, ir::Ty::Unit | ir::Ty::Bool | ir::Ty::Char | ir::Ty::Int(_)) {
                 Ok(ir::CoreCallOp::ScalarClone { ty: self_ty })
             } else {
                 Err(format!("unsupported core::clone::Clone::clone type {self_ty:?}"))

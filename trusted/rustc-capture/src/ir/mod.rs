@@ -29,7 +29,8 @@ pub use rvalues::{
 pub(crate) use rvalues::is_coerce_shared_struct_pair_v2;
 pub use serialize::{
     CensusItem, Compiler, Configuration, CrateType, DriverIdentity, DriverLinkage, ExcludedTrait,
-    Instantiation, Manifest, PanicStrategy, Program, Scope, SelectedBody, SourceFile, StdlibCrate,
+    Instantiation, Manifest, PanicStrategy, Program, Scope, SelectedBody, SelectedFamily,
+    SourceFile, StdlibCrate,
     Unsupported,
 };
 pub use terminators::{
@@ -39,7 +40,8 @@ pub use terminators::{
 #[cfg(test)]
 pub use types::check_use_retag;
 pub use types::{
-    AdtEnumTy, AdtTagEncoding, ConstLit, EnumTagRepr, EnumTy, FloatWidth, IntTy, IntWidth,
+    AdtEnumLayout, AdtEnumTy, AdtTagEncoding, ConstLit, EnumTagRepr, EnumTy, FloatWidth, IntTy,
+    IntWidth,
     KeyedEnum, MAX_SIMD_LANES, Mutability, OptionHandleNicheKind, RodataByte, SimdElemTy,
     StructTy, TbFreezeSpan, TbLocalFacts, Ty, UnionTy, check_enum_instance_ids,
     check_niche_option_handle_layout, check_synthetic_struct_ids, check_synthetic_union_ids, check_vec_layout, simd_admitted,

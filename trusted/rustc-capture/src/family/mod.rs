@@ -34,14 +34,16 @@ pub use hypotheses::{
     FamilySkelVal, HypClass, HypSpec, PredicateDisposition,
 };
 pub use ir::{
-    CalleeSlot, ConstParamKind, ConstParamSlot, FamilyArrayLen, FamilyBlock, FamilyBody,
-    FamilyConst, FamilyConstVal, FamilyCoreCallOp, FamilyGenArgs, FamilyGenericArg, FamilyOperand,
-    FamilyPlace, FamilyPlaceElem, FamilyRvalue, FamilySchema, FamilyStatement,
-    FamilyStructLayoutVal, FamilyTerminator, FamilyTy, LayoutSlot, StructReprKind, TyParamSlot,
+    CalleeSlot, CalleeSlotKind, ConstParamKind, ConstParamSlot, EnumLayoutSlot, FamilyArrayLen,
+    FamilyBlock, FamilyBody, FamilyConst, FamilyConstVal, FamilyCoreCallOp, FamilyEnumKind,
+    FamilyEnumLayoutVal, FamilyGenArgs, FamilyGenericArg, FamilyOperand, FamilyPlace,
+    FamilyPlaceElem, FamilyRvalue, FamilySchema, FamilyStatement, FamilyStructLayoutVal,
+    FamilyTerminator, FamilyTy, LayoutSlot, LayoutSlotTarget, StructReprKind, TyParamSlot,
 };
 pub use lean_emit::{
     emit_lean_epilogue, emit_lean_family, emit_lean_gen_args, emit_lean_prelude,
-    try_emit_lean_family, try_emit_lean_gen_args, validate_lean_namespace,
+    topo_sort_families, try_emit_lean_families_ordered, try_emit_lean_family,
+    try_emit_lean_gen_args, validate_lean_namespace,
 };
 pub use lower::{extract_closed_gen_args, lower_family};
 pub use parity::{

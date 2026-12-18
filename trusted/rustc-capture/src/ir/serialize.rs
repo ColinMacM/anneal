@@ -790,6 +790,13 @@ pub struct SelectedBody {
 }
 
 #[derive(Debug, Serialize)]
+pub struct SelectedFamily {
+    pub def_id: u32,
+    pub path: String,
+    pub slug: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Unsupported {
     pub def_id: u32,
     pub path: String,
@@ -809,6 +816,8 @@ pub struct Manifest {
     pub source_files: Vec<SourceFile>,
     pub census: Vec<CensusItem>,
     pub selected: Vec<SelectedBody>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_families: Vec<SelectedFamily>,
     pub unsupported: Vec<Unsupported>,
     pub program: Program,
 }

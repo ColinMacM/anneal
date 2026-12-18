@@ -377,7 +377,8 @@ matching `projectValFieldV2`. -/
       else none
     | _ :: _ => none
   | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
-  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceGet _ | .sliceIndexRange _ _
+  | .sliceGetUncheckedRange | .sliceGetUncheckedIndex | .sliceGet _
+  | .sliceIterNew _ | .sliceIterNext _ | .sliceIndexRange _ _
   | .sliceIndexRangeFrom _ _ | .sliceIsEmpty _ | .sliceSplitAt _ _
   | .sliceAsPtr _ | .sliceAsMutPtr _
   | .sliceFromRawParts _ | .sliceFromRawPartsMut _

@@ -1467,6 +1467,7 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
     | _, _ => .ok []
   | .sliceLen, _ | .sliceGetUncheckedRangeTo, _ | .sliceGetUncheckedRangeFrom, _
   | .sliceGetUncheckedRange, _ | .sliceGetUncheckedIndex, _ | .sliceGet _, _
+  | .sliceIterNew _, _
   | .sliceIndexRange _ _, _ | .sliceIndexRangeFrom _ _, _
   | .sliceIsEmpty _, _ | .sliceSplitAt _ _, _
   | .sliceAsPtr _, _ | .sliceAsMutPtr _, _
@@ -1486,6 +1487,21 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
     .ok (outer ++ inner1 ++ inner2)
   | .refSlicePartialEq _ _, _ =>
     .ok (argRefValAccesses mem argVals)
+  | .sliceIterNext elem, [(.ref .mut iterTy, .ptr p)] =>
+    let iterAccesses :=
+      match p.allocId, layoutOfTyV2 iterTy with
+      | some aid, some lay =>
+        [{ kind := .read, allocId := aid, offset := p.offsetBytes.toNat
+           size := lay.size },
+         { kind := .write, allocId := aid, offset := p.offsetBytes.toNat
+           size := lay.size }]
+      | _, _ => []
+    let sliceAccesses :=
+      match loadRefPointeeV2 mem iterTy p with
+      | .ok (.tuple [.slicePtr sp len]) =>
+        refValAccesses mem (.ref .shared (.slice elem)) (.slicePtr sp len)
+      | _ => []
+    .ok (iterAccesses ++ sliceAccesses)
   | _, _ => .error .unsupported
 
 noncomputable def stepAccessesV2 (p : Program) (body : Body) (frame : FrameState)

@@ -489,6 +489,72 @@ noncomputable def execMemReplace (m : MemoryState) (ty : MirTy) (p : PtrVal)
                   | .error k => .error k
                   | .ok m1 => .ok (oldVal, m1)
 
+/-- Whether `ty` is a synthetic 1-field `MirTy.struct_` modeling
+`core::slice::Iter<'a, elem>` (size 16, alignment 8, single field
+`.ref .shared (.slice elem)` at byte offset `0`). -/
+noncomputable def isSliceIterStructV2 (ty elem : MirTy) : Bool :=
+  match ty with
+  | .struct_ l [.ref .shared (.slice fieldElem)] =>
+    MirTy.beq elem fieldElem &&
+      Nat.beq l.size 16 &&
+      Nat.beq l.alignLog2 3 &&
+      (match l.fieldOffsets with | [0] => true | _ => false) &&
+      (match layoutOfTyV2 ty with
+       | some ⟨16, 3⟩ => true
+       | _ => false)
+  | _ => false
+
+/-- Execute `<core::slice::Iter<'a, elem> as core::iter::Iterator>::next(&mut self) -> Option<&'a elem>`. -/
+noncomputable def execSliceIterNext (m : MemoryState) (elem : MirTy)
+    (iterTy : MirTy) (selfPtr : PtrVal) (dstTy : MirTy) :
+    Except FaultKind (Val × MemoryState) :=
+  match dstTy with
+  | .option (.ref .shared outElem) =>
+    if !(isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem ||
+          isSharedRefStructOrEnumTy elem) ||
+        !MirTy.beq elem outElem ||
+        !isSliceIterStructV2 iterTy elem then
+      .error .unsupported
+    else
+      match layoutOfTyV2 elem with
+      | none => .error .unsupported
+      | some elemLay =>
+        match refValidInMem m .mut iterTy (.ptr selfPtr) with
+        | .error k => .error k
+        | .ok () =>
+          match selfPtr.allocId with
+          | none => .error .undefined
+          | some aid =>
+            let place : MemPlace := ⟨aid, selfPtr.offsetBytes.toNat⟩
+            match loadIndirectV2 m iterTy place with
+            | .error k => .error k
+            | .ok none => .error .undefined
+            | .ok (some (.tuple [.slicePtr p len])) =>
+              if Nat.beq len.toNat 0 then
+                .ok (.optionVal none, m)
+              else
+                let sliceDisjoint :=
+                  match p.allocId with
+                  | some sAid =>
+                    spanDisjoint
+                      (true, aid, selfPtr.offsetBytes.toNat, 16)
+                      (false, sAid, p.offsetBytes.toNat,
+                        len.toNat * elemLay.size)
+                  | none => true
+                if !sliceDisjoint then
+                  .error .undefined
+                else
+                  match ptrAddInMem m elemLay.size p 1 with
+                  | .error k => .error k
+                  | .ok p' =>
+                    let len' := UInt64.ofNat (len.toNat - 1)
+                    match storeIndirectV2 m iterTy place
+                        (.tuple [.slicePtr p' len']) with
+                    | .error k => .error k
+                    | .ok m' => .ok (.optionVal (some (.ptr p)), m')
+            | .ok (some _) => .error .unsupported
+  | _ => .error .unsupported
+
 /-- Validate and read one mutable `&mut ty` endpoint of `core::mem::swap`.
 Returns `(some place, val)` for a provenance-bearing allocation and
 `(none, val)` for a non-null aligned provenance-free zero-sized pointer. -/
@@ -1394,6 +1460,8 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
       .error .unsupported
     else
       execMemReplace m (.option inner) p (.optionVal none)
+  | .sliceIterNext elem, [(.ref .mut iterTy, .ptr selfPtr)] =>
+    execSliceIterNext m elem iterTy selfPtr dstTy
   -- `<Result<ok, err> as Try>::branch` (`library/core/src/result.rs:2177-2182`,
   -- `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
   -- "Ok(v) => ControlFlow::Continue(v), Err(e) => ControlFlow::Break(Err(e))".
@@ -1678,20 +1746,22 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
       | _, .error k => .error k
       | .ok (), .ok () => .ok (.bool (!isNe), m)
   | .scalarClone ty, [(.ref .shared pt, .ptr p)] =>
-    let isPrim : Bool :=
-      match ty with
-      | .bool | .char | .int _ _ => true
-      | _ => false
-    if !isPrim || !MirTy.beq ty pt || !MirTy.beq dstTy ty then
+    if !isArrayEqElemSupported ty || !MirTy.beq ty pt || !MirTy.beq dstTy ty then
       .error .unsupported
     else
-      match p.allocId with
-      | none => .error .undefined
-      | some aid =>
-        match loadIndirectV2 m ty ⟨aid, p.offsetBytes.toNat⟩ with
-        | .error k => .error k
-        | .ok (some v) => .ok (v, m)
-        | .ok none => .error .undefined
+      match refValidInMem m .shared ty (.ptr p) with
+      | .error k => .error k
+      | .ok () =>
+        if MirTy.beq ty .unit then
+          .ok (.unit, m)
+        else
+          match p.allocId with
+          | none => .error .undefined
+          | some aid =>
+            match loadIndirectV2 m ty ⟨aid, p.offsetBytes.toNat⟩ with
+            | .error k => .error k
+            | .ok (some v) => .ok (v, m)
+            | .ok none => .error .undefined
   | .ptrWriteUnaligned ty, [(.rawPtr argMut argPt, .ptr p), (valTy, v)] =>
     if !Mutability.beq argMut .mut || !MirTy.beq ty argPt ||
         !MirTy.beq ty valTy || !MirTy.beq dstTy .unit || isUnsizedTy ty ||

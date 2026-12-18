@@ -243,16 +243,44 @@ private theorem sliceNonIntBody_shared_of_mut
                     (fun vis v r hv => recOwnedValidAtV2_shared_of_mut _ vis elem v r hv)
                     [a.allocId] vs vis' hA]
 
+private theorem sharedRefPtrValidInMem_shared_of_mut
+    {m : MemoryState} {pointee : MirTy} {p : PtrVal}
+    (h : sharedRefPtrValidInMem m .mut pointee p = .ok ()) :
+    sharedRefPtrValidInMem m .shared pointee p = .ok () := by
+  unfold sharedRefPtrValidInMem at h; unfold sharedRefPtrValidInMem
+  cases hLay : layoutOfTyV2 pointee with
+  | none => rw [hLay] at h; cases h
+  | some lay =>
+    cases hAid : p.allocId with
+    | none => rw [hLay, hAid] at h; cases h
+    | some aid =>
+      rw [hLay, hAid] at h; dsimp only at h; dsimp only
+      cases hFind : findAllocation aid m.allocations with
+      | none => rw [hFind] at h; dsimp only at h; cases h
+      | some a =>
+        rw [hFind] at h; dsimp only at h; dsimp only
+        let ⟨hG, h1⟩ := ite_err_eq_ok h
+        let ⟨_, h2⟩ := ite_err_eq_ok h1
+        rw [ite_bool_false hG,
+          ite_bool_false (rfl : (Mutability.beq .shared .mut && Nat.blt 0 lay.size &&
+            !Mutability.beq a.mutability .mut) = false)]
+        exact h2
+
 private theorem refPtrBody_shared_of_mut
     {m : MemoryState} {pointee : MirTy} {p : PtrVal}
     (h : refPtrBody m .mut pointee p = .ok ()) :
     refPtrBody m .shared pointee p = .ok () := by
   unfold refPtrBody at h; unfold refPtrBody
-  have hMutF : (isSharedRefStructOrEnumTy pointee && Mutability.beq .mut .shared) = false := by
-    simp [Mutability.beq]
-  rw [ite_bool_false hMutF] at h
-  let ⟨hSup, h0⟩ := ite_err_eq_ok h
-  rw [ite_bool_false hSup]
+  cases hSup : (!isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee)
+  case true =>
+    rw [hSup, ite_bool_true rfl] at h; rw [ite_bool_true rfl]
+    cases hSh : isSharedRefStructOrEnumTy pointee with
+    | false => rw [hSh, ite_bool_false rfl] at h; cases h
+    | true =>
+      rw [hSh, ite_bool_true rfl] at h; rw [ite_bool_true rfl]
+      exact sharedRefPtrValidInMem_shared_of_mut h
+  rw [hSup, ite_bool_false rfl] at h; rw [ite_bool_false rfl]
+  have h0 := h
   cases hLay : layoutOfTyV2 pointee with
   | none => rw [hLay] at h0; dsimp only at h0; cases h0
   | some lay =>
@@ -569,20 +597,14 @@ theorem refsStayInCallerMem_of_refValid {cm : CallerMemory}
                 unfold refPtrBody entryMemoryWithCaller at h
                 split at h
                 · split at h
-                  · rename_i hSh
-                    have hSh1 : isSharedRefStructOrEnumTy pt = true := (Bool.and_eq_true _ _ |>.mp hSh).1
-                    cases pt with
-                    | str | slice _ => cases hSh1
-                    | _ =>
-                      unfold sharedRefValValidInMem at h
-                      rw [ite_bool_true hSh1] at h
-                      cases hLay : layoutOfTyV2 _ with
-                      | none => rw [hLay] at h; cases h
-                      | some lay =>
-                        rw [hLay] at h; dsimp only at h
-                        cases hF : findAllocation aid cm.allocations with
-                        | none => rw [hF] at h; cases h
-                        | some a => exact ⟨a, rfl⟩
+                  · unfold sharedRefPtrValidInMem at h
+                    cases hLay : layoutOfTyV2 pt with
+                    | none => rw [hLay] at h; cases h
+                    | some lay =>
+                      rw [hLay] at h; dsimp only at h
+                      cases hF : findAllocation aid cm.allocations with
+                      | none => rw [hF] at h; dsimp only at h; cases h
+                      | some a => exact ⟨a, rfl⟩
                   · cases h
                 · rename_i _
                   cases hLay : layoutOfTyV2 pt with
@@ -699,6 +721,7 @@ theorem refsStayInCallerMem_of_refValid {cm : CallerMemory}
                     | none => rw [hLay] at h; cases h
                     | some lay =>
                       rw [hLay] at h; dsimp only at h
+                      let ⟨_, h⟩ := ite_err_eq_ok h
                       cases hRes : sliceRefRawCheck (entryMemoryWithCaller cm)
                           false lay.size lay.alignLog2
                           ⟨some aid, pOff, pW⟩ len with

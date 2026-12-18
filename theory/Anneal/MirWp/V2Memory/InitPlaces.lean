@@ -584,22 +584,38 @@ private theorem sharedRefValValidInMem_allocations_eq {m1 m2 : MemoryState}
             | none => rfl
             | some lay =>
               dsimp only
-              rw [sliceRefRawCheck_allocations_eq hEq]
-              cases sliceRefRawCheck m2 false lay.size lay.alignLog2 p len with
-              | error _ => rfl
-              | ok optAlloc =>
-                dsimp only
-                split
-                · rfl
-                · cases optAlloc with
-                  | none => rfl
-                  | some a =>
-                    dsimp only
-                    split
-                    · cases decodeElemsV2 elem a.bytes lay.size p.offsetBytes.toNat len.toNat with
-                      | error _ => rfl
-                      | ok vs => exact checkAllValsWith_congr (fun v => sharedRefValValidInMem_allocations_eq hEq fuel elem v) vs
-                    · rfl
+              split
+              · rfl
+              · rw [sliceRefRawCheck_allocations_eq hEq]
+                cases sliceRefRawCheck m2 false lay.size lay.alignLog2 p len with
+                | error _ => rfl
+                | ok optAlloc =>
+                  dsimp only
+                  split
+                  · rfl
+                  · cases optAlloc with
+                    | none => rfl
+                    | some a =>
+                      dsimp only
+                      split
+                      · cases decodeElemsV2 elem a.bytes lay.size p.offsetBytes.toNat len.toNat with
+                        | error _ => rfl
+                        | ok vs => exact checkAllValsWith_congr (fun v => sharedRefValValidInMem_allocations_eq hEq fuel elem v) vs
+                      · cases validateSliceElemsV2 elem a.bytes lay.size p.offsetBytes.toNat len.toNat with
+                        | error _ => rfl
+                        | ok u =>
+                          cases u
+                          dsimp only
+                          split
+                          · rfl
+                          · cases decodeElemsV2 elem a.bytes lay.size p.offsetBytes.toNat len.toNat with
+                            | error _ => rfl
+                            | ok vs =>
+                              dsimp only
+                              rw [hEq, recAllValsV2_congr
+                                (fun vis v => recOwnedValidAtV2_allocations_eq hEq false
+                                  (m2.allocations.length + 2) vis elem v)
+                                [a.allocId] vs]
           | _ => rfl
         | ptr p =>
           change (if isSharedRefStructOrEnumTy pt then
@@ -684,6 +700,37 @@ private theorem sharedRefValValidInMem_allocations_eq {m1 m2 : MemoryState}
       | _ => rfl
     | _ => rfl
 
+private theorem sharedRefPtrValidInMem_allocations_eq {m1 m2 : MemoryState}
+    (hEq : m1.allocations = m2.allocations) (reqMut : Mutability) (pt : MirTy)
+    (p : PtrVal) :
+    sharedRefPtrValidInMem m1 reqMut pt p =
+      sharedRefPtrValidInMem m2 reqMut pt p := by
+  unfold sharedRefPtrValidInMem
+  cases layoutOfTyV2 pt with
+  | none => rfl
+  | some lay =>
+    cases p.allocId with
+    | none => rfl
+    | some aid =>
+      dsimp only
+      rw [hEq]
+      cases findAllocation aid m2.allocations with
+      | none => rfl
+      | some a =>
+        dsimp only
+        split
+        · rfl
+        · split
+          · rfl
+          · cases decodeValV2 profileV2TargetEndian pt
+                ((a.bytes.drop p.offsetBytes.toNat).take lay.size) with
+            | error _ => rfl
+            | ok o =>
+              cases o with
+              | none => rfl
+              | some dv =>
+                exact sharedRefValValidInMem_allocations_eq hEq (m2.allocations.length + 3) pt dv
+
 private theorem refPtrBody_allocations_eq {m1 m2 : MemoryState}
     (hEq : m1.allocations = m2.allocations) (reqMut : Mutability) (pt : MirTy)
     (p : PtrVal) :
@@ -691,8 +738,7 @@ private theorem refPtrBody_allocations_eq {m1 m2 : MemoryState}
   unfold refPtrBody
   split
   · split
-    · rw [hEq]
-      exact sharedRefValValidInMem_allocations_eq hEq _ _ _
+    · exact sharedRefPtrValidInMem_allocations_eq hEq reqMut pt p
     · rfl
   rw [hEq]
   cases layoutOfTyV2 pt with

@@ -21,6 +21,7 @@ use rustc_hir::{
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::{def_id::LocalDefId, sym};
 
+pub(crate) use self::exclusion::ExclusionIndex;
 pub(super) use self::{collisions::*, consts::*, exclusion::*, stubs::*};
 use crate::{extract, tripwires};
 
@@ -419,12 +420,24 @@ pub(super) fn whole_crate_item(
         // projection for normalization to resolve.
         // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/compiler/rustc_type_ir/src/binder.rs#L665-L673
         DefKind::Enum => {
-            extract::ty(tcx, tcx.type_of(def).instantiate_identity().skip_norm_wip()).map(|_| ())
+            check_non_callable_attrs(
+                tcx,
+                def,
+                ExtraAttr::Repr,
+                "whole-crate obligation is unsupported: Enum",
+            )?;
+            let is_generic = tcx
+                .generics_of(def)
+                .own_params
+                .iter()
+                .any(|p| !matches!(p.kind, ty::GenericParamDefKind::Lifetime));
+            if is_generic {
+                crate::family::lower::admit_generic_adt_decl(tcx, def)
+            } else {
+                extract::ty(tcx, tcx.type_of(def).instantiate_identity().skip_norm_wip())
+                    .map(|_| ())
+            }
         }
-        // As for `Enum`, `instantiate_identity` keeps a generic struct's own
-        // parameters, so `extract::ty` refuses it, as it refuses structs
-        // with `Drop`, unsafe or interior-mutable fields, unmodeled
-        // representations, and unsupported (including recursive) fields.
         DefKind::Struct => {
             check_non_callable_attrs(
                 tcx,
@@ -432,7 +445,17 @@ pub(super) fn whole_crate_item(
                 ExtraAttr::Repr,
                 "whole-crate obligation is unsupported: Struct",
             )?;
-            extract::ty(tcx, tcx.type_of(def).instantiate_identity().skip_norm_wip()).map(|_| ())
+            let is_generic = tcx
+                .generics_of(def)
+                .own_params
+                .iter()
+                .any(|p| !matches!(p.kind, ty::GenericParamDefKind::Lifetime));
+            if is_generic {
+                crate::family::lower::admit_generic_adt_decl(tcx, def)
+            } else {
+                extract::ty(tcx, tcx.type_of(def).instantiate_identity().skip_norm_wip())
+                    .map(|_| ())
+            }
         }
         DefKind::Union => {
             check_non_callable_attrs(
