@@ -1132,7 +1132,7 @@ noncomputable def bodyMixesRefsAndRawPtrsV2 (body : Body) : Bool :=
 `&&T` exists only as an intra-body local, keeping 1-level entry and return
 reference checks complete. -/
 noncomputable def isTopLevelMutSharedRefParamV2 : MirTy → Bool
-  | .ref .mut pt => isSharedRefStructOrEnumTy pt
+  | .ref .mut pt => isSharedRefStructOrEnumTy pt || isMutRefOnlyStructTyV2 pt
   | _ => false
 
 noncomputable def isMutSharedRefLocalV2 (bodyLocals : List MirTy)

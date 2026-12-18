@@ -274,7 +274,7 @@ private theorem refPtrBody_shared_of_mut
   cases hSup : (!isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee)
   case true =>
     rw [hSup, ite_bool_true rfl] at h; rw [ite_bool_true rfl]
-    cases hSh : isSharedRefStructOrEnumTy pointee with
+    cases hSh : (isSharedRefStructOrEnumTy pointee || isMutRefOnlyStructTyV2 pointee) with
     | false => rw [hSh, ite_bool_false rfl] at h; cases h
     | true =>
       rw [hSh, ite_bool_true rfl] at h; rw [ite_bool_true rfl]

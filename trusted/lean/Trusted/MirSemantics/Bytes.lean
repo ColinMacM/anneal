@@ -2385,6 +2385,14 @@ noncomputable def sharedRefValValidInMem (m : MemoryState) :
                           [a.allocId] vs with
                       | .ok _ => .ok ()
                       | .error k => .error k
+  | fuel + 1, .ref .mut pt, .ptr p =>
+    ptrValidInMemFromV2 m true [] pt p
+  | fuel + 1, .ref .mut .str, .slicePtr p len =>
+    match sliceFromRawPartsCheck m true 1 0 p len with
+    | .ok _ => .ok ()
+    | .error k => .error k
+  | fuel + 1, .ref .mut (.slice elem), .slicePtr p len =>
+    sliceValidInMemFromV2 m true [] elem p len
   | fuel + 1, .struct_ _ fs, .tuple vs =>
     checkAllFieldsWith (sharedRefValValidInMem m fuel) fs vs
   | fuel + 1, .adtEnum _ vs, .adtVal i pv =>
@@ -2627,7 +2635,7 @@ noncomputable def refValidInMem (m : MemoryState) (reqMut : Mutability)
             | .error k => .error k
   | _, .ptr p =>
     if !isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee then
-      if isSharedRefStructOrEnumTy pointee then
+      if isSharedRefStructOrEnumTy pointee || isMutRefOnlyStructTyV2 pointee then
         sharedRefPtrValidInMem m reqMut pointee p
       else
         .error .unsupported

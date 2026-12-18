@@ -562,6 +562,56 @@ private theorem checkAllFieldsWith_congr {f g : MirTy → Val → Except FaultKi
   | [], _ :: _ => rfl
   | _ :: _, [] => rfl
 
+private theorem sliceValidInMemFromV2_allocations_eq_aux {m1 m2 : MemoryState}
+    (hEq : m1.allocations = m2.allocations) (isMut : Bool)
+    (outerVis : List AllocId) (elem : MirTy) (p : PtrVal) (len : UInt64) :
+    sliceValidInMemFromV2 m1 isMut outerVis elem p len =
+      sliceValidInMemFromV2 m2 isMut outerVis elem p len := by
+  unfold sliceValidInMemFromV2
+  split
+  · rfl
+  · cases layoutOfTyV2 elem with
+    | none => rfl
+    | some lay =>
+      dsimp only
+      cases elem with
+      | int _ _ => rw [sliceFromRawPartsCheck_allocations_eq hEq]
+      | _ =>
+        dsimp only
+        split
+        · rfl
+        · rw [sliceRefRawCheck_allocations_eq hEq]
+          cases sliceRefRawCheck m2 isMut lay.size lay.alignLog2 p len with
+          | error _ => rfl
+          | ok optAlloc =>
+            dsimp only
+            split
+            · rfl
+            · cases optAlloc with
+              | none => rfl
+              | some a =>
+                dsimp only
+                split
+                · first
+                    | rfl
+                    | rw [refChunksValidWith_congr
+                        (refPointeeBytesValidV2_allocations_eq hEq isMut (a.allocId :: outerVis) _)]
+                · cases validateSliceElemsV2 _ a.bytes lay.size p.offsetBytes.toNat len.toNat with
+                  | error _ => rfl
+                  | ok u =>
+                    cases u
+                    dsimp only
+                    split
+                    · rfl
+                    · cases decodeElemsV2 _ a.bytes lay.size p.offsetBytes.toNat len.toNat with
+                      | error _ => rfl
+                      | ok vs =>
+                        dsimp only
+                        rw [hEq, recAllValsV2_congr
+                          (fun vis v => recOwnedValidAtV2_allocations_eq hEq isMut
+                            (m2.allocations.length + 2) vis _ v)
+                          (a.allocId :: outerVis) vs]
+
 private theorem sharedRefValValidInMem_allocations_eq {m1 m2 : MemoryState}
     (hEq : m1.allocations = m2.allocations) :
     ∀ fuel ty v, sharedRefValValidInMem m1 fuel ty v = sharedRefValValidInMem m2 fuel ty v
@@ -570,7 +620,24 @@ private theorem sharedRefValValidInMem_allocations_eq {m1 m2 : MemoryState}
     cases ty with
     | ref mKind pt =>
       cases mKind with
-      | «mut» => rfl
+      | «mut» =>
+        cases v with
+        | ptr p =>
+          cases pt with
+          | str | slice _ => rfl
+          | _ =>
+            change ptrValidInMemFromV2 m1 true [] _ p = ptrValidInMemFromV2 m2 true [] _ p
+            exact ptrValidInMemFromV2_allocations_eq hEq true [] _ p
+        | slicePtr p len =>
+          cases pt with
+          | str =>
+            unfold sharedRefValValidInMem
+            rw [sliceFromRawPartsCheck_allocations_eq hEq]
+          | slice elem =>
+            unfold sharedRefValValidInMem
+            exact sliceValidInMemFromV2_allocations_eq_aux hEq true [] elem p len
+          | _ => rfl
+        | _ => rfl
       | shared =>
         cases v with
         | slicePtr p len =>

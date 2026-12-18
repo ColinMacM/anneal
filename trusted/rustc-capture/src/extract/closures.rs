@@ -286,7 +286,10 @@ pub(super) fn closure_ty<'tcx>(
         || (closure_kind == ty::ClosureKind::FnMut
             && struct_ty.is_shared_ref_struct_or_enum()
             && current_aliasing_mode() != ir::AliasingMode::TreeBorrowsV3
-            && closure_fn_mut_body_is_readonly(tcx, local_def)?);
+            && closure_fn_mut_body_is_readonly(tcx, local_def)?)
+        || (closure_kind == ty::ClosureKind::FnMut
+            && struct_ty.is_mut_ref_only_struct_v2()
+            && current_aliasing_mode() != ir::AliasingMode::TreeBorrowsV3);
     if !allowed_env {
         return Err(format!(
             "by-reference or raw-pointer upvars are unsupported for {closure_kind:?} closures \

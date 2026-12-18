@@ -60,8 +60,8 @@ use super::{
     },
     ir::{
         CalleeSlot, CalleeSlotKind, ConstParamKind, ConstParamSlot, EnumLayoutSlot, FamilyArrayLen,
-        FamilyBlock, FamilyBody, FamilyCallVia, FamilyConst, FamilyConstVal, FamilyCoreCallOp,
-        FamilyEnumKind, FamilyFnTraitKind,
+        FamilyBlock, FamilyBody, FamilyCallVia, FamilyConst, FamilyConstBinOp, FamilyConstExpr,
+        FamilyConstUnOp, FamilyConstVal, FamilyCoreCallOp, FamilyEnumKind, FamilyFnTraitKind,
         FamilyEnumLayoutVal, FamilyGenArgs, FamilyGenericArg, FamilyOperand, FamilyPlace,
         FamilyPlaceElem, FamilyRvalue, FamilySchema, FamilyStatement, FamilyStructLayoutVal,
         FamilyTerminator, FamilyTy, LayoutSlot, LayoutSlotTarget, StructReprKind, TyParamSlot,
@@ -567,6 +567,7 @@ impl<'tcx> LoweringCtx<'tcx> {
         let mut fields = Vec::new();
         let mut all_owned = true;
         let mut all_shared_ref = true;
+        let mut all_mut_ref_only = true;
         for upvar in closure_args.as_closure().upvar_tys() {
             if crate::extract::mentions_closure(upvar) {
                 return Err(format!("generic closure `{closure_path}` captures another closure"));
@@ -591,6 +592,9 @@ impl<'tcx> LoweringCtx<'tcx> {
             if check_closure_shared_ref_upvar_family_ty(&field_fty).is_err() {
                 all_shared_ref = false;
             }
+            if check_closure_mut_ref_upvar_family_ty(&field_fty).is_err() {
+                all_mut_ref_only = false;
+            }
             fields.push(field_fty);
         }
         let allowed_env = all_owned
@@ -598,7 +602,8 @@ impl<'tcx> LoweringCtx<'tcx> {
             || (closure_kind == ty::ClosureKind::Fn && all_shared_ref)
             || (closure_kind == ty::ClosureKind::FnMut
                 && all_shared_ref
-                && crate::extract::closure_fn_mut_body_is_readonly(self.tcx, closure_local)?);
+                && crate::extract::closure_fn_mut_body_is_readonly(self.tcx, closure_local)?)
+            || (closure_kind == ty::ClosureKind::FnMut && all_mut_ref_only);
         if !allowed_env {
             return Err(format!(
                 "by-reference or raw-pointer upvars are unsupported for {closure_kind:?} \
@@ -1191,15 +1196,20 @@ impl<'tcx> LoweringCtx<'tcx> {
             .tcx
             .try_normalize_erasing_regions(self.typing_env, ty::Unnormalized::new(ct))
             .map_err(|_| format!("unnormalizable array length `{ct:?}`"))?;
+        let usize_kind = ConstParamKind::Int(IntTy { width: IntWidth::Isize, signed: false });
         match ct.kind() {
             ty::ConstKind::Param(p) => {
                 let &(slot, kind) = self.const_index_to_slot.get(&p.index).ok_or_else(|| {
                     format!("unmapped const parameter `{p:?}` in `{}`", self.def_path)
                 })?;
-                if kind != ConstParamKind::Int(IntTy { width: IntWidth::Isize, signed: false }) {
+                if kind != usize_kind {
                     return Err(format!("array length parameter `{}` must be `usize`", p.name));
                 }
                 Ok(FamilyArrayLen::ConstParam(slot))
+            }
+            ty::ConstKind::Unevaluated(uv) if ct.has_non_region_param() => {
+                let expr = self.lower_unevaluated_const_expr(uv, usize_kind)?;
+                Ok(FamilyArrayLen::Expr(Box::new(expr)))
             }
             _ => {
                 let len = ct
@@ -1210,6 +1220,415 @@ impl<'tcx> LoweringCtx<'tcx> {
                 Ok(FamilyArrayLen::Concrete(len_usize))
             }
         }
+    }
+
+    /// Lower a pure straight-line unevaluated generic const expression
+    /// (`tcx.mir_for_ctfe(uv.def)`, e.g. `N + 1`, `N * M`, `2 * N - 1`,
+    /// `(N as u64) + 1`) into a [`FamilyConstExpr`] over `GenArgs.consts`.
+    /// Any loop, branch, function call, raw pointer, or unmodeled operation
+    /// fails closed.
+    fn lower_unevaluated_const_expr(
+        &self,
+        uv: ty::UnevaluatedConst<'tcx>,
+        expected_kind: ConstParamKind,
+    ) -> Result<FamilyConstExpr, String> {
+        let tcx = self.tcx;
+        let Some(local_def) = uv.def.as_local() else {
+            return Err(format!(
+                "external unevaluated generic const `{}` is unsupported",
+                canonical_def_path(tcx, uv.def)
+            ));
+        };
+        check_local_def_not_shadowing_external_crate(tcx, local_def, "generic const expr")?;
+        if !tcx.is_mir_available(uv.def) {
+            return Err(format!(
+                "CTFE MIR is unavailable for generic const expr `{}`",
+                canonical_def_path(tcx, uv.def)
+            ));
+        }
+        if ctfe::def_requires_caller_location(tcx, uv.def) {
+            return Err(format!(
+                "#[track_caller] generic const expr `{}` is unsupported",
+                canonical_def_path(tcx, uv.def)
+            ));
+        }
+
+        // Map callee-local const parameter indices through `uv.args` into our
+        // caller's `const_index_to_slot` (or concrete `FamilyConstVal`).
+        #[derive(Clone)]
+        enum SubConst {
+            Slot(usize, ConstParamKind),
+            Lit(FamilyConstVal, ConstParamKind),
+        }
+        let mut callee_params = Vec::new();
+        collect_params_in_order(tcx, uv.def, &mut callee_params);
+        let mut param_map: BTreeMap<u32, SubConst> = BTreeMap::new();
+        for (idx, arg) in uv.args.iter().enumerate() {
+            if let Some(c) = arg.as_const() {
+                let c = tcx
+                    .try_normalize_erasing_regions(self.typing_env, ty::Unnormalized::new(c))
+                    .map_err(|_| format!("unnormalizable const arg `{c:?}` in const expr"))?;
+                let Some(param_def) = callee_params.get(idx) else {
+                    continue;
+                };
+                let c_ty = self.normalize_ty(
+                    tcx.type_of(param_def.def_id).instantiate(tcx, uv.args).skip_normalization(),
+                )?;
+                let Some(ck) = classify_const_param_ty(c_ty) else {
+                    continue;
+                };
+                match c.kind() {
+                    ty::ConstKind::Param(p) => {
+                        let &(slot, kind) = self.const_index_to_slot.get(&p.index).ok_or_else(
+                            || {
+                                format!(
+                                    "unmapped const parameter `{p:?}` in const expr `{}`",
+                                    canonical_def_path(tcx, uv.def)
+                                )
+                            },
+                        )?;
+                        param_map.insert(idx as u32, SubConst::Slot(slot, kind));
+                    }
+                    _ if !c.has_non_region_param() => {
+                        let val = extract_const_val(tcx, c, ck)?;
+                        param_map.insert(idx as u32, SubConst::Lit(val, ck));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "nested unevaluated const arg `{c:?}` in generic const expr `{}`",
+                            canonical_def_path(tcx, uv.def)
+                        ));
+                    }
+                }
+            }
+        }
+
+        let body = tcx.mir_for_ctfe(uv.def);
+        if body.tainted_by_errors.is_some() || body.coroutine.is_some() {
+            return Err(format!(
+                "tainted or coroutine CTFE MIR in generic const expr `{}`",
+                canonical_def_path(tcx, uv.def)
+            ));
+        }
+
+        #[derive(Clone)]
+        enum SymVal {
+            Expr(FamilyConstExpr),
+            CheckedPair(FamilyConstExpr),
+            AssertCond,
+        }
+
+        let subst_ty = |raw: ty::Ty<'tcx>| -> Result<ty::Ty<'tcx>, String> {
+            let instantiated =
+                ty::EarlyBinder::bind(raw).instantiate(tcx, uv.args).skip_normalization();
+            self.normalize_ty(instantiated)
+        };
+
+        let read_operand = |op: &mir::Operand<'tcx>,
+                            env: &BTreeMap<usize, SymVal>|
+         -> Result<FamilyConstExpr, String> {
+            match op {
+                mir::Operand::Copy(p) | mir::Operand::Move(p) => {
+                    let lid = p.local.as_usize();
+                    let val = env.get(&lid).ok_or_else(|| {
+                        format!(
+                            "uninitialized local _{lid} in generic const expr `{}`",
+                            canonical_def_path(tcx, uv.def)
+                        )
+                    })?;
+                    match (p.projection.as_slice(), val) {
+                        ([], SymVal::Expr(e)) => Ok(e.clone()),
+                        ([mir::ProjectionElem::Field(fi, _)], SymVal::CheckedPair(e))
+                            if fi.as_usize() == 0 =>
+                        {
+                            Ok(e.clone())
+                        }
+                        _ => Err(format!(
+                            "unsupported place `{p:?}` in generic const expr `{}`",
+                            canonical_def_path(tcx, uv.def)
+                        )),
+                    }
+                }
+                mir::Operand::Constant(c) => {
+                    let raw_ty = subst_ty(c.const_.ty())?;
+                    let kind = classify_const_param_ty(raw_ty).ok_or_else(|| {
+                        format!("non-scalar const `{c:?}` of type `{raw_ty:?}` in const expr")
+                    })?;
+                    match c.const_ {
+                        mir::Const::Ty(_, ct) => match ct.kind() {
+                            ty::ConstKind::Param(p) => match param_map.get(&p.index) {
+                                Some(SubConst::Slot(slot, k)) => {
+                                    Ok(FamilyConstExpr::ConstParam { slot: *slot, kind: *k })
+                                }
+                                Some(SubConst::Lit(val, k)) => {
+                                    Ok(FamilyConstExpr::Lit { val: *val, kind: *k })
+                                }
+                                None => Err(format!(
+                                    "unmapped const param `{p:?}` in generic const expr `{}`",
+                                    canonical_def_path(tcx, uv.def)
+                                )),
+                            },
+                            _ if !ct.has_non_region_param() => {
+                                let val = extract_const_val(tcx, ct, kind)?;
+                                Ok(FamilyConstExpr::Lit { val, kind })
+                            }
+                            _ => Err(format!(
+                                "nested unevaluated const `{ct:?}` in generic const expr"
+                            )),
+                        },
+                        mir::Const::Val(cv, _) => {
+                            let mono_env = TypingEnv::fully_monomorphized();
+                            let ir_ty = kind.to_ir_ty();
+                            let lit = decode_closed_const_lit(tcx, mono_env, cv, raw_ty, &ir_ty)?;
+                            let ConstLit::Scalar { bits } = lit else {
+                                return Err("non-scalar literal in generic const expr".to_owned());
+                            };
+                            let val = match kind {
+                                ConstParamKind::Int(ity) if ity.signed => {
+                                    let w = ity.width.bits();
+                                    let s = if w == 128 {
+                                        bits as i128
+                                    } else {
+                                        let sh = 128 - w;
+                                        ((bits << sh) as i128) >> sh
+                                    };
+                                    FamilyConstVal::Signed(s)
+                                }
+                                _ => FamilyConstVal::Unsigned(bits),
+                            };
+                            Ok(FamilyConstExpr::Lit { val, kind })
+                        }
+                        mir::Const::Unevaluated(inner_uv, _) => {
+                            let inner = ty::EarlyBinder::bind(inner_uv.shrink())
+                                .instantiate(tcx, uv.args)
+                                .skip_normalization();
+                            self.lower_unevaluated_const_expr(inner, kind)
+                        }
+                    }
+                }
+                other => Err(format!("unsupported operand `{other:?}` in generic const expr")),
+            }
+        };
+
+        let mut env: BTreeMap<usize, SymVal> = BTreeMap::new();
+        let mut visited: BTreeSet<mir::BasicBlock> = BTreeSet::new();
+        let mut cur = mir::START_BLOCK;
+        loop {
+            if !visited.insert(cur) {
+                return Err(format!(
+                    "loop in generic const expr `{}` is unsupported",
+                    canonical_def_path(tcx, uv.def)
+                ));
+            }
+            let bb_data = &body.basic_blocks[cur];
+            for stmt in &bb_data.statements {
+                match &stmt.kind {
+                    mir::StatementKind::StorageLive(_)
+                    | mir::StatementKind::StorageDead(_)
+                    | mir::StatementKind::Nop
+                    | mir::StatementKind::FakeRead(_)
+                    | mir::StatementKind::PlaceMention(_) => {}
+                    mir::StatementKind::Assign(assign) => {
+                        let (place, rvalue) = &**assign;
+                        if !place.projection.is_empty() {
+                            return Err(format!(
+                                "projected assignment `{place:?}` in generic const expr `{}`",
+                                canonical_def_path(tcx, uv.def)
+                            ));
+                        }
+                        let dst = place.local.as_usize();
+                        let dst_ty = subst_ty(body.local_decls[place.local].ty)?;
+                        let sym = match rvalue {
+                            mir::Rvalue::Use(op, _) => {
+                                if let mir::Operand::Copy(p) | mir::Operand::Move(p) = op
+                                    && matches!(
+                                        p.projection.as_slice(),
+                                        [mir::ProjectionElem::Field(fi, _)] if fi.as_usize() == 1
+                                    )
+                                    && matches!(
+                                        env.get(&p.local.as_usize()),
+                                        Some(SymVal::CheckedPair(_))
+                                    )
+                                {
+                                    SymVal::AssertCond
+                                } else {
+                                    SymVal::Expr(read_operand(op, &env)?)
+                                }
+                            }
+                            mir::Rvalue::UnaryOp(unop, op) => {
+                                let inner = read_operand(op, &env)?;
+                                let kind = classify_const_param_ty(dst_ty).ok_or_else(|| {
+                                    format!("non-scalar unary result `{dst_ty:?}` in const expr")
+                                })?;
+                                let fop = match unop {
+                                    mir::UnOp::Neg => FamilyConstUnOp::Neg,
+                                    mir::UnOp::Not => FamilyConstUnOp::Not,
+                                    other => {
+                                        return Err(format!(
+                                            "unsupported unary op `{other:?}` in generic const expr"
+                                        ));
+                                    }
+                                };
+                                SymVal::Expr(FamilyConstExpr::Unary {
+                                    op: fop,
+                                    operand: Box::new(inner),
+                                    kind,
+                                })
+                            }
+                            mir::Rvalue::BinaryOp(binop, pair) => {
+                                let (lhs, rhs) = &**pair;
+                                let l = read_operand(lhs, &env)?;
+                                let r = read_operand(rhs, &env)?;
+                                match binop {
+                                    mir::BinOp::AddWithOverflow
+                                    | mir::BinOp::SubWithOverflow
+                                    | mir::BinOp::MulWithOverflow => {
+                                        let fop = match binop {
+                                            mir::BinOp::AddWithOverflow => FamilyConstBinOp::Add,
+                                            mir::BinOp::SubWithOverflow => FamilyConstBinOp::Sub,
+                                            mir::BinOp::MulWithOverflow => FamilyConstBinOp::Mul,
+                                            _ => unreachable!(),
+                                        };
+                                        let kind = l.kind();
+                                        SymVal::CheckedPair(FamilyConstExpr::Binary {
+                                            op: fop,
+                                            lhs: Box::new(l),
+                                            rhs: Box::new(r),
+                                            kind,
+                                        })
+                                    }
+                                    mir::BinOp::Eq | mir::BinOp::Ne | mir::BinOp::Lt => {
+                                        // Divisor-zero / shift-overflow assertion predicate.
+                                        SymVal::AssertCond
+                                    }
+                                    _ => {
+                                        let fop = match binop {
+                                            mir::BinOp::Add | mir::BinOp::AddUnchecked => {
+                                                FamilyConstBinOp::Add
+                                            }
+                                            mir::BinOp::Sub | mir::BinOp::SubUnchecked => {
+                                                FamilyConstBinOp::Sub
+                                            }
+                                            mir::BinOp::Mul | mir::BinOp::MulUnchecked => {
+                                                FamilyConstBinOp::Mul
+                                            }
+                                            mir::BinOp::Div => FamilyConstBinOp::Div,
+                                            mir::BinOp::Rem => FamilyConstBinOp::Rem,
+                                            mir::BinOp::BitAnd => FamilyConstBinOp::BitAnd,
+                                            mir::BinOp::BitOr => FamilyConstBinOp::BitOr,
+                                            mir::BinOp::BitXor => FamilyConstBinOp::BitXor,
+                                            mir::BinOp::Shl | mir::BinOp::ShlUnchecked => {
+                                                FamilyConstBinOp::Shl
+                                            }
+                                            mir::BinOp::Shr | mir::BinOp::ShrUnchecked => {
+                                                FamilyConstBinOp::Shr
+                                            }
+                                            other => {
+                                                return Err(format!(
+                                                    "unsupported binary op `{other:?}` in generic \
+                                                     const expr"
+                                                ));
+                                            }
+                                        };
+                                        let kind = classify_const_param_ty(dst_ty).ok_or_else(
+                                            || {
+                                                format!(
+                                                    "non-scalar binary result `{dst_ty:?}` in \
+                                                     const expr"
+                                                )
+                                            },
+                                        )?;
+                                        SymVal::Expr(FamilyConstExpr::Binary {
+                                            op: fop,
+                                            lhs: Box::new(l),
+                                            rhs: Box::new(r),
+                                            kind,
+                                        })
+                                    }
+                                }
+                            }
+                            mir::Rvalue::Cast(mir::CastKind::IntToInt, op, raw_to) => {
+                                let inner = read_operand(op, &env)?;
+                                let to_ty = subst_ty(*raw_to)?;
+                                let to = classify_const_param_ty(to_ty).ok_or_else(|| {
+                                    format!("unsupported cast target `{to_ty:?}` in const expr")
+                                })?;
+                                let from = inner.kind();
+                                SymVal::Expr(FamilyConstExpr::Cast {
+                                    operand: Box::new(inner),
+                                    from,
+                                    to,
+                                })
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unsupported rvalue `{other:?}` in generic const expr `{}`",
+                                    canonical_def_path(tcx, uv.def)
+                                ));
+                            }
+                        };
+                        env.insert(dst, sym);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported statement `{other:?}` in generic const expr `{}`",
+                            canonical_def_path(tcx, uv.def)
+                        ));
+                    }
+                }
+            }
+            match &bb_data.terminator().kind {
+                mir::TerminatorKind::Goto { target } => {
+                    cur = *target;
+                }
+                mir::TerminatorKind::Assert { cond, target, .. } => {
+                    // Only permit compiler-inserted arithmetic overflow /
+                    // division-by-zero / shift-overflow assertions whose
+                    // condition came from a tracked checked op or predicate.
+                    let cond_ok = match cond {
+                        mir::Operand::Copy(p) | mir::Operand::Move(p) => match p.projection.as_slice()
+                        {
+                            [] => matches!(env.get(&p.local.as_usize()), Some(SymVal::AssertCond)),
+                            [mir::ProjectionElem::Field(fi, _)] if fi.as_usize() == 1 => matches!(
+                                env.get(&p.local.as_usize()),
+                                Some(SymVal::CheckedPair(_))
+                            ),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if !cond_ok {
+                        return Err(format!(
+                            "unsupported assert condition `{cond:?}` in generic const expr `{}`",
+                            canonical_def_path(tcx, uv.def)
+                        ));
+                    }
+                    cur = *target;
+                }
+                mir::TerminatorKind::Return => break,
+                other => {
+                    return Err(format!(
+                        "unsupported terminator `{other:?}` in generic const expr `{}`",
+                        canonical_def_path(tcx, uv.def)
+                    ));
+                }
+            }
+        }
+
+        let Some(SymVal::Expr(result)) = env.remove(&0) else {
+            return Err(format!(
+                "generic const expr `{}` did not produce a scalar return expression",
+                canonical_def_path(tcx, uv.def)
+            ));
+        };
+        if result.kind() != expected_kind {
+            return Err(format!(
+                "generic const expr `{}` kind `{:?}` disagrees with expected `{expected_kind:?}`",
+                canonical_def_path(tcx, uv.def),
+                result.kind()
+            ));
+        }
+        Ok(result)
     }
 
     fn lower_const_generic_arg(
@@ -1234,6 +1653,10 @@ impl<'tcx> LoweringCtx<'tcx> {
                     ));
                 }
                 Ok((FamilyConst::ConstParam { slot, kind }, kind))
+            }
+            ty::ConstKind::Unevaluated(uv) if ct.has_non_region_param() => {
+                let expr = self.lower_unevaluated_const_expr(uv, expected_kind)?;
+                Ok((FamilyConst::Expr { expr: Box::new(expr), kind: expected_kind }, expected_kind))
             }
             _ => {
                 if ct.has_non_region_param() {
@@ -1400,6 +1823,18 @@ impl<'tcx> LoweringCtx<'tcx> {
                         return Ok(FamilyOperand::Constant {
                             ty: FamilyTy::Concrete(ty_ir),
                             val: FamilyConst::Concrete(lit),
+                        });
+                    }
+                    if let mir::Const::Unevaluated(uv, raw_cty) = constant.const_
+                        && uv.promoted.is_none()
+                        && let Ok(norm_cty) = self.normalize_ty(raw_cty)
+                        && let Some(kind) = classify_const_param_ty(norm_cty)
+                    {
+                        let expr = self.lower_unevaluated_const_expr(uv.shrink(), kind)?;
+                        let fty = self.lower_nested_ty(norm_cty)?;
+                        return Ok(FamilyOperand::Constant {
+                            ty: fty,
+                            val: FamilyConst::Expr { expr: Box::new(expr), kind },
                         });
                     }
                     return Err(format!(
@@ -4248,6 +4683,14 @@ pub(crate) fn lower_family_in_capture<'tcx>(
             {
                 continue;
             }
+            if let mir::Const::Unevaluated(uv, raw_cty) = const_op.const_
+                && uv.promoted.is_none()
+                && let Ok(norm_cty) = ctx.normalize_ty(raw_cty)
+                && let Some(kind) = classify_const_param_ty(norm_cty)
+                && ctx.lower_unevaluated_const_expr(uv.shrink(), kind).is_ok()
+            {
+                continue;
+            }
             let (const_did, erased_args, hyp) =
                 lower_generic_required_const(&mut ctx, const_op.const_).map_err(|err| {
                     format!(
@@ -5812,6 +6255,15 @@ fn build_generic_args_from_family_schema<'tcx>(
                         }
                         ty::Const::from_bits(tcx, bits, mono_env, const_ty)
                     }
+                    FamilyConst::Expr { expr, kind: expr_kind } => {
+                        let val = expr.eval_with_consts(inst_consts)?;
+                        let ConstLit::Scalar { bits } = expr_kind.encode_const_lit(val)? else {
+                            return Err("non-scalar const expr in layout reconstruction".to_owned());
+                        };
+                        let const_ty = reconstruct_ir_ty(tcx, &kind.to_ir_ty())?;
+                        let mono_env = TypingEnv::fully_monomorphized();
+                        ty::Const::from_bits(tcx, bits, mono_env, const_ty)
+                    }
                     FamilyConst::ConstParam { slot, kind: param_kind } => {
                         if param_kind != kind {
                             return Err(format!(
@@ -5876,6 +6328,10 @@ fn reconstruct_rustc_ty<'tcx>(
                         format!("const slot {slot} out of bounds in array reconstruction")
                     })?;
                     v.to_u64().ok_or_else(|| format!("invalid array len {v}"))?
+                }
+                FamilyArrayLen::Expr(expr) => {
+                    let v = expr.eval_with_consts(inst_consts)?;
+                    v.to_u64().ok_or_else(|| format!("invalid array len expr {v}"))?
                 }
             };
             Ok(ty::Ty::new_array(tcx, el, n))
@@ -8316,6 +8772,25 @@ fn check_closure_shared_ref_upvar_family_ty(ty: &FamilyTy) -> Result<(), String>
     Err(format!("closure upvar `{ty:?}` is not an admitted read-only shared-ref upvar"))
 }
 
+fn check_closure_mut_ref_upvar_family_ty(ty: &FamilyTy) -> Result<(), String> {
+    if check_owned_data_family_ty(ty, "closure upvar").is_ok() {
+        return Ok(());
+    }
+    if let FamilyTy::Concrete(ir_ty) = ty
+        && ir_ty.is_mut_ref_only_struct_field_v2()
+    {
+        return Ok(());
+    }
+    if let FamilyTy::Ref { pointee, .. } = ty {
+        return match pointee.as_ref() {
+            FamilyTy::Slice(elem) => check_owned_data_family_ty(elem, "closure ref-slice upvar"),
+            FamilyTy::Concrete(ir::Ty::Str) => Ok(()),
+            other => check_owned_data_family_ty(other, "closure ref upvar pointee"),
+        };
+    }
+    Err(format!("closure upvar `{ty:?}` is not an admitted 1-level ref/owned FnMut upvar"))
+}
+
 fn check_family_closure_escapes<'tcx>(
     tcx: TyCtxt<'tcx>,
     owner_def: DefId,
@@ -9710,5 +10185,135 @@ pub fn bad_hint_black_box<T>(x: T) -> T {
                 }
             });
         });
+    }
+
+    #[test]
+    fn state_mutating_fnmut_closures_and_const_generic_exprs() {
+        let src = r#"
+pub fn generic_mut_closure<const N: usize>(xs: &[i64; N]) -> i64 {
+    let mut acc = 0i64;
+    let mut add = |x: i64| {
+        acc = acc.wrapping_add(x);
+    };
+    let mut i = 0;
+    while i < N {
+        add(xs[i]);
+        i += 1;
+    }
+    acc
+}
+
+pub fn generic_const_expr_inline<const N: usize, const M: usize>() -> usize {
+    (const { N + 1 }) + (const { N * M })
+}
+
+pub fn generic_f64_is_nan<const N: usize>(x: f64) -> bool {
+    x.is_nan()
+}
+
+pub fn bad_raw_ptr_fnmut_closure<const N: usize>(xs: &[i64; N]) -> i64 {
+    let mut acc = 0i64;
+    let p = &raw const acc;
+    let mut g = || -> usize {
+        acc = acc.wrapping_add(1);
+        p as usize
+    };
+    g() as i64 + xs.len() as i64
+}
+"#;
+        let _guard = TEST_COMPILER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static USING_INTERNAL_FEATURES: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let sysroot = test_explicit_sysroot();
+        let mut opts = rustc_session::config::Options::default();
+        opts.sysroot.explicit = Some(sysroot.clone());
+        opts.sysroot.default = sysroot;
+        opts.crate_types = vec![rustc_session::config::CrateType::Rlib];
+        opts.cg.opt_level = "0".to_owned();
+        opts.debug_assertions = false;
+        opts.cg.debug_assertions = Some(false);
+        opts.cg.overflow_checks = Some(false);
+        opts.cg.panic = Some(PanicStrategy::Abort);
+        opts.unstable_opts.mir_preserve_ub = true;
+        opts.unstable_opts.mir_opt_level = Some(0);
+        opts.unstable_opts.allow_features = Some(Vec::new());
+        crate::ctfe::clear_staged_session_declared_env();
+        let config = rustc_interface::Config {
+            opts,
+            crate_cfg: Vec::new(),
+            crate_check_cfg: Vec::new(),
+            input: rustc_session::config::Input::Str {
+                name: rustc_span::FileName::Custom("fnmut_const_expr_test.rs".into()),
+                input: src.to_owned(),
+            },
+            output_dir: None,
+            output_file: None,
+            ice_file: None,
+            file_loader: None,
+            lint_caps: Default::default(),
+            psess_created: None,
+            track_state: None,
+            register_lints: None,
+            override_queries: Some(crate::family::override_session_queries),
+            extra_symbols: Vec::new(),
+            make_codegen_backend: None,
+            using_internal_features: &USING_INTERNAL_FEATURES,
+        };
+        rustc_interface::run_compiler(config, |compiler| {
+            let krate = rustc_interface::passes::parse(&compiler.sess);
+            rustc_interface::passes::create_and_enter_global_ctxt(compiler, krate, |tcx| {
+                let find_fn = |name: &str| {
+                    tcx.hir_crate_items(())
+                        .definitions()
+                        .find(|d| tcx.def_path_str(d.to_def_id()) == name)
+                        .unwrap_or_else(|| panic!("find `{name}`"))
+                };
+                for ok_name in
+                    ["generic_mut_closure", "generic_const_expr_inline", "generic_f64_is_nan"]
+                {
+                    let f = find_fn(ok_name);
+                    let body = lower_family(tcx, f)
+                        .unwrap_or_else(|e| panic!("expected `{ok_name}` to lower cleanly: {e}"));
+                    let mut lean = String::new();
+                    crate::family::try_emit_lean_family(&mut lean, ok_name, &body)
+                        .unwrap_or_else(|e| panic!("expected `{ok_name}` to emit Lean cleanly: {e}"));
+                    assert!(!lean.is_empty());
+                }
+                let bad = find_fn("bad_raw_ptr_fnmut_closure");
+                assert!(
+                    lower_family(tcx, bad).is_err(),
+                    "raw-pointer-capturing FnMut closure must fail closed"
+                );
+            });
+        });
+        // Direct unit check on FamilyConstExpr evaluation & overflow fail-closed.
+        let usize_kind = ConstParamKind::Int(IntTy { width: IntWidth::Isize, signed: false });
+        let expr = FamilyConstExpr::Binary {
+            op: FamilyConstBinOp::Add,
+            lhs: Box::new(FamilyConstExpr::Binary {
+                op: FamilyConstBinOp::Mul,
+                lhs: Box::new(FamilyConstExpr::ConstParam { slot: 0, kind: usize_kind }),
+                rhs: Box::new(FamilyConstExpr::ConstParam { slot: 1, kind: usize_kind }),
+                kind: usize_kind,
+            }),
+            rhs: Box::new(FamilyConstExpr::Lit {
+                val: FamilyConstVal::Unsigned(1),
+                kind: usize_kind,
+            }),
+            kind: usize_kind,
+        };
+        assert_eq!(
+            expr.eval_with_consts(&[FamilyConstVal::Unsigned(3), FamilyConstVal::Unsigned(4)])
+                .unwrap(),
+            FamilyConstVal::Unsigned(13)
+        );
+        assert!(
+            expr.eval_with_consts(&[
+                FamilyConstVal::Unsigned(u64::MAX as u128),
+                FamilyConstVal::Unsigned(2),
+            ])
+            .is_err(),
+            "overflowing const-generic expression must fail closed"
+        );
     }
 }

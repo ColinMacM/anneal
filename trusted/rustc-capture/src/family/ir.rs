@@ -325,28 +325,283 @@ pub struct FamilyGenArgs {
     pub inst_name: String,
 }
 
-/// Fixed or parameterized array/repeat length.
+/// Binary operator in a parameterized const-generic expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyConstBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+/// Unary operator in a parameterized const-generic expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyConstUnOp {
+    Neg,
+    Not,
+}
+
+/// Pure scalar const-generic expression over `GenArgs.consts` slots
+/// (e.g. `N + 1`, `N * M`, `2 * N - 1`, `(N as u64) + 1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilyConstExpr {
+    ConstParam { slot: usize, kind: ConstParamKind },
+    Lit { val: FamilyConstVal, kind: ConstParamKind },
+    Binary {
+        op: FamilyConstBinOp,
+        lhs: Box<FamilyConstExpr>,
+        rhs: Box<FamilyConstExpr>,
+        kind: ConstParamKind,
+    },
+    Unary {
+        op: FamilyConstUnOp,
+        operand: Box<FamilyConstExpr>,
+        kind: ConstParamKind,
+    },
+    Cast {
+        operand: Box<FamilyConstExpr>,
+        from: ConstParamKind,
+        to: ConstParamKind,
+    },
+}
+
+impl FamilyConstExpr {
+    pub fn kind(&self) -> ConstParamKind {
+        match self {
+            Self::ConstParam { kind, .. }
+            | Self::Lit { kind, .. }
+            | Self::Binary { kind, .. }
+            | Self::Unary { kind, .. } => *kind,
+            Self::Cast { to, .. } => *to,
+        }
+    }
+
+    pub fn has_param(&self) -> bool {
+        match self {
+            Self::ConstParam { .. } => true,
+            Self::Lit { .. } => false,
+            Self::Binary { lhs, rhs, .. } => lhs.has_param() || rhs.has_param(),
+            Self::Unary { operand, .. } | Self::Cast { operand, .. } => operand.has_param(),
+        }
+    }
+
+    /// Evaluate the expression against concrete `GenArgs.consts` values with
+    /// exact Rust CTFE range/overflow checking (failing closed on overflow or
+    /// division by zero).
+    pub fn eval_with_consts(&self, consts: &[FamilyConstVal]) -> Result<FamilyConstVal, String> {
+        match self {
+            Self::ConstParam { slot, .. } => consts
+                .get(*slot)
+                .copied()
+                .ok_or_else(|| format!("missing const slot {slot} in GenArgs")),
+            Self::Lit { val, .. } => Ok(*val),
+            Self::Unary { op, operand, kind } => {
+                let v = operand.eval_with_consts(consts)?;
+                match (op, kind) {
+                    (FamilyConstUnOp::Neg, ConstParamKind::Int(ity)) if ity.signed => {
+                        let s = match v {
+                            FamilyConstVal::Signed(s) => s,
+                            FamilyConstVal::Unsigned(u) => i128::try_from(u)
+                                .map_err(|_| format!("const expr neg overflow on {u}"))?,
+                        };
+                        let res = s
+                            .checked_neg()
+                            .ok_or_else(|| format!("const expr neg overflow on {s}"))?;
+                        let out = FamilyConstVal::Signed(res);
+                        kind.encode_const_lit(out)?;
+                        Ok(out)
+                    }
+                    (FamilyConstUnOp::Not, ConstParamKind::Bool) => {
+                        let b = match v {
+                            FamilyConstVal::Signed(0) | FamilyConstVal::Unsigned(0) => 1u128,
+                            FamilyConstVal::Signed(1) | FamilyConstVal::Unsigned(1) => 0u128,
+                            other => return Err(format!("invalid bool const expr value {other}")),
+                        };
+                        Ok(FamilyConstVal::Unsigned(b))
+                    }
+                    (FamilyConstUnOp::Not, ConstParamKind::Int(ity)) => {
+                        let ConstLit::Scalar { bits } = kind.encode_const_lit(v)? else {
+                            return Err("non-scalar const expr".to_owned());
+                        };
+                        let inverted = (!bits) & ity.width.mask();
+                        if ity.signed {
+                            let width = ity.width.bits();
+                            let signed = if width == 128 {
+                                inverted as i128
+                            } else {
+                                let shift = 128 - width;
+                                ((inverted << shift) as i128) >> shift
+                            };
+                            Ok(FamilyConstVal::Signed(signed))
+                        } else {
+                            Ok(FamilyConstVal::Unsigned(inverted))
+                        }
+                    }
+                    _ => Err(format!("unsupported unary const expr {op:?} on {kind:?}")),
+                }
+            }
+            Self::Cast { operand, from: _, to } => {
+                let v = operand.eval_with_consts(consts)?;
+                let raw_bits: u128 = match v {
+                    FamilyConstVal::Unsigned(u) => u,
+                    FamilyConstVal::Signed(s) => s as u128,
+                };
+                match to {
+                    ConstParamKind::Int(ity) => {
+                        let masked = raw_bits & ity.width.mask();
+                        if ity.signed {
+                            let width = ity.width.bits();
+                            let signed = if width == 128 {
+                                masked as i128
+                            } else {
+                                let shift = 128 - width;
+                                ((masked << shift) as i128) >> shift
+                            };
+                            Ok(FamilyConstVal::Signed(signed))
+                        } else {
+                            Ok(FamilyConstVal::Unsigned(masked))
+                        }
+                    }
+                    _ => Err(format!("unsupported const expr cast target {to:?}")),
+                }
+            }
+            Self::Binary { op, lhs, rhs, kind } => {
+                let lv = lhs.eval_with_consts(consts)?;
+                let rv = rhs.eval_with_consts(consts)?;
+                let ConstParamKind::Int(ity) = *kind else {
+                    return Err(format!("unsupported binary const expr {op:?} on {kind:?}"));
+                };
+                if ity.signed {
+                    let a = match lv {
+                        FamilyConstVal::Signed(s) => s,
+                        FamilyConstVal::Unsigned(u) => i128::try_from(u)
+                            .map_err(|_| format!("signed const expr operand overflow: {u}"))?,
+                    };
+                    let b = match rv {
+                        FamilyConstVal::Signed(s) => s,
+                        FamilyConstVal::Unsigned(u) => i128::try_from(u)
+                            .map_err(|_| format!("signed const expr operand overflow: {u}"))?,
+                    };
+                    let res = match op {
+                        FamilyConstBinOp::Add => a.checked_add(b),
+                        FamilyConstBinOp::Sub => a.checked_sub(b),
+                        FamilyConstBinOp::Mul => a.checked_mul(b),
+                        FamilyConstBinOp::Div => {
+                            if b == 0 {
+                                None
+                            } else {
+                                a.checked_div(b)
+                            }
+                        }
+                        FamilyConstBinOp::Rem => {
+                            if b == 0 {
+                                None
+                            } else {
+                                a.checked_rem(b)
+                            }
+                        }
+                        FamilyConstBinOp::BitAnd => Some(a & b),
+                        FamilyConstBinOp::BitOr => Some(a | b),
+                        FamilyConstBinOp::BitXor => Some(a ^ b),
+                        FamilyConstBinOp::Shl => {
+                            let sh = u32::try_from(b).ok().filter(|&s| s < ity.width.bits());
+                            sh.map(|s| {
+                                let bits = ((a as u128).wrapping_shl(s)) & ity.width.mask();
+                                let w = ity.width.bits();
+                                if w == 128 {
+                                    bits as i128
+                                } else {
+                                    let shift = 128 - w;
+                                    ((bits << shift) as i128) >> shift
+                                }
+                            })
+                        }
+                        FamilyConstBinOp::Shr => {
+                            let sh = u32::try_from(b).ok().filter(|&s| s < ity.width.bits());
+                            sh.map(|s| a >> s)
+                        }
+                    }
+                    .ok_or_else(|| format!("const expr {a} {op:?} {b} overflow or div-by-zero"))?;
+                    let out = FamilyConstVal::Signed(res);
+                    kind.encode_const_lit(out)?;
+                    Ok(out)
+                } else {
+                    let a = match lv {
+                        FamilyConstVal::Unsigned(u) => u,
+                        FamilyConstVal::Signed(s) => u128::try_from(s)
+                            .map_err(|_| format!("unsigned const expr negative operand: {s}"))?,
+                    };
+                    let b = match rv {
+                        FamilyConstVal::Unsigned(u) => u,
+                        FamilyConstVal::Signed(s) => u128::try_from(s)
+                            .map_err(|_| format!("unsigned const expr negative operand: {s}"))?,
+                    };
+                    let res = match op {
+                        FamilyConstBinOp::Add => a.checked_add(b),
+                        FamilyConstBinOp::Sub => a.checked_sub(b),
+                        FamilyConstBinOp::Mul => a.checked_mul(b),
+                        FamilyConstBinOp::Div => a.checked_div(b),
+                        FamilyConstBinOp::Rem => a.checked_rem(b),
+                        FamilyConstBinOp::BitAnd => Some(a & b),
+                        FamilyConstBinOp::BitOr => Some(a | b),
+                        FamilyConstBinOp::BitXor => Some(a ^ b),
+                        FamilyConstBinOp::Shl => {
+                            let sh = u32::try_from(b).ok().filter(|&s| s < ity.width.bits());
+                            sh.map(|s| (a.wrapping_shl(s)) & ity.width.mask())
+                        }
+                        FamilyConstBinOp::Shr => {
+                            let sh = u32::try_from(b).ok().filter(|&s| s < ity.width.bits());
+                            sh.map(|s| a >> s)
+                        }
+                    }
+                    .ok_or_else(|| format!("const expr {a} {op:?} {b} overflow or div-by-zero"))?;
+                    let out = FamilyConstVal::Unsigned(res);
+                    kind.encode_const_lit(out)?;
+                    Ok(out)
+                }
+            }
+        }
+    }
+}
+
+/// Fixed or parameterized array/repeat length.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FamilyArrayLen {
     Concrete(usize),
     ConstParam(usize),
+    Expr(Box<FamilyConstExpr>),
 }
 
 impl FamilyArrayLen {
-    pub fn has_param(self) -> bool {
-        matches!(self, Self::ConstParam(_))
+    pub fn has_param(&self) -> bool {
+        match self {
+            Self::Concrete(_) => false,
+            Self::ConstParam(_) => true,
+            Self::Expr(expr) => expr.has_param(),
+        }
     }
 
-    pub fn instantiate(self, args: &FamilyGenArgs) -> Result<usize, String> {
+    pub fn instantiate(&self, args: &FamilyGenArgs) -> Result<usize, String> {
         match self {
-            Self::Concrete(n) => Ok(n),
+            Self::Concrete(n) => Ok(*n),
             Self::ConstParam(slot) => {
                 let &val = args
                     .consts
-                    .get(slot)
+                    .get(*slot)
                     .ok_or_else(|| format!("missing const slot {slot} in GenArgs"))?;
                 val.to_usize()
                     .ok_or_else(|| format!("array length const slot {slot}={val} invalid usize"))
+            }
+            Self::Expr(expr) => {
+                let val = expr.eval_with_consts(&args.consts)?;
+                val.to_usize()
+                    .ok_or_else(|| format!("array length const expr evaluated to invalid usize {val}"))
             }
         }
     }
@@ -514,6 +769,7 @@ impl FamilyTy {
 pub enum FamilyConst {
     Concrete(ConstLit),
     ConstParam { slot: usize, kind: ConstParamKind },
+    Expr { expr: Box<FamilyConstExpr>, kind: ConstParamKind },
 }
 
 impl FamilyConst {
@@ -525,6 +781,10 @@ impl FamilyConst {
                     .consts
                     .get(*slot)
                     .ok_or_else(|| format!("missing const slot {slot} in GenArgs"))?;
+                kind.encode_const_lit(val)
+            }
+            Self::Expr { expr, kind } => {
+                let val = expr.eval_with_consts(&args.consts)?;
                 kind.encode_const_lit(val)
             }
         }

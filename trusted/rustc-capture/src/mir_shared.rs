@@ -741,8 +741,6 @@ fn is_pure_safe_core_fn(tcx: TyCtxt<'_>, def: DefId, path: &str) -> bool {
         "core::str::",
         "core::slice::",
         "core::num::",
-        "core::f32::",
-        "core::f64::",
         "core::ops::function::",
         "core::ops::deref::",
         "core::ops::index::",

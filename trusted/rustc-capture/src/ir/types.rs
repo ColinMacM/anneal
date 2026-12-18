@@ -2089,6 +2089,39 @@ impl Ty {
         }
     }
 
+    /// Whether `self` may appear as a field of a non-recursive
+    /// reference-bearing struct passed behind `&mut S` (matching
+    /// `Trusted.MirSemantics.isMutRefOnlyStructFieldV2`).
+    pub fn is_mut_ref_only_struct_field_v2(&self) -> bool {
+        match self {
+            Self::Ref { pointee, .. } => match &**pointee {
+                Self::Slice { elem } => elem.is_sized_no_ref() || elem.is_owned_data(),
+                Self::Str => true,
+                Self::FmtFormatter => false,
+                other => other.is_supported_v2_pointee() || other.is_owned_data(),
+            },
+            other => other.is_owned_data() && !other.has_heap_handle_v2(),
+        }
+    }
+
+    /// Whether `self` is a non-recursive struct whose fields satisfy
+    /// [`Self::is_mut_ref_only_struct_field_v2`] and that carries at least one
+    /// `&mut` field (matching `Trusted.MirSemantics.isMutRefOnlyStructTyV2`).
+    /// Admitted behind `&mut S` (e.g. a state-mutating `FnMut` closure's
+    /// `&mut self` environment), never behind `&S`.
+    pub fn is_mut_ref_only_struct_v2(&self) -> bool {
+        match self {
+            Self::Struct(sty) => {
+                sty.fields().iter().all(Self::is_mut_ref_only_struct_field_v2)
+                    && sty
+                        .fields()
+                        .iter()
+                        .any(|f| matches!(f, Self::Ref { mutability: Mutability::Mut, .. }))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this type is a payload enum with at least one reference field
     /// whose variant fields are all [`Self::is_ref_enum_field_v2`]
     /// (`Trusted.MirSemantics.isRefEnumTyV2`), such as `Result<&T, E>`.
@@ -2379,6 +2412,7 @@ impl Ty {
                     other.is_supported_v2_pointee()
                         || other.is_owned_data()
                         || other.is_shared_ref_struct_or_enum()
+                        || (*mutability == Mutability::Mut && other.is_mut_ref_only_struct_v2())
                 }
             },
             Self::RawPtr { pointee, .. } => match &**pointee {

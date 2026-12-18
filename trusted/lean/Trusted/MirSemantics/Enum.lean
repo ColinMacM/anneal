@@ -978,18 +978,44 @@ noncomputable def isSharedRefStructOrEnumTy : MirTy → Bool
   | .array elem _ => isSharedRefStructOrEnumTy elem
   | _ => false
 
+/-- Return `true` when `ty` may appear as a field of a non-recursive
+reference-bearing struct passed behind `&mut S` (such as a state-mutating
+`FnMut` closure environment capturing `&mut T` / `&mut [T]` / `&T` / owned
+fields, with no raw pointers, no `UnsafeCell`/`Atomic`, and no heap handles). -/
+noncomputable def isMutRefOnlyStructFieldV2 : MirTy → Bool
+  | .ref _ (.slice elemTy) => isSizedNoRefV2Ty elemTy || isOwnedDataTyV2 elemTy
+  | .ref _ .str => true
+  | .ref _ .fmtFormatter => false
+  | .ref _ pt => isNestedRefInnerPointeeV2 pt
+  | otherTy => isOwnedDataTyV2 otherTy && !tyHasHeapHandleV2 otherTy
+
+noncomputable def isMutRefOnlyStructFieldsV2 : List MirTy → Bool
+  | [] => true
+  | f :: fs => isMutRefOnlyStructFieldV2 f && isMutRefOnlyStructFieldsV2 fs
+
+noncomputable def fieldsHaveMutRefV2 : List MirTy → Bool
+  | [] => false
+  | (.ref .mut _) :: _ => true
+  | _ :: fs => fieldsHaveMutRefV2 fs
+
+/-- Return `true` when `ty` is a non-recursive struct whose fields satisfy
+`isMutRefOnlyStructFieldsV2` and that carries at least one `.mut` reference
+field (no raw pointers, no `UnsafeCell`/`Atomic`, no heap handles). Such a
+struct may be referenced via `.ref .mut` (e.g. a state-mutating `FnMut`
+closure's `&mut self` environment), never via `.ref .shared`. -/
+noncomputable def isMutRefOnlyStructTyV2 : MirTy → Bool
+  | .struct_ _ fs => isMutRefOnlyStructFieldsV2 fs && fieldsHaveMutRefV2 fs
+  | _ => false
+
 mutual
   /-- Return `true` when `ty` is or contains a two-level reference (`&&T`) or
-  a mutable reference to a shared-ref struct/enum (`&mut S` where
-  `isSharedRefStructOrEnumTy S`, such as `&mut core::slice::Iter<'a, T>`).
-  `BodyStaticAdmittedV2` and `bodyCallAdmittedV2` reject such types in
-  function signatures (return place `_0` and parameters `_1..=argumentCount`)
-  so they exist only as intra-body locals, keeping 1-level `ValidEntryArgsV2`,
-  `refsStayInCallerMem`, `hasEscapingRodataPtr`, and `refAccessSpans`
-  complete. -/
+  a mutable reference to a reference-bearing struct/enum (`&mut S` where
+  `isSharedRefStructOrEnumTy S` or `isMutRefOnlyStructTyV2 S`, such as
+  `&mut core::slice::Iter<'a, T>` or a state-mutating `FnMut` closure
+  environment). -/
   noncomputable def tyHasNestedRefV2 : MirTy → Bool
     | .ref _ (.ref _ _) => true
-    | .ref .mut pt => isSharedRefStructOrEnumTy pt
+    | .ref .mut pt => isSharedRefStructOrEnumTy pt || isMutRefOnlyStructTyV2 pt
     | .tuple fs => tyListHasNestedRefV2 fs
     | .option inner | .unsafeCell inner => tyHasNestedRefV2 inner
     | _ => false
@@ -1165,9 +1191,10 @@ mutual
     | .ref .shared (.ref .shared pt) =>
       isNestedRefInnerPointeeV2 pt || isSharedRefStructOrEnumTy pt
     | .ref .shared (.ref .mut pt) => isNestedRefInnerPointeeV2 pt
-    | .ref _ pt =>
+    | .ref m pt =>
       isSupportedV2PointeeTy pt || isOwnedDataTyV2 pt ||
-        isSharedRefStructOrEnumTy pt
+        isSharedRefStructOrEnumTy pt ||
+        (Mutability.beq m .mut && isMutRefOnlyStructTyV2 pt)
     -- A raw `*const str` / `*mut str` is a wide `(ptr, byte_len)` pointer
     -- with no validity invariant on its target: unlike `&str` / `&mut str`,
     -- neither dereferenceability nor initialization is required, so both

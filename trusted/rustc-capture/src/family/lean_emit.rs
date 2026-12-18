@@ -44,7 +44,8 @@ use super::{
     },
     ir::{
         CalleeSlotKind, ConstParamKind, FamilyArrayLen, FamilyBlock, FamilyBody, FamilyCallVia,
-        FamilyConst, FamilyConstVal, FamilyCoreCallOp, FamilyEnumLayoutVal, FamilyGenArgs,
+        FamilyConst, FamilyConstBinOp, FamilyConstExpr, FamilyConstUnOp, FamilyConstVal,
+        FamilyCoreCallOp, FamilyEnumLayoutVal, FamilyGenArgs,
         FamilyGenericArg,
         FamilyOperand, FamilyPlace, FamilyPlaceElem, FamilyRvalue, FamilyStatement,
         FamilyStructLayoutVal, FamilyTerminator, FamilyTy, StructReprKind,
@@ -766,7 +767,7 @@ fn render_family_ty(ty: &FamilyTy) -> Result<String, String> {
         FamilyTy::Array { elem, len } => format!(
             "(Trusted.MirAst.MirTy.array {} {})",
             render_family_ty(elem)?,
-            render_array_len(*len)
+            render_array_len(len)?
         ),
         FamilyTy::Tuple(fields) => {
             format!("(Trusted.MirAst.MirTy.tuple {})", try_balanced_list(fields, render_family_ty)?)
@@ -833,9 +834,124 @@ fn render_enum_layout_val(val: &FamilyEnumLayoutVal) -> String {
     )
 }
 
+fn render_const_expr_int(expr: &FamilyConstExpr) -> Result<String, String> {
+    match expr {
+        FamilyConstExpr::ConstParam { slot, .. } => {
+            Ok(format!("(a.consts[{slot}]?.getD (0 : Int))"))
+        }
+        FamilyConstExpr::Lit { val, .. } => match val {
+            FamilyConstVal::Signed(s) if *s < 0 => Ok(format!("({s} : Int)")),
+            FamilyConstVal::Signed(s) => Ok(format!("({s} : Int)")),
+            FamilyConstVal::Unsigned(u) => Ok(format!("({u} : Int)")),
+        },
+        FamilyConstExpr::Unary { op, operand, kind } => {
+            let inner = render_const_expr_int(operand)?;
+            match (op, kind) {
+                (FamilyConstUnOp::Neg, _) => Ok(format!("(-{inner})")),
+                (FamilyConstUnOp::Not, ConstParamKind::Bool) => {
+                    Ok(format!("(if {inner} == (0 : Int) then (1 : Int) else (0 : Int))"))
+                }
+                (FamilyConstUnOp::Not, ConstParamKind::Int(ity)) => {
+                    let mask = ity.width.mask();
+                    if ity.signed {
+                        Ok(format!("(-{inner} - (1 : Int))"))
+                    } else {
+                        Ok(format!("(({mask} : Int) - {inner})"))
+                    }
+                }
+                _ => Err(format!("unsupported unary const expr `{op:?}` for Lean emission")),
+            }
+        }
+        FamilyConstExpr::Cast { operand, to, .. } => {
+            let inner = render_const_expr_int(operand)?;
+            match to {
+                ConstParamKind::Int(ity) => {
+                    let bits = ity.width.bits();
+                    if bits == 128 && !ity.signed {
+                        Ok(format!(
+                            "(Int.ofNat (match {inner} with | Int.ofNat m => Nat.mod m 340282366920938463463374607431768211456 | Int.negSucc k => 340282366920938463463374607431768211455 - Nat.mod k 340282366920938463463374607431768211456))"
+                        ))
+                    } else if !ity.signed {
+                        let m = 1u128 << bits;
+                        let m1 = m - 1;
+                        Ok(format!(
+                            "(Int.ofNat (match {inner} with | Int.ofNat m => Nat.mod m {m} | Int.negSucc k => {m1} - Nat.mod k {m}))"
+                        ))
+                    } else {
+                        Ok(inner)
+                    }
+                }
+                _ => Err(format!("unsupported const expr cast target `{to:?}` for Lean emission")),
+            }
+        }
+        FamilyConstExpr::Binary { op, lhs, rhs, kind } => {
+            let l = render_const_expr_int(lhs)?;
+            let r = render_const_expr_int(rhs)?;
+            match op {
+                FamilyConstBinOp::Add => Ok(format!("({l} + {r})")),
+                FamilyConstBinOp::Sub => Ok(format!("({l} - {r})")),
+                FamilyConstBinOp::Mul => Ok(format!("({l} * {r})")),
+                FamilyConstBinOp::Div => Ok(format!("(Int.tdiv {l} {r})")),
+                FamilyConstBinOp::Rem => Ok(format!("(Int.tmod {l} {r})")),
+                FamilyConstBinOp::BitAnd => {
+                    Ok(format!("(Int.ofNat (Nat.land {l}.toNat {r}.toNat))"))
+                }
+                FamilyConstBinOp::BitOr => {
+                    Ok(format!("(Int.ofNat (Nat.lor {l}.toNat {r}.toNat))"))
+                }
+                FamilyConstBinOp::BitXor => {
+                    Ok(format!("(Int.ofNat (Nat.xor {l}.toNat {r}.toNat))"))
+                }
+                FamilyConstBinOp::Shl => match kind {
+                    ConstParamKind::Int(ity) if !ity.signed && ity.width.bits() < 128 => {
+                        let m = 1u128 << ity.width.bits();
+                        Ok(format!("(Int.ofNat (Nat.mod (Nat.shiftLeft {l}.toNat {r}.toNat) {m}))"))
+                    }
+                    _ => Ok(format!("(Int.ofNat (Nat.shiftLeft {l}.toNat {r}.toNat))")),
+                },
+                FamilyConstBinOp::Shr => {
+                    Ok(format!("(Int.ofNat (Nat.shiftRight {l}.toNat {r}.toNat))"))
+                }
+            }
+        }
+    }
+}
+
+fn render_scalar_int_expr(c: &str, kind: ConstParamKind) -> String {
+    match kind {
+        ConstParamKind::Bool => {
+            format!(
+                "(Trusted.MirAst.ConstLit.scalar \
+                 (if {c} == (0 : Int) then BitVec.ofNat 128 0 else BitVec.ofNat 128 1))"
+            )
+        }
+        ConstParamKind::Char => {
+            format!("(Trusted.MirAst.ConstLit.scalar (BitVec.ofNat 128 {c}.toNat))")
+        }
+        ConstParamKind::Int(ity) => {
+            let (modulus, modulus_minus_1) = match ity.width.bits() {
+                128 => (
+                    "340282366920938463463374607431768211456".to_owned(),
+                    "340282366920938463463374607431768211455".to_owned(),
+                ),
+                bits => {
+                    let m = 1u128 << bits;
+                    (m.to_string(), (m - 1).to_string())
+                }
+            };
+            format!(
+                "(Trusted.MirAst.ConstLit.scalar (BitVec.ofNat 128 \
+                 (match {c} with | Int.ofNat m => Nat.mod m {modulus} \
+                 | Int.negSucc k => {modulus_minus_1} - Nat.mod k {modulus})))"
+            )
+        }
+    }
+}
+
 fn render_family_const_int(val: &FamilyConst, kind: ConstParamKind) -> Result<String, String> {
     match val {
         FamilyConst::ConstParam { slot, .. } => Ok(format!("(a.consts[{slot}]?.getD (0 : Int))")),
+        FamilyConst::Expr { expr, .. } => render_const_expr_int(expr),
         FamilyConst::Concrete(ConstLit::Scalar { bits }) => match kind {
             ConstParamKind::Bool => Ok(if *bits == 0 { "0".to_owned() } else { "1".to_owned() }),
             ConstParamKind::Char => Ok(bits.to_string()),
@@ -938,10 +1054,11 @@ pub fn try_emit_lean_families_ordered(
     Ok(())
 }
 
-fn render_array_len(len: FamilyArrayLen) -> String {
+fn render_array_len(len: &FamilyArrayLen) -> Result<String, String> {
     match len {
-        FamilyArrayLen::Concrete(n) => n.to_string(),
-        FamilyArrayLen::ConstParam(slot) => format!("(a.consts[{slot}]?.getD (0 : Int)).toNat"),
+        FamilyArrayLen::Concrete(n) => Ok(n.to_string()),
+        FamilyArrayLen::ConstParam(slot) => Ok(format!("(a.consts[{slot}]?.getD (0 : Int)).toNat")),
+        FamilyArrayLen::Expr(expr) => Ok(format!("({}).toNat", render_const_expr_int(expr)?)),
     }
 }
 
@@ -1148,38 +1265,11 @@ fn render_const(val: &FamilyConst) -> Result<String, String> {
         FamilyConst::Concrete(lit) => render_const_lit(lit)?,
         FamilyConst::ConstParam { slot, kind } => {
             let c = format!("(a.consts[{slot}]?.getD (0 : Int))");
-            match kind {
-                ConstParamKind::Bool => {
-                    format!(
-                        "(Trusted.MirAst.ConstLit.scalar \
-                         (if {c} == (0 : Int) then BitVec.ofNat 128 0 else BitVec.ofNat 128 1))"
-                    )
-                }
-                ConstParamKind::Char => {
-                    format!("(Trusted.MirAst.ConstLit.scalar (BitVec.ofNat 128 {c}.toNat))")
-                }
-                ConstParamKind::Int(ity) => {
-                    let (modulus, modulus_minus_1) = match ity.width.bits() {
-                        128 => (
-                            "340282366920938463463374607431768211456".to_owned(),
-                            "340282366920938463463374607431768211455".to_owned(),
-                        ),
-                        bits => {
-                            let m = 1u128 << bits;
-                            (m.to_string(), (m - 1).to_string())
-                        }
-                    };
-                    // Euclidean modulo over `Init.Data.Int.Basic` without
-                    // requiring `Init.Data.Int.DivMod`: for
-                    // `Int.negSucc k = -(k + 1)` and positive `modulus`,
-                    // `(-(k + 1)) mod m = (m - 1) - (k % m)`.
-                    format!(
-                        "(Trusted.MirAst.ConstLit.scalar (BitVec.ofNat 128 \
-                         (match {c} with | Int.ofNat m => Nat.mod m {modulus} \
-                         | Int.negSucc k => {modulus_minus_1} - Nat.mod k {modulus})))"
-                    )
-                }
-            }
+            render_scalar_int_expr(&c, *kind)
+        }
+        FamilyConst::Expr { expr, kind } => {
+            let c = render_const_expr_int(expr)?;
+            render_scalar_int_expr(&c, *kind)
         }
     })
 }
@@ -1298,7 +1388,7 @@ fn render_rvalue(rv: &FamilyRvalue) -> Result<String, String> {
             "(Trusted.MirAst.Rvalue.repeat_ {} {} {})",
             render_operand(operand)?,
             render_family_ty(elem_ty)?,
-            render_array_len(*count)
+            render_array_len(count)?
         ),
     })
 }
@@ -1457,12 +1547,12 @@ fn render_core_call_op(op: &FamilyCoreCallOp) -> Result<String, String> {
         FamilyCoreCallOp::ArrayEq { elem, len } => format!(
             "(Trusted.MirAst.CoreCallOp.arrayEq {} {})",
             render_family_ty(elem)?,
-            render_array_len(*len)
+            render_array_len(len)?
         ),
         FamilyCoreCallOp::StructuralArrayEq { elem, len } => format!(
             "(Trusted.MirAst.CoreCallOp.structuralArrayEq {} {})",
             render_family_ty(elem)?,
-            render_array_len(*len)
+            render_array_len(len)?
         ),
         FamilyCoreCallOp::RefValPartialEq { ty, is_ne } => format!(
             "(Trusted.MirAst.CoreCallOp.refValPartialEq {} {})",

@@ -283,7 +283,7 @@ private noncomputable def sliceNonIntBody (m : MemoryState) (isMut : Bool)
 private noncomputable def refPtrBody (m : MemoryState) (reqMut : Mutability)
     (pointee : MirTy) (p : PtrVal) : Except FaultKind Unit :=
   if !isSupportedV2PointeeTy pointee && !isOwnedDataTyV2 pointee then
-    if isSharedRefStructOrEnumTy pointee then
+    if isSharedRefStructOrEnumTy pointee || isMutRefOnlyStructTyV2 pointee then
       sharedRefPtrValidInMem m reqMut pointee p
     else
       .error .unsupported
