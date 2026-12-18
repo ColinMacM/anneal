@@ -406,19 +406,20 @@ impl<'tcx> LoweringCtx<'tcx> {
                 len: self.lower_array_len(len)?,
             }),
             ty::Tuple(elems) => {
-                // In concrete capture, tuples containing owned non-primitive
-                // data lower to synthetic structs and `(int, bool)` lowers to
-                // `OverflowPair`. Fail closed on param-mentioning tuples unless
-                // every generic element is behind `&`/`*` (always `.tuple`).
                 let mut fields = Vec::with_capacity(elems.len());
                 let mut all_owned_data = !elems.is_empty();
-                let mut any_non_ref_param = false;
+                let mut all_guaranteed_ref_or_ptr = !elems.is_empty();
+                let mut any_guaranteed_mut_ref_or_raw_ptr = false;
                 for elem in elems {
                     let norm_elem = self.normalize_ty(elem)?;
-                    if norm_elem.has_non_region_param()
-                        && !matches!(*norm_elem.kind(), ty::Ref(..) | ty::RawPtr(..))
-                    {
-                        any_non_ref_param = true;
+                    match *norm_elem.kind() {
+                        ty::Ref(_, _, rustc_ast::Mutability::Not) => {}
+                        ty::Ref(_, _, rustc_ast::Mutability::Mut) | ty::RawPtr(..) => {
+                            any_guaranteed_mut_ref_or_raw_ptr = true;
+                        }
+                        _ => {
+                            all_guaranteed_ref_or_ptr = false;
+                        }
                     }
                     let fty = self.lower_nested_ty(norm_elem)?;
                     if check_owned_data_family_ty(&fty, "generic tuple element").is_err() {
@@ -426,18 +427,25 @@ impl<'tcx> LoweringCtx<'tcx> {
                     }
                     fields.push(fty);
                 }
-                if !any_non_ref_param {
+                if all_guaranteed_ref_or_ptr || any_guaranteed_mut_ref_or_raw_ptr {
                     return Ok(FamilyTy::Tuple(fields));
                 }
                 let guaranteed_not_overflow_pair = fields.len() != 2
-                    || fields[1] != FamilyTy::Concrete(ir::Ty::Bool)
+                    || (fields[1] != FamilyTy::Concrete(ir::Ty::Bool)
+                        && !matches!(fields[1], FamilyTy::Param(_)))
                     || matches!(
                         fields[0],
                         FamilyTy::Struct { .. }
                             | FamilyTy::Array { .. }
                             | FamilyTy::AdtEnum { .. }
+                            | FamilyTy::Ref { .. }
                     );
-                if all_owned_data && guaranteed_not_overflow_pair {
+                let is_mixed_shared_ref_tuple = !all_owned_data
+                    && !fields.is_empty()
+                    && fields.iter().all(|f| check_shared_ref_tuple_elem_family_ty(f).is_ok())
+                    && fields.iter().any(family_ty_guaranteed_has_ref)
+                    && fields.iter().any(family_ty_guaranteed_not_ref);
+                if (all_owned_data || is_mixed_shared_ref_tuple) && guaranteed_not_overflow_pair {
                     let layout_slot = if let Some(existing) = self.layouts.iter().find(|entry| {
                         entry.target == LayoutSlotTarget::SyntheticTuple && entry.fields == fields
                     }) {
@@ -582,8 +590,18 @@ impl<'tcx> LoweringCtx<'tcx> {
                 let inner = self.lower_nested_ty(inner_raw)?;
                 if matches!(
                     inner,
+                    FamilyTy::Ref { .. }
+                        | FamilyTy::RawPtr { .. }
+                        | FamilyTy::Box(_)
+                        | FamilyTy::Vec(_)
+                ) {
+                    return Ok(FamilyTy::Option(Box::new(inner)));
+                }
+                if matches!(
+                    inner,
                     FamilyTy::Struct { .. } | FamilyTy::Array { .. } | FamilyTy::AdtEnum { .. }
-                ) && check_owned_data_family_ty(&inner, "generic Option payload").is_ok()
+                ) && (check_owned_data_family_ty(&inner, "generic Option payload").is_ok()
+                    || check_shared_ref_field_family_ty(&inner, "generic Option payload").is_ok())
                 {
                     return self.lower_generic_payload_enum(
                         raw_ty,
@@ -755,10 +773,12 @@ impl<'tcx> LoweringCtx<'tcx> {
                     .tcx
                     .try_normalize_erasing_regions(self.typing_env, field.ty(self.tcx, args))
                     .map_err(|_| format!("unnormalizable field in `{raw_ty:?}`"))?;
-                if crate::extract::types::contains_value_ptr_or_ref(self.tcx, fty_raw) {
+                if crate::extract::types::has_disallowed_shared_ref_adt_ptr_or_ref(
+                    self.tcx, fty_raw,
+                ) {
                     return Err(format!(
-                        "generic struct field type `{fty_raw:?}` in `{raw_ty:?}` contains \
-                         a reference or raw pointer"
+                        "generic struct field type `{fty_raw:?}` in `{raw_ty:?}` contains a \
+                         disallowed reference, raw pointer, or UnsafeCell"
                     ));
                 }
                 if !fty_raw.has_non_region_param()
@@ -772,9 +792,12 @@ impl<'tcx> LoweringCtx<'tcx> {
                 if mentions_rec_binder_id(&fty, sid) {
                     return Err(format!("recursive generic struct `{raw_ty:?}` is unsupported"));
                 }
-                check_owned_data_family_ty(&fty, &format!("generic struct `{raw_ty:?}` field"))?;
                 fields.push(fty);
             }
+            check_family_adt_fields_owned_or_shared_ref(
+                &fields,
+                &format!("generic struct `{raw_ty:?}` field"),
+            )?;
 
             let adt_path = canonical_def_path(self.tcx, adt.did());
             if find_local_struct_by_path(self.tcx, &adt_path)? != Some(adt_local) {
@@ -978,10 +1001,12 @@ impl<'tcx> LoweringCtx<'tcx> {
                         .tcx
                         .try_normalize_erasing_regions(self.typing_env, field.ty(self.tcx, args))
                         .map_err(|_| format!("unnormalizable variant field in `{raw_ty:?}`"))?;
-                    if crate::extract::types::contains_value_ptr_or_ref(self.tcx, fty_raw) {
+                    if crate::extract::types::has_disallowed_shared_ref_adt_ptr_or_ref(
+                        self.tcx, fty_raw,
+                    ) {
                         return Err(format!(
-                            "generic enum variant field `{fty_raw:?}` in `{raw_ty:?}` contains \
-                             a reference or raw pointer"
+                            "generic enum variant field `{fty_raw:?}` in `{raw_ty:?}` contains a \
+                             disallowed reference, raw pointer, or UnsafeCell"
                         ));
                     }
                     if !fty_raw.has_non_region_param()
@@ -992,11 +1017,16 @@ impl<'tcx> LoweringCtx<'tcx> {
                         ));
                     }
                     let fty = self.lower_nested_ty(fty_raw)?;
-                    check_owned_data_family_ty(&fty, &format!("generic enum `{raw_ty:?}` field"))?;
                     vfields.push(fty);
                 }
                 variant_fields_all.push(vfields);
             }
+            let all_fields_flat: Vec<FamilyTy> =
+                variant_fields_all.iter().flatten().cloned().collect();
+            check_family_adt_fields_owned_or_shared_ref(
+                &all_fields_flat,
+                &format!("generic enum `{raw_ty:?}` field"),
+            )?;
 
             let mut variants = Vec::with_capacity(variant_fields_all.len());
             for (vidx, vfields) in variant_fields_all.into_iter().enumerate() {
@@ -1483,10 +1513,42 @@ impl<'tcx> LoweringCtx<'tcx> {
                     for op in ops.iter() {
                         fields.push(self.lower_operand(local_decls, op)?);
                     }
-                    FamilyRvalue::AggregateAdtEnum {
-                        ty: enum_fty,
-                        variant_idx: variant.as_usize(),
-                        fields,
+                    match enum_fty {
+                        FamilyTy::Option(inner_ty) => match (variant.as_usize(), fields.len()) {
+                            (0, 0) => FamilyRvalue::AggregateOption {
+                                variant_idx: 0,
+                                inner_ty: *inner_ty,
+                                payload: None,
+                            },
+                            (1, 1) => FamilyRvalue::AggregateOption {
+                                variant_idx: 1,
+                                inner_ty: *inner_ty,
+                                payload: Some(Box::new(fields.into_iter().next().unwrap())),
+                            },
+                            _ => return Err(format!("unsupported Option aggregate: {value:?}")),
+                        },
+                        FamilyTy::Concrete(ir::Ty::Option { elem }) => {
+                            match (variant.as_usize(), fields.len()) {
+                                (0, 0) => FamilyRvalue::AggregateOption {
+                                    variant_idx: 0,
+                                    inner_ty: FamilyTy::Concrete(*elem),
+                                    payload: None,
+                                },
+                                (1, 1) => FamilyRvalue::AggregateOption {
+                                    variant_idx: 1,
+                                    inner_ty: FamilyTy::Concrete(*elem),
+                                    payload: Some(Box::new(fields.into_iter().next().unwrap())),
+                                },
+                                _ => {
+                                    return Err(format!("unsupported Option aggregate: {value:?}"));
+                                }
+                            }
+                        }
+                        other => FamilyRvalue::AggregateAdtEnum {
+                            ty: other,
+                            variant_idx: variant.as_usize(),
+                            fields,
+                        },
                     }
                 }
                 mir::AggregateKind::Adt(adt_did, variant, substs, _, active_field)
@@ -3543,6 +3605,7 @@ pub(crate) fn admit_generic_adt_decl<'tcx>(
 
     let mut ctx = LoweringCtx::new(tcx, local)?;
     let id_args = ty::GenericArgs::identity_for_item(tcx, did);
+    let mut lowered_fields = Vec::new();
     for variant in adt.variants() {
         for field in &variant.fields {
             let fty_raw = tcx
@@ -3553,32 +3616,12 @@ pub(crate) fn admit_generic_adt_decl<'tcx>(
                         field.name
                     )
                 })?;
-            let mut work = vec![fty_raw];
-            while let Some(cur) = work.pop() {
-                match *cur.kind() {
-                    ty::Ref(..) | ty::RawPtr(..) => {
-                        return Err(format!(
-                            "generic ADT `{canon_path}` field `{}` contains a reference or raw \
-                             pointer (`{fty_raw:?}`)",
-                            field.name
-                        ));
-                    }
-                    ty::Adt(inner_adt, inner_args) => {
-                        if core_def_path(tcx, inner_adt.did()).as_deref()
-                            == Some("core::marker::PhantomData")
-                        {
-                            continue;
-                        }
-                        for arg in inner_args.iter() {
-                            if let Some(t) = arg.as_type() {
-                                work.push(t);
-                            }
-                        }
-                    }
-                    ty::Array(elem, _) | ty::Slice(elem) => work.push(elem),
-                    ty::Tuple(elems) => work.extend(elems.iter()),
-                    _ => {}
-                }
+            if crate::extract::types::has_disallowed_shared_ref_adt_ptr_or_ref(tcx, fty_raw) {
+                return Err(format!(
+                    "generic ADT `{canon_path}` field `{}` contains a disallowed reference, raw \
+                     pointer, or UnsafeCell (`{fty_raw:?}`)",
+                    field.name
+                ));
             }
             if !fty_raw.has_non_region_param() && !fty_raw.is_freeze(tcx, ctx.typing_env) {
                 return Err(format!(
@@ -3587,9 +3630,10 @@ pub(crate) fn admit_generic_adt_decl<'tcx>(
                 ));
             }
             let fty = ctx.lower_nested_ty(fty_raw)?;
-            check_owned_data_family_ty(&fty, "generic ADT field")?;
+            lowered_fields.push(fty);
         }
     }
+    check_family_adt_fields_owned_or_shared_ref(&lowered_fields, "generic ADT field")?;
 
     let pred_const_map = ctx.const_index_to_slot.clone();
     let pred_typing_env = ctx.typing_env;
@@ -4181,9 +4225,13 @@ pub fn extract_closed_gen_args<'tcx>(
                 if adt.has_dtor(tcx) {
                     return Err(format!("structs with a Drop impl are unsupported: `{adt_ty:?}`"));
                 }
-                if adt_ty.has_unsafe_fields() || !adt_ty.is_freeze(tcx, mono_env) {
+                if adt_ty.has_unsafe_fields()
+                    || !adt_ty.is_freeze(tcx, mono_env)
+                    || !adt_ty.is_unpin(tcx, mono_env)
+                {
                     return Err(format!(
-                        "interior-mutable or unsafe-field structs are unsupported: `{adt_ty:?}`"
+                        "interior-mutable, !Unpin, or unsafe-field structs are unsupported: \
+                         `{adt_ty:?}`"
                     ));
                 }
                 let repr = adt.repr();
@@ -4225,10 +4273,12 @@ pub fn extract_closed_gen_args<'tcx>(
                     let field_raw = tcx
                         .try_normalize_erasing_regions(mono_env, field.ty(tcx, adt_args))
                         .map_err(|_| format!("unnormalizable field {fidx:?} in `{adt_ty:?}`"))?;
-                    if crate::extract::types::contains_value_ptr_or_ref(tcx, field_raw) {
+                    if crate::extract::types::has_disallowed_shared_ref_adt_ptr_or_ref(
+                        tcx, field_raw,
+                    ) {
                         return Err(format!(
-                            "struct field {fidx:?} of type `{field_raw:?}` contains a reference \
-                             or raw pointer: `{adt_ty:?}`"
+                            "struct field {fidx:?} of type `{field_raw:?}` contains a disallowed \
+                             reference, raw pointer, or UnsafeCell: `{adt_ty:?}`"
                         ));
                     }
                     if field_raw
@@ -4249,10 +4299,10 @@ pub fn extract_closed_gen_args<'tcx>(
                         inst_name: String::new(),
                     };
                     let field_ir = fty_template.instantiate(&partial_ga)?;
-                    if !field_ir.is_owned_data() {
+                    if !field_ir.is_owned_data() && !field_ir.is_ref_enum_field_v2() {
                         return Err(format!(
-                            "struct field {fidx:?} of type `{field_ir:?}` is not owned data: \
-                             `{adt_ty:?}`"
+                            "struct field {fidx:?} of type `{field_ir:?}` is neither owned data \
+                             nor a read-only shared-ref field: `{adt_ty:?}`"
                         ));
                     }
                     let (field_size, field_align_log2) = field_ir.v2_layout().ok_or_else(|| {
@@ -4293,7 +4343,7 @@ pub fn extract_closed_gen_args<'tcx>(
                          `{inst_key}` and a keyed enum"
                     ));
                 }
-                let inst_sty = StructTy::try_new_synthetic(
+                let inst_sty = StructTy::try_new_synthetic_ptr_or_ref(
                     inst_key.clone(),
                     size,
                     align_log2,
@@ -4302,6 +4352,13 @@ pub fn extract_closed_gen_args<'tcx>(
                 )
                 .and_then(|sty| sty.with_instance_def(adt_def_id))
                 .map_err(|reason| format!("{reason}: `{adt_ty:?}`"))?;
+                let inst_ty = ir::Ty::Struct(inst_sty.clone());
+                if !inst_ty.is_owned_data() && !inst_ty.is_shared_ref_struct_or_enum() {
+                    return Err(format!(
+                        "generic struct instantiation `{adt_ty:?}` mixes heap handles with \
+                         references or uses disallowed references"
+                    ));
+                }
                 if let Some(&prev_synth) = concrete_synthetics_by_id.get(&inst_struct_id)
                     && *prev_synth != inst_sty
                 {
@@ -4829,7 +4886,11 @@ fn check_address_of_base_ty(ty: &FamilyTy) -> Result<bool, String> {
             Ok(false)
         }
         FamilyTy::Param(_) => Ok(true),
-        FamilyTy::Ref { .. } | FamilyTy::RawPtr { .. } | FamilyTy::Box(_) | FamilyTy::Vec(_) => {
+        FamilyTy::Ref { .. }
+        | FamilyTy::RawPtr { .. }
+        | FamilyTy::Box(_)
+        | FamilyTy::Vec(_)
+        | FamilyTy::Option(_) => {
             Err(format!(
                 "Rvalue::AddressOf on pointer, reference, or heap-handle type `{ty:?}` is \
                  unsupported in family capture"
@@ -5114,6 +5175,14 @@ fn reconstruct_rustc_ty<'tcx>(
             let el = reconstruct_rustc_ty(tcx, schema, inst_consts, parent_args, elem)?;
             reconstruct_vec_ty(tcx, el)
         }
+        FamilyTy::Option(elem) => {
+            let did = tcx
+                .lang_items()
+                .option_type()
+                .ok_or_else(|| "missing `Option` lang item during reconstruction".to_owned())?;
+            let inner = reconstruct_rustc_ty(tcx, schema, inst_consts, parent_args, elem)?;
+            Ok(ty::Ty::new_adt(tcx, tcx.adt_def(did), tcx.mk_args(&[inner.into()])))
+        }
         FamilyTy::Struct { layout_slot, fields } => {
             let slot_decl = schema.layouts.get(*layout_slot).ok_or_else(|| {
                 format!("layout slot {layout_slot} out of bounds in reconstruction")
@@ -5293,7 +5362,10 @@ pub(super) fn ensure_reconstructible_family_ty<'tcx>(
         | FamilyTy::Box(pointee) => {
             ensure_reconstructible_family_ty(tcx, layouts, enum_layouts, pointee)
         }
-        FamilyTy::Slice(elem) | FamilyTy::Array { elem, .. } | FamilyTy::Vec(elem) => {
+        FamilyTy::Slice(elem)
+        | FamilyTy::Array { elem, .. }
+        | FamilyTy::Vec(elem)
+        | FamilyTy::Option(elem) => {
             ensure_reconstructible_family_ty(tcx, layouts, enum_layouts, elem)
         }
         FamilyTy::Tuple(fields) => {
@@ -5366,6 +5438,29 @@ fn int_ty_to_rustc<'tcx>(tcx: TyCtxt<'tcx>, ity: IntTy) -> Result<ty::Ty<'tcx>, 
             return Err(format!("unsupported integer width `{width:?}` in family reconstruction"));
         }
     })
+}
+
+fn reconstruct_lifetime_only_local_adt<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    did: DefId,
+    kind_label: &str,
+    id: u32,
+) -> Result<ty::Ty<'tcx>, String> {
+    let generics = tcx.generics_of(did);
+    if generics.parent.is_some()
+        || generics
+            .own_params
+            .iter()
+            .any(|p| !matches!(p.kind, ty::GenericParamDefKind::Lifetime))
+    {
+        return Err(format!(
+            "cannot reconstruct generic concrete {kind_label} id {id} without substs"
+        ));
+    }
+    let args = tcx.mk_args_from_iter(
+        generics.own_params.iter().map(|_| ty::GenericArg::from(tcx.lifetimes.re_erased)),
+    );
+    Ok(ty::Ty::new_adt(tcx, tcx.adt_def(did), args))
 }
 
 fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'tcx>, String> {
@@ -5492,13 +5587,7 @@ fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'
                 format!("cannot reconstruct non-local or missing enum id {}", ety.id())
             })?;
             let did = adt_local.to_def_id();
-            if tcx.generics_of(did).count() != 0 {
-                return Err(format!(
-                    "cannot reconstruct generic concrete enum id {} without substs",
-                    ety.id()
-                ));
-            }
-            ty::Ty::new_adt(tcx, tcx.adt_def(did), ty::List::empty())
+            reconstruct_lifetime_only_local_adt(tcx, did, "enum", ety.id())?
         }
         ir::Ty::AdtEnum(aety) => {
             if aety.is_instance() {
@@ -5517,13 +5606,7 @@ fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'
                 )
             })?;
             let did = adt_local.to_def_id();
-            if tcx.generics_of(did).count() != 0 {
-                return Err(format!(
-                    "cannot reconstruct generic concrete payload enum id {} without substs",
-                    aety.layout().id()
-                ));
-            }
-            ty::Ty::new_adt(tcx, tcx.adt_def(did), ty::List::empty())
+            reconstruct_lifetime_only_local_adt(tcx, did, "payload enum", aety.layout().id())?
         }
         ir::Ty::RecAdt { id, defn } => {
             let adt_local = match defn.as_ref() {
@@ -5558,13 +5641,7 @@ fn reconstruct_ir_ty<'tcx>(tcx: TyCtxt<'tcx>, ty_ir: &ir::Ty) -> Result<ty::Ty<'
                 format!("cannot reconstruct non-local or missing struct id {}", sty.layout().id())
             })?;
             let did = adt_local.to_def_id();
-            if tcx.generics_of(did).count() != 0 {
-                return Err(format!(
-                    "cannot reconstruct generic concrete struct id {} without substs",
-                    sty.layout().id()
-                ));
-            }
-            ty::Ty::new_adt(tcx, tcx.adt_def(did), ty::List::empty())
+            reconstruct_lifetime_only_local_adt(tcx, did, "struct", sty.layout().id())?
         }
         other => {
             return Err(format!(
@@ -5748,12 +5825,171 @@ fn check_owned_data_family_ty(ty: &FamilyTy, context: &str) -> Result<(), String
         FamilyTy::Vec(elem) | FamilyTy::Array { elem, .. } => {
             check_owned_data_family_ty(elem, context)
         }
+        FamilyTy::Option(inner) => match inner.as_ref() {
+            FamilyTy::Box(_) | FamilyTy::Vec(_) => check_owned_data_family_ty(inner, context),
+            _ => Err(format!("{context} type `{ty:?}` is not owned data")),
+        },
         FamilyTy::Struct { fields, .. } | FamilyTy::AdtEnum { variants: fields, .. } => {
             for f in fields {
                 check_owned_data_family_ty(f, context)?;
             }
             Ok(())
         }
+    }
+}
+
+fn check_shared_ref_aggregate_family_ty(ty: &FamilyTy, context: &str) -> Result<(), String> {
+    match ty {
+        FamilyTy::Concrete(inner) => {
+            if inner.is_shared_ref_struct_or_enum() {
+                Ok(())
+            } else {
+                Err(format!("{context} type `{inner:?}` is not a shared-ref aggregate"))
+            }
+        }
+        FamilyTy::Struct { fields, .. } | FamilyTy::AdtEnum { variants: fields, .. } => {
+            for f in fields {
+                check_shared_ref_field_family_ty(f, context)?;
+            }
+            Ok(())
+        }
+        FamilyTy::Array { elem, .. } => check_shared_ref_aggregate_family_ty(elem, context),
+        other => Err(format!("{context} type `{other:?}` is not a shared-ref aggregate")),
+    }
+}
+
+fn check_shared_ref_field_family_ty(ty: &FamilyTy, context: &str) -> Result<(), String> {
+    match ty {
+        FamilyTy::Concrete(inner) => {
+            if !inner.is_ref_enum_field_v2() {
+                return Err(format!(
+                    "{context} type `{inner:?}` is not an admitted read-only shared-ref field"
+                ));
+            }
+            Ok(())
+        }
+        FamilyTy::Param(_) => Ok(()),
+        FamilyTy::Ref { mutability: ir::Mutability::Shared, pointee } => match pointee.as_ref() {
+            FamilyTy::Slice(elem) => match elem.as_ref() {
+                FamilyTy::Concrete(inner) => {
+                    if inner.is_sized_no_ref()
+                        || inner.is_owned_data()
+                        || inner.is_shared_ref_struct_or_enum()
+                    {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "{context} shared-slice element `{inner:?}` is unsupported"
+                        ))
+                    }
+                }
+                FamilyTy::Param(_) => Ok(()),
+                FamilyTy::Struct { .. }
+                | FamilyTy::AdtEnum { .. }
+                | FamilyTy::Array { .. } => check_owned_data_family_ty(elem, context)
+                    .or_else(|_| check_shared_ref_aggregate_family_ty(elem, context)),
+                FamilyTy::Box(_) | FamilyTy::Vec(_) => check_owned_data_family_ty(elem, context),
+                other => Err(format!("{context} shared-slice element `{other:?}` is unsupported")),
+            },
+            FamilyTy::Ref { .. }
+            | FamilyTy::RawPtr { .. }
+            | FamilyTy::Tuple(_)
+            | FamilyTy::Option(_) => {
+                Err(format!("{context} shared-reference pointee `{pointee:?}` is unsupported"))
+            }
+            FamilyTy::Concrete(inner) => {
+                let ref_ir = ir::Ty::Ref {
+                    mutability: ir::Mutability::Shared,
+                    pointee: Box::new(inner.clone()),
+                };
+                if ref_ir.is_ref_enum_field_v2() {
+                    Ok(())
+                } else {
+                    Err(format!("{context} shared-reference type `{ref_ir:?}` is unsupported"))
+                }
+            }
+            FamilyTy::Param(_) => Ok(()),
+            FamilyTy::Box(_) | FamilyTy::Vec(_) => check_owned_data_family_ty(pointee, context),
+            FamilyTy::Array { elem, .. } => {
+                if matches!(elem.as_ref(), FamilyTy::Ref { .. } | FamilyTy::RawPtr { .. }) {
+                    return Err(format!(
+                        "{context} shared-reference to array of references `{pointee:?}` is \
+                         unsupported"
+                    ));
+                }
+                check_owned_data_family_ty(pointee, context)
+                    .or_else(|_| check_shared_ref_aggregate_family_ty(pointee, context))
+            }
+            FamilyTy::Struct { .. } | FamilyTy::AdtEnum { .. } => {
+                check_owned_data_family_ty(pointee, context)
+                    .or_else(|_| check_shared_ref_aggregate_family_ty(pointee, context))
+            }
+        },
+        FamilyTy::Ref { mutability: ir::Mutability::Mut, .. }
+        | FamilyTy::RawPtr { .. }
+        | FamilyTy::Tuple(_)
+        | FamilyTy::Slice(_)
+        | FamilyTy::Box(_)
+        | FamilyTy::Vec(_)
+        | FamilyTy::Option(_) => Err(format!(
+            "{context} type `{ty:?}` is not an admitted read-only shared-ref field"
+        )),
+        FamilyTy::Array { elem, .. } => check_shared_ref_field_family_ty(elem, context),
+        FamilyTy::Struct { fields, .. } | FamilyTy::AdtEnum { variants: fields, .. } => {
+            for f in fields {
+                check_shared_ref_field_family_ty(f, context)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_family_adt_fields_owned_or_shared_ref(
+    fields: &[FamilyTy],
+    context: &str,
+) -> Result<(), String> {
+    if fields.iter().all(|f| check_owned_data_family_ty(f, context).is_ok()) {
+        return Ok(());
+    }
+    for f in fields {
+        check_shared_ref_field_family_ty(f, context)?;
+    }
+    Ok(())
+}
+
+fn check_shared_ref_tuple_elem_family_ty(ty: &FamilyTy) -> Result<(), String> {
+    match ty {
+        FamilyTy::Param(_) => {
+            Err("bare type parameter in mixed shared-ref tuple is member-dependent".into())
+        }
+        FamilyTy::Array { elem, .. } => check_shared_ref_tuple_elem_family_ty(elem),
+        FamilyTy::Struct { fields, .. } | FamilyTy::AdtEnum { variants: fields, .. } => {
+            for f in fields {
+                check_shared_ref_tuple_elem_family_ty(f)?;
+            }
+            Ok(())
+        }
+        other => check_shared_ref_field_family_ty(other, "generic tuple element"),
+    }
+}
+
+fn family_ty_guaranteed_has_ref(ty: &FamilyTy) -> bool {
+    match ty {
+        FamilyTy::Concrete(inner) => inner.has_ref_v2(),
+        FamilyTy::Ref { .. } => true,
+        FamilyTy::Array { elem, .. } => family_ty_guaranteed_has_ref(elem),
+        FamilyTy::Struct { fields, .. } | FamilyTy::AdtEnum { variants: fields, .. } => {
+            fields.iter().any(family_ty_guaranteed_has_ref)
+        }
+        _ => false,
+    }
+}
+
+fn family_ty_guaranteed_not_ref(ty: &FamilyTy) -> bool {
+    match ty {
+        FamilyTy::Concrete(inner) => !matches!(inner, ir::Ty::Ref { .. }),
+        FamilyTy::Struct { .. } | FamilyTy::AdtEnum { .. } | FamilyTy::Array { .. } => true,
+        _ => false,
     }
 }
 
@@ -5779,11 +6015,21 @@ pub(super) fn check_open_size_of_family_ty(ty: &FamilyTy) -> Result<(), String> 
         FamilyTy::Box(_) | FamilyTy::Vec(_) => {
             check_owned_data_family_ty(ty, "open core::mem::size_of")
         }
+        FamilyTy::Option(inner) => match inner.as_ref() {
+            FamilyTy::Box(_) | FamilyTy::Vec(_) => {
+                check_owned_data_family_ty(inner, "open core::mem::size_of Option")
+            }
+            _ => Err(format!(
+                "unsupported open core::mem::size_of Option type `{ty:?}` without a Profile v2 \
+                 layout"
+            )),
+        },
         FamilyTy::Array { elem, .. } => match elem.as_ref() {
             FamilyTy::Concrete(inner) => {
                 if !(inner.is_supported_v2_data()
                     || inner.is_owned_data()
-                    || inner.is_ptr_or_ref_struct_v2())
+                    || inner.is_ptr_or_ref_struct_v2()
+                    || inner.is_shared_ref_struct_or_enum())
                 {
                     return Err(format!(
                         "unsupported open core::mem::size_of array element `{inner:?}`"
@@ -5797,7 +6043,10 @@ pub(super) fn check_open_size_of_family_ty(ty: &FamilyTy) -> Result<(), String> 
             | FamilyTy::Slice(_) => {
                 Err(format!("unsupported open core::mem::size_of array element `{elem:?}`"))
             }
-            other => check_owned_data_family_ty(other, "open core::mem::size_of array element"),
+            other => check_owned_data_family_ty(other, "open core::mem::size_of array element")
+                .or_else(|_| {
+                    check_shared_ref_aggregate_family_ty(other, "open core::mem::size_of array")
+                }),
         },
         FamilyTy::RawPtr { pointee, .. } => match pointee.as_ref() {
             FamilyTy::Slice(elem) => match elem.as_ref() {
@@ -5937,7 +6186,8 @@ fn check_open_data_family_ty(ty: &FamilyTy, context: &str) -> Result<(), String>
         | FamilyTy::Tuple(_)
         | FamilyTy::Slice(_)
         | FamilyTy::Box(_)
-        | FamilyTy::Vec(_) => Err(format!("{context} type `{ty:?}` is not Profile v2 data")),
+        | FamilyTy::Vec(_)
+        | FamilyTy::Option(_) => Err(format!("{context} type `{ty:?}` is not Profile v2 data")),
     }
 }
 
@@ -5963,7 +6213,8 @@ fn check_open_pointee_family_ty(ty: &FamilyTy, path: &str) -> Result<(), String>
         | FamilyTy::Tuple(_)
         | FamilyTy::Slice(_)
         | FamilyTy::Box(_)
-        | FamilyTy::Vec(_) => Err(format!("unsupported open `{path}` pointee type `{ty:?}`")),
+        | FamilyTy::Vec(_)
+        | FamilyTy::Option(_) => Err(format!("unsupported open `{path}` pointee type `{ty:?}`")),
     }
 }
 
@@ -5992,7 +6243,11 @@ fn check_open_mem_zeroed_family_ty(ty: &FamilyTy) -> Result<(), String> {
             Ok(())
         }
         FamilyTy::Param(_) => Ok(()),
-        FamilyTy::Tuple(_) | FamilyTy::Slice(_) | FamilyTy::Box(_) | FamilyTy::Vec(_) => {
+        FamilyTy::Tuple(_)
+        | FamilyTy::Slice(_)
+        | FamilyTy::Box(_)
+        | FamilyTy::Vec(_)
+        | FamilyTy::Option(_) => {
             Err(format!("unsupported open core::mem::zeroed type `{ty:?}`"))
         }
         FamilyTy::Array { elem, .. } => check_open_data_family_ty(elem, "open core::mem::zeroed"),
@@ -6115,7 +6370,8 @@ fn family_ty_mentions_param(fty: &FamilyTy, slot: usize) -> bool {
         | FamilyTy::RawPtr { pointee, .. }
         | FamilyTy::Slice(pointee)
         | FamilyTy::Box(pointee)
-        | FamilyTy::Vec(pointee) => family_ty_mentions_param(pointee, slot),
+        | FamilyTy::Vec(pointee)
+        | FamilyTy::Option(pointee) => family_ty_mentions_param(pointee, slot),
         FamilyTy::Array { elem, .. } => family_ty_mentions_param(elem, slot),
         FamilyTy::Tuple(fields)
         | FamilyTy::Struct { fields, .. }
@@ -6175,6 +6431,10 @@ fn rvalue_uses_param_nested(rv: &FamilyRvalue, slot: usize) -> bool {
         | FamilyRvalue::AggregateAdtEnum { ty, fields, .. } => {
             family_ty_mentions_param(ty, slot)
                 || fields.iter().any(|f| operand_uses_param_nested(f, slot))
+        }
+        FamilyRvalue::AggregateOption { inner_ty, payload, .. } => {
+            family_ty_mentions_param(inner_ty, slot)
+                || payload.as_ref().is_some_and(|op| operand_uses_param_nested(op, slot))
         }
         FamilyRvalue::Repeat { operand, elem_ty, .. } => {
             operand_uses_param_nested(operand, slot) || family_ty_mentions_param(elem_ty, slot)
@@ -6459,7 +6719,10 @@ fn visit_concrete_tys_in_family_ty<'a>(
         FamilyTy::Ref { pointee, .. }
         | FamilyTy::RawPtr { pointee, .. }
         | FamilyTy::Box(pointee) => visit_concrete_tys_in_family_ty(pointee, f)?,
-        FamilyTy::Slice(elem) | FamilyTy::Array { elem, .. } | FamilyTy::Vec(elem) => {
+        FamilyTy::Slice(elem)
+        | FamilyTy::Array { elem, .. }
+        | FamilyTy::Vec(elem)
+        | FamilyTy::Option(elem) => {
             visit_concrete_tys_in_family_ty(elem, f)?;
         }
         FamilyTy::Tuple(fields)
@@ -6539,6 +6802,12 @@ fn visit_concrete_tys_in_family_rvalue<'a>(
             visit_concrete_tys_in_family_ty(ty, f)?;
             for field in fields {
                 visit_concrete_tys_in_family_operand(field, f)?;
+            }
+        }
+        FamilyRvalue::AggregateOption { inner_ty, payload, .. } => {
+            visit_concrete_tys_in_family_ty(inner_ty, f)?;
+            if let Some(op) = payload {
+                visit_concrete_tys_in_family_operand(op, f)?;
             }
         }
         FamilyRvalue::Repeat { operand, elem_ty, .. } => {
@@ -6885,7 +7154,8 @@ fn mentions_rec_binder_id(ty: &FamilyTy, id: u32) -> bool {
         | FamilyTy::RawPtr { pointee, .. }
         | FamilyTy::Slice(pointee)
         | FamilyTy::Box(pointee)
-        | FamilyTy::Vec(pointee) => mentions_rec_binder_id(pointee, id),
+        | FamilyTy::Vec(pointee)
+        | FamilyTy::Option(pointee) => mentions_rec_binder_id(pointee, id),
         FamilyTy::Array { elem, .. } => mentions_rec_binder_id(elem, id),
         FamilyTy::Tuple(fields)
         | FamilyTy::Struct { fields, .. }

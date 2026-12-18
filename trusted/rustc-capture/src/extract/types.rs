@@ -2225,7 +2225,13 @@ pub(super) fn tuple_ty<'tcx>(
     t: ty::Ty<'tcx>,
     fields: Vec<ir::Ty>,
 ) -> Result<ir::Ty> {
-    if !fields.iter().all(ir::Ty::is_owned_data) {
+    let all_owned_data = !fields.is_empty() && fields.iter().all(ir::Ty::is_owned_data);
+    let is_mixed_shared_ref_tuple = !all_owned_data
+        && !fields.is_empty()
+        && fields.iter().all(ir::Ty::is_ref_enum_field_v2)
+        && fields.iter().any(ir::Ty::has_ref_v2)
+        && fields.iter().any(|f| !matches!(f, ir::Ty::Ref { .. }));
+    if !all_owned_data && !is_mixed_shared_ref_tuple {
         return Ok(ir::Ty::Tuple { fields });
     }
     // A back edge inside the tuple would key the struct by open field types
@@ -2298,6 +2304,41 @@ pub(super) fn std_adt_key(t: ty::Ty<'_>) -> String {
 /// canonical monomorphic type ([`std_adt_key`]). Such a type is not a
 /// crate-local definition, so no nominal collision check applies; `MirTy.beq`
 /// compares its whole layout and variants.
+pub(crate) fn has_disallowed_shared_ref_adt_ptr_or_ref<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    t: ty::Ty<'tcx>,
+) -> bool {
+    let mut walk = t.walk();
+    while let Some(arg) = walk.next() {
+        if let Some(inner) = arg.as_type() {
+            match inner.kind() {
+                ty::FnDef(..) | ty::FnPtr(..) => {
+                    walk.skip_current_subtree();
+                }
+                ty::Adt(adt, _)
+                    if is_core_phantom_data_adt(tcx, *adt)
+                        || is_core_assert_param_is_eq_adt(tcx, *adt) =>
+                {
+                    walk.skip_current_subtree();
+                }
+                ty::Adt(_, _) if is_sysroot_unsafe_cell(tcx, inner) => {
+                    return true;
+                }
+                ty::RawPtr(..) => return true,
+                ty::Ref(_, _, Mutability::Mut) => return true,
+                ty::Ref(_, pointee, Mutability::Not) => {
+                    if contains_value_ptr_or_ref(tcx, *pointee) {
+                        return true;
+                    }
+                    walk.skip_current_subtree();
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn std_adt_id(t: ty::Ty<'_>) -> u32 {
     ir::synthetic_struct_id(&std_adt_key(t))
 }
@@ -2538,12 +2579,7 @@ pub(super) fn adt_enum_ty<'tcx>(
             // pass this shallow walk and are then rejected fail-closed by
             // [`StructTy::try_new_variant`] / [`Ty::is_owned_data`] /
             // [`Ty::is_ref_enum_field_v2`].
-            let no_ptr = |t: ty::Ty<'tcx>| !contains_value_ptr_or_ref(tcx, t);
-            let shared_ref_field = matches!(
-                field_raw.kind(),
-                ty::Ref(_, pointee, Mutability::Not) if no_ptr(*pointee)
-            );
-            if !shared_ref_field && !no_ptr(field_raw) {
+            if has_disallowed_shared_ref_adt_ptr_or_ref(tcx, field_raw) {
                 return Err(format!(
                     "enum field {index:?} of type {field_raw:?} contains a reference or raw \
                      pointer, which is outside the Profile v2 data fragment: {t:?}"

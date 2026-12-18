@@ -760,6 +760,9 @@ fn render_family_ty(ty: &FamilyTy) -> Result<String, String> {
         FamilyTy::Vec(elem) => {
             format!("(Trusted.MirAst.MirTy.vec {})", render_family_ty(elem)?)
         }
+        FamilyTy::Option(elem) => {
+            format!("(Trusted.MirAst.MirTy.option {})", render_family_ty(elem)?)
+        }
         FamilyTy::Struct { layout_slot, fields } => format!(
             "(Trusted.MirAst.MirTy.struct_ {} {})",
             render_layout_slot(*layout_slot),
@@ -1264,6 +1267,16 @@ fn render_rvalue(rv: &FamilyRvalue) -> Result<String, String> {
             render_family_ty(ty)?,
             try_balanced_list(fields, render_operand)?
         ),
+        FamilyRvalue::AggregateOption { variant_idx, inner_ty, payload } => {
+            let p_str = match payload {
+                None => "none".to_owned(),
+                Some(op) => format!("(some {})", render_operand(op)?),
+            };
+            format!(
+                "(Trusted.MirAst.Rvalue.aggregateOption {variant_idx} {} {p_str})",
+                render_family_ty(inner_ty)?
+            )
+        }
         FamilyRvalue::Repeat { operand, elem_ty, count } => format!(
             "(Trusted.MirAst.Rvalue.repeat_ {} {} {})",
             render_operand(operand)?,

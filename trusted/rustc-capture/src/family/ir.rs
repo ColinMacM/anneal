@@ -355,6 +355,7 @@ pub enum FamilyTy {
     Tuple(Vec<FamilyTy>),
     Box(Box<FamilyTy>),
     Vec(Box<FamilyTy>),
+    Option(Box<FamilyTy>),
     Struct {
         layout_slot: usize,
         fields: Vec<FamilyTy>,
@@ -374,7 +375,8 @@ impl FamilyTy {
             | Self::RawPtr { pointee, .. }
             | Self::Slice(pointee)
             | Self::Box(pointee)
-            | Self::Vec(pointee) => pointee.has_param(),
+            | Self::Vec(pointee)
+            | Self::Option(pointee) => pointee.has_param(),
             Self::Array { elem, len } => elem.has_param() || len.has_param(),
             Self::Tuple(fields) => fields.iter().any(Self::has_param),
             Self::Struct { fields, .. } => fields.iter().any(Self::has_param),
@@ -411,6 +413,7 @@ impl FamilyTy {
             },
             Self::Box(pointee) => ir::Ty::Box { pointee: Box::new(pointee.instantiate(args)?) },
             Self::Vec(elem) => ir::Ty::Vec { elem: Box::new(elem.instantiate(args)?) },
+            Self::Option(elem) => ir::Ty::Option { elem: Box::new(elem.instantiate(args)?) },
             Self::Struct { layout_slot, fields } => {
                 let layout = args
                     .layouts
@@ -418,22 +421,43 @@ impl FamilyTy {
                     .ok_or_else(|| format!("missing layout slot {layout_slot} in GenArgs"))?;
                 let inst_fields =
                     fields.iter().map(|f| f.instantiate(args)).collect::<Result<Vec<_>, _>>()?;
-                let mut sty = ir::StructTy::try_new_synthetic(
-                    layout.key.clone(),
-                    layout.size,
-                    layout.align_log2,
-                    layout.field_offsets.clone(),
-                    inst_fields,
-                )?;
-                if let Some(inst_def) = layout.instance_def {
-                    sty = sty.with_instance_def(inst_def)?;
-                }
-                if sty.layout().id() != layout.id {
-                    return Err(format!(
-                        "layout slot {layout_slot} id {} disagrees with synthetic key `{}`",
-                        layout.id, layout.key
-                    ));
-                }
+                let sty = if layout.key.is_empty() {
+                    if inst_fields.iter().all(ir::Ty::is_inhabited_v2) {
+                        ir::StructTy::try_new_variant(
+                            layout.id,
+                            layout.size,
+                            layout.align_log2,
+                            layout.field_offsets.clone(),
+                            inst_fields,
+                        )?
+                    } else {
+                        ir::StructTy::try_new_uninhabited_variant(
+                            layout.id,
+                            layout.size,
+                            layout.align_log2,
+                            layout.field_offsets.clone(),
+                            inst_fields,
+                        )?
+                    }
+                } else {
+                    let mut s = ir::StructTy::try_new_synthetic_ptr_or_ref(
+                        layout.key.clone(),
+                        layout.size,
+                        layout.align_log2,
+                        layout.field_offsets.clone(),
+                        inst_fields,
+                    )?;
+                    if let Some(inst_def) = layout.instance_def {
+                        s = s.with_instance_def(inst_def)?;
+                    }
+                    if s.layout().id() != layout.id {
+                        return Err(format!(
+                            "layout slot {layout_slot} id {} disagrees with synthetic key `{}`",
+                            layout.id, layout.key
+                        ));
+                    }
+                    s
+                };
                 ir::Ty::Struct(sty)
             }
             Self::AdtEnum { enum_layout_slot, variants } => {
@@ -565,7 +589,16 @@ pub enum FamilyRvalue {
     AggregateTuple { fields: Vec<FamilyOperand> },
     AggregateArray { elem_ty: FamilyTy, elems: Vec<FamilyOperand> },
     AggregateStruct { ty: FamilyTy, fields: Vec<FamilyOperand> },
-    AggregateAdtEnum { ty: FamilyTy, variant_idx: usize, fields: Vec<FamilyOperand> },
+    AggregateAdtEnum {
+        ty: FamilyTy,
+        variant_idx: usize,
+        fields: Vec<FamilyOperand>,
+    },
+    AggregateOption {
+        variant_idx: usize,
+        inner_ty: FamilyTy,
+        payload: Option<Box<FamilyOperand>>,
+    },
     Repeat { operand: FamilyOperand, elem_ty: FamilyTy, count: FamilyArrayLen },
 }
 
@@ -636,6 +669,16 @@ impl FamilyRvalue {
                     .map(|f| f.instantiate(args))
                     .collect::<Result<Vec<_>, _>>()?,
             },
+            Self::AggregateOption { variant_idx, inner_ty, payload } => {
+                ir::Rvalue::AggregateOption {
+                    variant_idx: *variant_idx,
+                    inner_ty: inner_ty.instantiate(args)?,
+                    payload: match payload {
+                        None => None,
+                        Some(op) => Some(Box::new(op.instantiate(args)?)),
+                    },
+                }
+            }
             Self::Repeat { operand, elem_ty, count } => ir::Rvalue::Repeat {
                 operand: operand.instantiate(args)?,
                 elem_ty: elem_ty.instantiate(args)?,

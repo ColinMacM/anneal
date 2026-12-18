@@ -841,31 +841,25 @@ noncomputable def isNestedRefInnerPointeeV2 : MirTy → Bool
   | pt => isSupportedV2PointeeTy pt || isOwnedDataTyV2 pt
 
 mutual
-  /-- Return `true` when `ty` may be a field of a payload enum with reference
-  fields (`isRefEnumTyV2`): a shared reference `&T` (thin, slice, or `&str`),
-  a non-recursive struct whose fields all satisfy `isRefEnumFieldTyV2`, or
-  owned data that owns no heap buffer. -/
   noncomputable def isRefEnumFieldTyV2 : MirTy → Bool
     | .ref .shared (.slice elemTy) =>
       isSizedNoRefV2Ty elemTy || isOwnedDataTyV2 elemTy ||
-        match elemTy with
-        | .struct_ _ fs => isRefEnumFieldsV2 fs
-        | .adtEnum _ vs => isRefEnumVariantsV2 vs
-        | _ => false
+        isSharedRefAggregateTyV2 elemTy
     | .ref .shared .str => true
     | .ref .shared pt =>
       isNestedRefInnerPointeeV2 pt ||
-        match pt with
-        | .struct_ _ fs => isRefEnumFieldsV2 fs
-        | .adtEnum _ vs => isRefEnumVariantsV2 vs
-        | _ => false
+        isSharedRefAggregateTyV2 pt
     | .struct_ _ fs => isRefEnumFieldsV2 fs
     | .adtEnum _ vs => isRefEnumVariantsV2 vs
     | .array elem _ => isRefEnumFieldTyV2 elem
     | ty => isOwnedDataTyV2 ty && !tyHasHeapHandleV2 ty
 
-  /-- Every variant in `vs` is a payload struct whose fields all satisfy
-  `isRefEnumFieldTyV2`. -/
+  noncomputable def isSharedRefAggregateTyV2 : MirTy → Bool
+    | .struct_ _ fs => isRefEnumFieldsV2 fs
+    | .adtEnum _ vs => isRefEnumVariantsV2 vs
+    | .array elem _ => isSharedRefAggregateTyV2 elem
+    | _ => false
+
   noncomputable def isRefEnumVariantsV2 : List MirTy → Bool
     | [] => true
     | .struct_ _ fs :: vs => isRefEnumFieldsV2 fs && isRefEnumVariantsV2 vs
@@ -877,12 +871,11 @@ mutual
 end
 
 mutual
-  /-- Whether `ty` contains a reference (directly or inside a nested struct or
-  enum). -/
   noncomputable def fieldHasRefV2 : MirTy → Bool
     | .ref _ _ => true
     | .struct_ _ fs => fieldsHaveRefV2 fs
     | .adtEnum _ vs => fieldsHaveRefV2 vs
+    | .array elem _ => fieldHasRefV2 elem
     | _ => false
 
   /-- Whether some field in `fs` contains a reference (directly or inside a
@@ -981,6 +974,7 @@ pointers, no `UnsafeCell`, no heap handles) and that carries at least one
 noncomputable def isSharedRefStructOrEnumTy : MirTy → Bool
   | .struct_ _ fs => isRefEnumFieldsV2 fs && fieldsHaveRefV2 fs
   | .adtEnum _ vs => isRefEnumVariantsV2 vs && variantsHaveRefFieldV2 vs
+  | .array elem _ => isSharedRefStructOrEnumTy elem
   | _ => false
 
 mutual
@@ -1141,7 +1135,7 @@ mutual
     | .enum ety => enumAdmitted ety
     | .array elem _ =>
       isSupportedV2DataTy elem || isOwnedDataTyV2 elem ||
-        isPtrOrRefStructTyV2 elem
+        isPtrOrRefStructTyV2 elem || isSharedRefStructOrEnumTy elem
     | .tuple fs => isSupportedV2LocalTyList fs
     | .vec elem => isOwnedDataTyV2 elem
     | .box (.slice elem) => isOwnedDataTyV2 elem
@@ -1167,7 +1161,9 @@ mutual
     | .ref .shared (.ref _ (.slice elem)) =>
       isSizedNoRefV2Ty elem || isOwnedDataTyV2 elem
     | .ref .shared (.ref _ .str) => true
-    | .ref .shared (.ref _ pt) => isNestedRefInnerPointeeV2 pt
+    | .ref .shared (.ref .shared pt) =>
+      isNestedRefInnerPointeeV2 pt || isSharedRefStructOrEnumTy pt
+    | .ref .shared (.ref .mut pt) => isNestedRefInnerPointeeV2 pt
     | .ref _ pt =>
       isSupportedV2PointeeTy pt || isOwnedDataTyV2 pt ||
         isSharedRefStructOrEnumTy pt

@@ -1131,8 +1131,123 @@ noncomputable def bodyMixesRefsAndRawPtrsV2 (body : Body) : Bool :=
 `BodyStaticAdmittedV2` and `bodyCallAdmittedV2` reject such signatures so
 `&&T` exists only as an intra-body local, keeping 1-level entry and return
 reference checks complete. -/
+noncomputable def isTopLevelMutSharedRefParamV2 : MirTy → Bool
+  | .ref .mut pt => isSharedRefStructOrEnumTy pt
+  | _ => false
+
+noncomputable def isMutSharedRefLocalV2 (bodyLocals : List MirTy)
+    (lid : LocalId) : Bool :=
+  match getElem? bodyLocals lid with
+  | some ty => isTopLevelMutSharedRefParamV2 ty
+  | none => false
+
+noncomputable def placeProjTargetHasRefV2 (cur : MirTy) :
+    List ProjectionElem → Bool
+  | [] => tyHasRefV2 cur
+  | .field _ fty :: rest => placeProjTargetHasRefV2 fty rest
+  | .downcast vi :: rest =>
+    match cur with
+    | .adtEnum _ vs =>
+      match getElem? vs vi with
+      | some vty => placeProjTargetHasRefV2 vty rest
+      | none => true
+    | .option elem =>
+      if Nat.beq vi 1 then placeProjTargetHasRefV2 elem rest else true
+    | _ => true
+  | .index _ :: rest | .constantIndex _ _ _ :: rest =>
+    match cur with
+    | .array elem _ | .slice elem => placeProjTargetHasRefV2 elem rest
+    | _ => true
+  | .subslice _ _ _ :: rest =>
+    match cur with
+    | .array elem _ | .slice elem => placeProjTargetHasRefV2 (.slice elem) rest
+    | _ => true
+  | .deref :: _ | .unsupported :: _ => true
+
+noncomputable def placeDerefMutatesSharedRefV2 (bodyLocals : List MirTy)
+    (place : Place) : Bool :=
+  match getElem? bodyLocals place.localId, place.projection with
+  | some (.ref .mut pt), .deref :: rest =>
+    if isSharedRefStructOrEnumTy pt then
+      placeProjTargetHasRefV2 pt rest
+    else
+      false
+  | _, _ => false
+
+noncomputable def operandIsMutSharedRefV2 (bodyLocals : List MirTy) :
+    Operand → Bool
+  | .copy p | .move p =>
+    match getElem? bodyLocals p.localId, p.projection with
+    | some ty, [] => isTopLevelMutSharedRefParamV2 ty
+    | _, _ =>
+      match p.projection.reverse with
+      | .field _ fty :: _ => isTopLevelMutSharedRefParamV2 fty
+      | _ => false
+  | .constant c => isTopLevelMutSharedRefParamV2 c.ty
+
+noncomputable def stmtMutatesSharedRefFieldV2 (bodyLocals : List MirTy) :
+    StatementKind → Bool
+  | .assign dst rv =>
+    if placeDerefMutatesSharedRefV2 bodyLocals dst then
+      true
+    else
+      match rv with
+      | .ref .mut p =>
+        match getElem? bodyLocals p.localId, p.projection with
+        | some (.ref .mut pt), [.deref] =>
+          if isSharedRefStructOrEnumTy pt then
+            !(dst.projection.isEmpty && isMutSharedRefLocalV2 bodyLocals dst.localId)
+          else
+            false
+        | _, _ => placeDerefMutatesSharedRefV2 bodyLocals p
+      | .addressOf _ p =>
+        match p.projection with
+        | .deref :: _ => isMutSharedRefLocalV2 bodyLocals p.localId
+        | _ => false
+      | _ => false
+  | .setDiscriminant p _ => placeDerefMutatesSharedRefV2 bodyLocals p
+  | .intrinsicCopyNonoverlapping _ _ _ _ => true
+  | .storageLive _ | .storageDead _ | .placeMention _
+  | .intrinsicAssume _ | .nop | .unsupported => false
+
+noncomputable def termMutatesSharedRefFieldV2 (bodyLocals : List MirTy) :
+    TerminatorKind → Bool
+  | .call _ _ dst _ _ | .sysrootCall _ _ dst _ _
+  | .callNe _ _ dst _ _ | .callVia _ _ _ dst _ _ =>
+    placeDerefMutatesSharedRefV2 bodyLocals dst
+  | .coreCall op args dst _ _ =>
+    placeDerefMutatesSharedRefV2 bodyLocals dst ||
+      match op with
+      | .sliceIterNext _ => false
+      | _ => args.any (operandIsMutSharedRefV2 bodyLocals)
+  | .vtableCall _ _ args dst _ _ | .callIndirect _ _ args dst _ _ =>
+    placeDerefMutatesSharedRefV2 bodyLocals dst ||
+      args.any (operandIsMutSharedRefV2 bodyLocals)
+  | .drop p _ _ => placeDerefMutatesSharedRefV2 bodyLocals p
+  | .goto _ | .return_ | .unreachable | .switchInt _ _ | .assert _ _ _ _ _
+  | .unwindResume | .osSync _ _ _ _ _ | .unsupported => false
+
+noncomputable def bodyMutatesSharedRefFieldV2 (body : Body) : Bool :=
+  body.basicBlocks.any (fun bb =>
+    bb.statements.any (stmtMutatesSharedRefFieldV2 body.locals) ||
+      termMutatesSharedRefFieldV2 body.locals bb.terminator)
+
 noncomputable def bodyHasNestedRefSignatureV2 (body : Body) : Bool :=
-  tyListHasNestedRefV2 (body.locals.take (body.argumentCount + 1))
+  let sig := body.locals.take (body.argumentCount + 1)
+  if body.isExternal then
+    tyListHasNestedRefV2 sig
+  else
+    match sig with
+    | [] => false
+    | retTy :: paramTys =>
+      if tyHasNestedRefV2 retTy then
+        true
+      else if !tyListHasNestedRefV2 paramTys then
+        false
+      else
+        !(paramTys.all (fun ty =>
+            !tyHasNestedRefV2 ty || isTopLevelMutSharedRefParamV2 ty) &&
+          !bodyMutatesSharedRefFieldV2 body)
 
 /-! ## Tree Borrows Machine State, Reborrow & Entry Initialization
 

@@ -663,7 +663,15 @@ impl StructTy {
         fields: Vec<Ty>,
     ) -> Result<Self, String> {
         let key = tuple_struct_key(size, align_log2, &field_offsets, &fields)?;
-        Self::try_new_synthetic(key, size, align_log2, field_offsets, fields)
+        if fields.iter().all(Ty::is_owned_data) {
+            Self::try_new_synthetic(key, size, align_log2, field_offsets, fields)
+        } else if fields.iter().all(Ty::is_ref_enum_field_v2) && fields.iter().any(Ty::has_ref_v2) {
+            Self::try_new_synthetic_ptr_or_ref(key, size, align_log2, field_offsets, fields)
+        } else {
+            Err("tuple lowered to struct must have all owned-data fields or all read-only \
+                 shared-ref fields"
+                .into())
+        }
     }
 
     /// Mark this synthetic struct as an instantiation of the generic
@@ -2075,6 +2083,7 @@ impl Ty {
                 sty.fields().iter().all(Self::is_ref_enum_field_v2) && self.has_ref_v2()
             }
             Self::AdtEnum(_) => self.is_ref_enum_v2(),
+            Self::Array { elem, .. } => elem.is_shared_ref_struct_or_enum(),
             _ => false,
         }
     }
@@ -2314,6 +2323,7 @@ impl Ty {
                 elem.is_supported_v2_data()
                     || elem.is_owned_data()
                     || elem.is_ptr_or_ref_struct_v2()
+                    || elem.is_shared_ref_struct_or_enum()
             }
             Self::Struct(_) => {
                 self.is_owned_data()

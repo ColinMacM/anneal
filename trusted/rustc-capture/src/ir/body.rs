@@ -995,16 +995,190 @@ impl Body {
                 | Terminator::Unsupported => {}
             }
         }
-        // Mirrors `Trusted.MirSemantics.bodyHasNestedRefSignatureV2`: two-level
-        // `&&T` references are admitted only as intra-body locals, never in
-        // return or parameter signatures.
-        if let Some((idx, ty)) =
-            local_tys[..=arg_count].iter().enumerate().find(|(_, ty)| ty.has_nested_ref_v2())
-        {
+        fn is_top_level_mut_shared_ref_param(ty: &Ty) -> bool {
+            matches!(
+                ty,
+                Ty::Ref { mutability: Mutability::Mut, pointee }
+                    if pointee.is_shared_ref_struct_or_enum()
+            )
+        }
+        fn place_proj_target_has_ref(mut cur: Ty, projs: &[PlaceElem]) -> bool {
+            for elem in projs {
+                match elem {
+                    PlaceElem::Field { ty, .. } => cur = ty.clone(),
+                    PlaceElem::Downcast { variant_idx } => match cur {
+                        Ty::AdtEnum(aty) => match aty.variants().get(*variant_idx) {
+                            Some(vty) => cur = vty.clone(),
+                            None => return true,
+                        },
+                        Ty::Option { elem } if *variant_idx == 1 => cur = *elem,
+                        _ => return true,
+                    },
+                    PlaceElem::Index { .. } | PlaceElem::ConstantIndex { .. } => match cur {
+                        Ty::Array { elem, .. } | Ty::Slice { elem } => cur = *elem,
+                        _ => return true,
+                    },
+                    PlaceElem::Subslice { .. } => match cur {
+                        Ty::Array { elem, .. } | Ty::Slice { elem } => cur = Ty::Slice { elem },
+                        _ => return true,
+                    },
+                    PlaceElem::Deref => return true,
+                }
+            }
+            cur.has_ref_v2()
+        }
+        fn place_deref_mutates_shared_ref(local_tys: &[Ty], place: &Place) -> bool {
+            match (local_tys.get(place.local as usize), place.projection.split_first()) {
+                (
+                    Some(Ty::Ref { mutability: Mutability::Mut, pointee }),
+                    Some((PlaceElem::Deref, rest)),
+                ) if pointee.is_shared_ref_struct_or_enum() => {
+                    place_proj_target_has_ref((**pointee).clone(), rest)
+                }
+                _ => false,
+            }
+        }
+        fn operand_is_mut_shared_ref(local_tys: &[Ty], op: &Operand) -> bool {
+            match op {
+                Operand::Copy { local } | Operand::Move { local } => {
+                    local_tys.get(*local as usize).is_some_and(is_top_level_mut_shared_ref_param)
+                }
+                Operand::CopyPlace { place } | Operand::MovePlace { place } => {
+                    if place.projection.is_empty() {
+                        local_tys
+                            .get(place.local as usize)
+                            .is_some_and(is_top_level_mut_shared_ref_param)
+                    } else {
+                        matches!(
+                            place.projection.last(),
+                            Some(PlaceElem::Field { ty, .. })
+                                if is_top_level_mut_shared_ref_param(ty)
+                        )
+                    }
+                }
+                Operand::Constant { ty, .. } => is_top_level_mut_shared_ref_param(ty),
+            }
+        }
+        fn stmt_rv_mutates_shared_ref(local_tys: &[Ty], dst: &Place, rv: &Rvalue) -> bool {
+            match rv {
+                Rvalue::Ref { mutability: Mutability::Mut, place } => {
+                    if place.projection.as_slice() == [PlaceElem::Deref]
+                        && local_tys
+                            .get(place.local as usize)
+                            .is_some_and(is_top_level_mut_shared_ref_param)
+                    {
+                        !(dst.projection.is_empty()
+                            && local_tys
+                                .get(dst.local as usize)
+                                .is_some_and(is_top_level_mut_shared_ref_param))
+                    } else {
+                        place_deref_mutates_shared_ref(local_tys, place)
+                    }
+                }
+                Rvalue::AddressOf { place, .. } => {
+                    matches!(place.projection.first(), Some(PlaceElem::Deref))
+                        && local_tys
+                            .get(place.local as usize)
+                            .is_some_and(is_top_level_mut_shared_ref_param)
+                }
+                _ => false,
+            }
+        }
+        fn body_mutates_shared_ref_field(local_tys: &[Ty], blocks: &[Block]) -> bool {
+            for blk in blocks {
+                for stmt in &blk.statements {
+                    match stmt {
+                        Statement::Assign { local, value } => {
+                            let dst = Place { local: *local, projection: Vec::new() };
+                            if stmt_rv_mutates_shared_ref(local_tys, &dst, value) {
+                                return true;
+                            }
+                        }
+                        Statement::AssignPlace { place, value } => {
+                            if place_deref_mutates_shared_ref(local_tys, place)
+                                || stmt_rv_mutates_shared_ref(local_tys, place, value)
+                            {
+                                return true;
+                            }
+                        }
+                        Statement::SetDiscriminant { place, .. } => {
+                            if place_deref_mutates_shared_ref(local_tys, place) {
+                                return true;
+                            }
+                        }
+                        Statement::IntrinsicCopyNonoverlapping { .. } => return true,
+                        Statement::StorageLive { .. }
+                        | Statement::StorageDead { .. }
+                        | Statement::PlaceMention { .. }
+                        | Statement::PlaceMentionPlace { .. }
+                        | Statement::IntrinsicAssume { .. }
+                        | Statement::Nop => {}
+                    }
+                }
+                match &blk.terminator {
+                    Terminator::Call { .. }
+                    | Terminator::SysrootCall { .. }
+                    | Terminator::CallNe { .. }
+                    | Terminator::CallVia { .. } => {}
+                    Terminator::CoreCall { op, args, dst, .. } => {
+                        if place_deref_mutates_shared_ref(local_tys, dst)
+                            || (!matches!(op, CoreCallOp::SliceIterNext { .. })
+                                && args.iter().any(|a| operand_is_mut_shared_ref(local_tys, a)))
+                        {
+                            return true;
+                        }
+                    }
+                    Terminator::VtableCall { args, .. }
+                    | Terminator::CallIndirect { args, .. } => {
+                        if args.iter().any(|a| operand_is_mut_shared_ref(local_tys, a)) {
+                            return true;
+                        }
+                    }
+                    Terminator::Drop { place, .. } => {
+                        if place_deref_mutates_shared_ref(local_tys, place) {
+                            return true;
+                        }
+                    }
+                    Terminator::Goto { .. }
+                    | Terminator::Ret
+                    | Terminator::Unreachable
+                    | Terminator::SwitchInt { .. }
+                    | Terminator::Assert { .. }
+                    | Terminator::UnwindResume
+                    | Terminator::OsSync { .. }
+                    | Terminator::Unsupported => {}
+                }
+            }
+            false
+        }
+        if local_tys[0].has_nested_ref_v2() {
             return Err(format!(
-                "signature local _{idx} of type {ty:?} contains a nested `&&T` reference, \
-                 which Profile v2 admits only as an intra-body local"
+                "signature local _0 of type {:?} contains a nested reference, \
+                 which Profile v2 admits only as an intra-body local",
+                local_tys[0]
             ));
+        }
+        let mut any_top_level_mut_shared_ref_param = false;
+        for (idx, ty) in local_tys[1..=arg_count].iter().enumerate() {
+            let local_idx = idx + 1;
+            if ty.has_nested_ref_v2() {
+                if is_top_level_mut_shared_ref_param(ty) {
+                    any_top_level_mut_shared_ref_param = true;
+                } else {
+                    return Err(format!(
+                        "signature local _{local_idx} of type {ty:?} contains a nested `&&T` \
+                         reference, which Profile v2 admits only as an intra-body local"
+                    ));
+                }
+            }
+        }
+        if any_top_level_mut_shared_ref_param && body_mutates_shared_ref_field(&local_tys, &blocks)
+        {
+            return Err(
+                "body mutates or mutably borrows a reference-bearing field through a `&mut` \
+                 shared-ref struct/enum parameter"
+                    .into(),
+            );
         }
         fn check_local<'a>(local_tys: &'a [Ty], local: u32, role: &str) -> Result<&'a Ty, String> {
             local_tys
