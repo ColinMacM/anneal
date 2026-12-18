@@ -250,7 +250,10 @@ pub(super) fn closure_ty<'tcx>(
     // bodies take `_1: &C` or `&mut C`, so by-reference / raw-pointer upvars
     // are admitted only when `closure_kind == FnOnce` (where `_1: C` is passed
     // by value).
-    if !struct_ty.is_owned_data() && closure_kind != ty::ClosureKind::FnOnce {
+    let allowed_env = struct_ty.is_owned_data()
+        || closure_kind == ty::ClosureKind::FnOnce
+        || (closure_kind == ty::ClosureKind::Fn && struct_ty.is_shared_ref_struct_or_enum());
+    if !allowed_env {
         return Err(format!(
             "by-reference or raw-pointer upvars are unsupported for {closure_kind:?} closures \
              (only FnOnce closures take the environment by value): {t:?}"
@@ -880,8 +883,15 @@ fn is_admitted_generic_closure_call<'tcx>(
     let ty::FnDef(callee_did, generic_args) = *const_op.const_.ty().kind() else {
         return false;
     };
-    if crate::mir_shared::core_or_alloc_def_path(tcx, callee_did).is_some() {
-        return false;
+    if let Some(core_path) = crate::mir_shared::core_or_alloc_def_path(tcx, callee_did) {
+        if !matches!(
+            core_path.as_str(),
+            "core::result::Result::<T, E>::map"
+                | "core::result::Result::<T, E>::map_err"
+                | "core::option::Option::<T>::is_some_and"
+        ) {
+            return false;
+        }
     }
     for arg in args {
         let arg_ty = arg.node.ty(local_decls, tcx);

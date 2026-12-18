@@ -1319,6 +1319,17 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
       .ok (.scalar lSv, m)
     else
       .ok (.scalar rSv, m)
+  | .cmpMin w s,
+      [(.struct_ l1 [.int lw ls], .tuple [.scalar lSv]),
+       (.struct_ l2 [.int rw rs], .tuple [.scalar rSv])] =>
+    if !IntWidth.beq w lw || !IntWidth.beq w rw || !(s == ls) || !(s == rs) ||
+        !MirTy.beq (.struct_ l1 [.int lw ls]) (.struct_ l2 [.int rw rs]) ||
+        !MirTy.beq dstTy (.struct_ l1 [.int lw ls]) then
+      .error .unsupported
+    else if decide (decodeScalar lSv ≤ decodeScalar rSv) then
+      .ok (.tuple [.scalar lSv], m)
+    else
+      .ok (.tuple [.scalar rSv], m)
   | .cmpMax w s,
       [(.int lw ls, .scalar lSv), (.int rw rs, .scalar rSv)] =>
     if !IntWidth.beq w lw || !IntWidth.beq w rw || !(s == ls) || !(s == rs) ||
@@ -1328,6 +1339,17 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
       .ok (.scalar lSv, m)
     else
       .ok (.scalar rSv, m)
+  | .cmpMax w s,
+      [(.struct_ l1 [.int lw ls], .tuple [.scalar lSv]),
+       (.struct_ l2 [.int rw rs], .tuple [.scalar rSv])] =>
+    if !IntWidth.beq w lw || !IntWidth.beq w rw || !(s == ls) || !(s == rs) ||
+        !MirTy.beq (.struct_ l1 [.int lw ls]) (.struct_ l2 [.int rw rs]) ||
+        !MirTy.beq dstTy (.struct_ l1 [.int lw ls]) then
+      .error .unsupported
+    else if decide (decodeScalar rSv < decodeScalar lSv) then
+      .ok (.tuple [.scalar lSv], m)
+    else
+      .ok (.tuple [.scalar rSv], m)
   | .memReplace ty, [(.ref .mut argPt, .ptr p), (srcTy, srcVal)] =>
     if !MirTy.beq ty argPt || !MirTy.beq ty srcTy || !MirTy.beq ty dstTy then
       .error .unsupported

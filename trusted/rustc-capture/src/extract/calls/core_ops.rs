@@ -640,12 +640,44 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 .first()
                 .and_then(|a| a.as_type())
                 .ok_or_else(|| format!("missing type argument in {path}"))?;
-            match ty(tcx, arg_ty)? {
+            match &ty(tcx, arg_ty)? {
                 ir::Ty::Int(ity) => Ok(if path.ends_with("::min") {
-                    ir::CoreCallOp::CmpMin(ity)
+                    ir::CoreCallOp::CmpMin(*ity)
                 } else {
-                    ir::CoreCallOp::CmpMax(ity)
+                    ir::CoreCallOp::CmpMax(*ity)
                 }),
+                ir::Ty::Struct(sty)
+                    if matches!(sty.fields(), [ir::Ty::Int(_)])
+                        && tcx
+                            .get_diagnostic_item(rustc_span::sym::Ord)
+                            .and_then(|ord_trait| {
+                                tcx.associated_items(ord_trait)
+                                    .in_definition_order()
+                                    .find(|it| it.name().as_str() == "cmp")
+                                    .map(|it| it.def_id)
+                            })
+                            .and_then(|cmp_did| {
+                                ty::Instance::try_resolve(
+                                    tcx,
+                                    typing_env,
+                                    cmp_did,
+                                    tcx.mk_args(&[arg_ty.into()]),
+                                )
+                                .ok()
+                                .flatten()
+                            })
+                            .and_then(|inst| tcx.impl_of_assoc(inst.def_id()))
+                            .is_some_and(|impl_did| tcx.is_automatically_derived(impl_did)) =>
+                {
+                    let ir::Ty::Int(ity) = sty.fields()[0] else {
+                        unreachable!()
+                    };
+                    Ok(if path.ends_with("::min") {
+                        ir::CoreCallOp::CmpMin(ity)
+                    } else {
+                        ir::CoreCallOp::CmpMax(ity)
+                    })
+                }
                 other => Err(format!("unsupported {path} integer type {other:?}")),
             }
         }

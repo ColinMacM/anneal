@@ -743,6 +743,27 @@ pub(super) fn terminator<'tcx>(
                     target: Some(target_bb.as_u32()),
                     unwind: unwind_action(*unwind, "call", call_unwind_mode)?,
                 })
+            } else if let Some(path) = core_or_alloc_def_path(tcx, callee_did)
+                && matches!(
+                    path.as_str(),
+                    "core::result::Result::<T, E>::map"
+                        | "core::result::Result::<T, E>::map_err"
+                        | "core::option::Option::<T>::is_some_and"
+                )
+            {
+                let instance = crate::mono::resolve_concrete_instance(
+                    tcx,
+                    callee_did,
+                    generic_args,
+                    &path,
+                )?;
+                RawTerminator::InstanceCall {
+                    slot: instance_slot(instances, instance),
+                    args,
+                    dst: local(destination)?,
+                    target: Some(target_bb.as_u32()),
+                    unwind: unwind_action(*unwind, "call", call_unwind_mode)?,
+                }
             } else if let Some(path) = core_or_alloc_def_path(tcx, callee_did) {
                 // `core_or_alloc_def_path` pins the callee to the authenticated
                 // sysroot `core` or `alloc`, so neither a crate-local

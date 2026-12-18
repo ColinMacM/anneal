@@ -2789,9 +2789,12 @@ impl Body {
                             && *r_ty == Ty::Int(*ity)
                             && dst_ty == Ty::OverflowPair(*ity) => {}
                         (CoreCallOp::CmpMin(ity) | CoreCallOp::CmpMax(ity), [l_ty, r_ty])
-                            if *l_ty == Ty::Int(*ity)
+                            if (*l_ty == Ty::Int(*ity)
                                 && *r_ty == Ty::Int(*ity)
-                                && dst_ty == Ty::Int(*ity) => {}
+                                && dst_ty == Ty::Int(*ity))
+                                || (matches!(l_ty, Ty::Struct(sty) if sty.fields() == [Ty::Int(*ity)])
+                                    && l_ty == r_ty
+                                    && dst_ty == *l_ty) => {}
                         (CoreCallOp::CmpClamp(ity), [v_ty, lo_ty, hi_ty])
                             if *v_ty == Ty::Int(*ity)
                                 && *lo_ty == Ty::Int(*ity)
