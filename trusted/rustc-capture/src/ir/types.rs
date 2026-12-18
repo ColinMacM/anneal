@@ -1711,14 +1711,18 @@ impl Ty {
     /// and structs whose `PartialEq` impl may be non-structural.
     pub fn is_array_eq_elem_supported(&self) -> bool {
         match self {
-            Self::Bool | Self::Int(_) | Self::Char | Self::Ordering | Self::Unit => true,
+            Self::Bool
+            | Self::Int(_)
+            | Self::Float { .. }
+            | Self::Char
+            | Self::Ordering
+            | Self::Unit => true,
             Self::Array { elem, .. } => elem.is_array_eq_elem_supported(),
             Self::Never
             | Self::Enum(_)
             | Self::Struct(_)
             | Self::Union(_)
             | Self::NonZero(_)
-            | Self::Float { .. }
             | Self::Simd { .. }
             | Self::FnDef { .. }
             | Self::FnPtr { .. }

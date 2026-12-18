@@ -505,6 +505,9 @@ fn un_op(op: UnOp) -> &'static str {
 fn cast_kind(kind: CastKind) -> &'static str {
     match kind {
         CastKind::IntToInt => "intToInt",
+        CastKind::IntToFloat => "intToFloat",
+        CastKind::FloatToInt => "floatToInt",
+        CastKind::FloatToFloat => "floatToFloat",
         CastKind::PtrToPtr => "ptrToPtr",
         CastKind::IntToPtr => "intToPtr",
         CastKind::PtrToInt => "ptrToInt",
@@ -1134,6 +1137,59 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
         CoreCallOp::OptionUnwrap { inner } => {
             format!("(Trusted.MirAst.CoreCallOp.optionUnwrap {})", ty_at(tys, inner, indent))
         }
+        CoreCallOp::OptionOkOr { ok, err } => format!(
+            "(Trusted.MirAst.CoreCallOp.optionOkOr {} {})",
+            ty_at(tys, ok, indent),
+            ty_at(tys, err, indent)
+        ),
+        CoreCallOp::OptionUnwrapOr { inner } => format!(
+            "(Trusted.MirAst.CoreCallOp.optionUnwrapOr {})",
+            ty_at(tys, inner, indent)
+        ),
+        CoreCallOp::IntFromInt { src, dst } => format!(
+            "(Trusted.MirAst.CoreCallOp.intFromInt Trusted.MirAst.IntWidth.{} {} Trusted.MirAst.IntWidth.{} {})",
+            src.width.lean_name(),
+            src.signed,
+            dst.width.lean_name(),
+            dst.signed
+        ),
+        CoreCallOp::IntFromBool { dst } => format!(
+            "(Trusted.MirAst.CoreCallOp.intFromBool Trusted.MirAst.IntWidth.{} {})",
+            dst.width.lean_name(),
+            dst.signed
+        ),
+        CoreCallOp::FloatAbs { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatAbs Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        CoreCallOp::FloatToBits { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatToBits Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        CoreCallOp::FloatFromBits { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatFromBits Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        CoreCallOp::FloatMin { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatMin Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        CoreCallOp::FloatMax { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatMax Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        CoreCallOp::FloatClamp { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatClamp Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        CoreCallOp::FloatNextDown { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatNextDown Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
+        CoreCallOp::FloatNextUp { width } => format!(
+            "(Trusted.MirAst.CoreCallOp.floatNextUp Trusted.MirAst.FloatWidth.{})",
+            width.lean_name()
+        ),
         CoreCallOp::TryBranchResult { ok, err } => format!(
             "(Trusted.MirAst.CoreCallOp.tryBranchResult {} {})",
             ty_at(tys, ok, indent),
@@ -1157,6 +1213,10 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
             "(Trusted.MirAst.CoreCallOp.refIntPartialEq Trusted.MirAst.IntWidth.{} {} {is_ne})",
             int_ty.width.lean_name(),
             int_ty.signed
+        ),
+        CoreCallOp::RefValPartialEq { ty, is_ne } => format!(
+            "(Trusted.MirAst.CoreCallOp.refValPartialEq {} {is_ne})",
+            ty_at(tys, ty, indent)
         ),
         CoreCallOp::RefIntOrdCmp { int_ty } => format!(
             "(Trusted.MirAst.CoreCallOp.refIntOrdCmp Trusted.MirAst.IntWidth.{} {})",

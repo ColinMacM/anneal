@@ -814,6 +814,12 @@ pub(in crate::extract) fn try_verify_sysroot_partial_eq_call<'tcx>(
                 ));
             };
             let (ir::Ty::Int(ity0), ir::Ty::Int(ity1)) = (&**inner0, &**inner1) else {
+                if inner0 == inner1 && inner0.is_array_eq_elem_supported() {
+                    return Ok(Some(ir::CoreCallOp::RefValPartialEq {
+                        ty: (**inner0).clone(),
+                        is_ne,
+                    }));
+                }
                 return Err(format!(
                     "unsupported PartialEq::{method_name} types ({pt0:?}, {pt1:?})"
                 ));

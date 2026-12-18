@@ -544,6 +544,261 @@ noncomputable def isFloatCmpBinOp : BinOp → Bool
   | .eq | .ne | .lt | .le | .gt | .ge => true
   | _ => false
 
+/-- Return `true` when `op` is one of the five IEEE 754 binary arithmetic
+operators (`+`, `-`, `*`, `/`, `%`) admitted on `f32` and `f64` in Profile v2. -/
+noncomputable def isFloatArithBinOp : BinOp → Bool
+  | .add | .sub | .mul | .div | .rem => true
+  | _ => false
+
+private noncomputable def floatTotalBits : FloatWidth → Nat
+  | .f32 => 32
+  | .f64 => 64
+
+private noncomputable def floatExpBits : FloatWidth → Nat
+  | .f32 => 8
+  | .f64 => 11
+
+private noncomputable def floatFracBits : FloatWidth → Nat
+  | .f32 => 23
+  | .f64 => 52
+
+private noncomputable def floatBias : FloatWidth → Nat
+  | .f32 => 127
+  | .f64 => 1023
+
+private noncomputable def floatMinExp (w : FloatWidth) : Int :=
+  1 - Int.ofNat (floatBias w)
+
+private noncomputable def floatMaxExp (w : FloatWidth) : Int :=
+  Int.ofNat (floatBias w)
+
+private noncomputable def floatEncodeBits (w : FloatWidth) (neg : Bool)
+    (exp frac : Nat) : Nat :=
+  (if neg then floatSignBitNat w else 0) + exp * (2 ^ floatFracBits w) + frac
+
+private noncomputable def floatZeroBits (w : FloatWidth) (neg : Bool) : Nat :=
+  floatEncodeBits w neg 0 0
+
+private noncomputable def floatInfBits (w : FloatWidth) (neg : Bool) : Nat :=
+  floatEncodeBits w neg (2 ^ floatExpBits w - 1) 0
+
+private noncomputable def floatPreferredNaNBits (w : FloatWidth) : Nat :=
+  floatEncodeBits w false (2 ^ floatExpBits w - 1) (2 ^ (floatFracBits w - 1))
+
+private inductive FloatClassV2 where
+  | finite (num den : Nat)
+  | infinite
+  | nan (payload : Nat)
+
+private structure FloatDecodedV2 where
+  negative : Bool
+  value : FloatClassV2
+
+private noncomputable def floatPowScale (n d : Nat) (e : Int) : Nat × Nat :=
+  if decide (0 ≤ e) then (n * 2 ^ e.toNat, d)
+  else (n, d * 2 ^ (-e).toNat)
+
+private noncomputable def floatDecodeBits (w : FloatWidth) (bits : Nat) :
+    FloatDecodedV2 :=
+  let sign := floatSignBitNat w
+  let fBits := floatFracBits w
+  let eMod := 2 ^ floatExpBits w
+  let neg := !Nat.blt bits sign
+  let exp := (bits / (2 ^ fBits)) % eMod
+  let frac := bits % (2 ^ fBits)
+  if Nat.beq exp (eMod - 1) then
+    ⟨neg, if Nat.beq frac 0 then .infinite else .nan frac⟩
+  else
+    let sig := if Nat.beq exp 0 then frac else (2 ^ fBits) + frac
+    let unbiased :=
+      if Nat.beq exp 0 then floatMinExp w
+      else Int.ofNat exp - Int.ofNat (floatBias w)
+    let (n, d) := floatPowScale sig 1 (unbiased - Int.ofNat fBits)
+    ⟨neg, .finite n d⟩
+
+private noncomputable def floatRatioExp (n d : Nat) : Int :=
+  if decide (d ≤ n) then Int.ofNat (n / d).log2
+  else
+    let k := (d / n).log2
+    if decide (d ≤ n * 2 ^ k) then -(Int.ofNat k) else -(Int.ofNat k + 1)
+
+private noncomputable def floatRoundQuotEven (n d : Nat) : Nat :=
+  let q := n / d
+  let r := n % d
+  if decide (d < r * 2) || (Nat.beq (r * 2) d && Nat.beq (q % 2) 1) then q + 1 else q
+
+/-- Round an exact nonnegative rational `n / d` with sign `neg` to IEEE 754
+nearest-even bit pattern for `w` (matching `Miri.Interpreter.FloatBits.roundRatio`). -/
+noncomputable def floatRoundRatio (w : FloatWidth) (neg : Bool)
+    (n d : Nat) : Nat :=
+  if Nat.beq d 0 then floatPreferredNaNBits w
+  else if Nat.beq n 0 then floatZeroBits w neg
+  else
+    let fBits := floatFracBits w
+    let e0 := max (floatRatioExp n d) (floatMinExp w)
+    if decide (floatMaxExp w < e0) then floatInfBits w neg
+    else
+      let (sn, sd) := floatPowScale n d (Int.ofNat fBits - e0)
+      let sig0 := floatRoundQuotEven sn sd
+      let (sig, e) :=
+        if decide (2 ^ (fBits + 1) ≤ sig0) then (sig0 / 2, e0 + 1)
+        else (sig0, e0)
+      if decide (floatMaxExp w < e) then floatInfBits w neg
+      else if Nat.blt sig (2 ^ fBits) then floatEncodeBits w neg 0 sig
+      else floatEncodeBits w neg (e + Int.ofNat (floatBias w)).toNat (sig - 2 ^ fBits)
+
+private noncomputable def floatSignedNum (neg : Bool) (n : Nat) : Int :=
+  if neg then -(Int.ofNat n) else Int.ofNat n
+
+private noncomputable def floatExactSum (w : FloatWidth)
+    (l r : FloatDecodedV2) : Nat :=
+  match l.value, r.value with
+  | .nan _, _ | _, .nan _ => floatPreferredNaNBits w
+  | .infinite, .infinite =>
+    if l.negative != r.negative then floatPreferredNaNBits w
+    else floatInfBits w l.negative
+  | .infinite, _ => floatInfBits w l.negative
+  | _, .infinite => floatInfBits w r.negative
+  | .finite ln ld, .finite rn rd =>
+    let n := floatSignedNum l.negative ln * Int.ofNat rd +
+             floatSignedNum r.negative rn * Int.ofNat ld
+    let sign :=
+      if decide (n = 0) then Nat.beq ln 0 && Nat.beq rn 0 && l.negative && r.negative
+      else decide (n < 0)
+    floatRoundRatio w sign n.natAbs (ld * rd)
+
+/-- Exact IEEE 754 binary arithmetic on raw `f32`/`f64` bit patterns, matching
+`Miri.Interpreter.FloatBits.arithmetic` (`vendor/lean-miri/Miri/Interpreter/Float.lean`). -/
+noncomputable def floatArithBits (op : BinOp) (w : FloatWidth)
+    (lBits rBits : Nat) : Except FaultKind Nat :=
+  let l := floatDecodeBits w lBits
+  let r := floatDecodeBits w rBits
+  match op with
+  | .add => .ok (floatExactSum w l r)
+  | .sub => .ok (floatExactSum w l { r with negative := !r.negative })
+  | .mul =>
+    let sign := xor l.negative r.negative
+    match l.value, r.value with
+    | .nan _, _ | _, .nan _ => .ok (floatPreferredNaNBits w)
+    | .infinite, .finite 0 _ | .finite 0 _, .infinite => .ok (floatPreferredNaNBits w)
+    | .infinite, _ | _, .infinite => .ok (floatInfBits w sign)
+    | .finite ln ld, .finite rn rd => .ok (floatRoundRatio w sign (ln * rn) (ld * rd))
+  | .div =>
+    let sign := xor l.negative r.negative
+    match l.value, r.value with
+    | .nan _, _ | _, .nan _ | .infinite, .infinite | .finite 0 _, .finite 0 _ =>
+      .ok (floatPreferredNaNBits w)
+    | .infinite, _ | _, .finite 0 _ => .ok (floatInfBits w sign)
+    | _, .infinite => .ok (floatZeroBits w sign)
+    | .finite ln ld, .finite rn rd => .ok (floatRoundRatio w sign (ln * rd) (ld * rn))
+  | .rem =>
+    match l.value, r.value with
+    | .nan _, _ | _, .nan _ | .infinite, _ | _, .finite 0 _ =>
+      .ok (floatPreferredNaNBits w)
+    | .finite _ _, .infinite => .ok lBits
+    | .finite ln ld, .finite rn rd =>
+      let q := (ln * rd) / (ld * rn)
+      let rem := ln * rd - q * (ld * rn)
+      .ok (floatRoundRatio w l.negative rem (ld * rd))
+  | _ => .error .unsupported
+
+/-- Evaluate `CastKind::IntToFloat` from an integer scalar to `MirTy.float w`
+(exact IEEE 754 nearest-even, matching `FloatBits.fromInteger`). -/
+noncomputable def evalIntToFloatCast (v : Val) (w : FloatWidth) :
+    Except FaultKind Val :=
+  match v with
+  | .scalar sv =>
+    if !ScalarVal.wf sv then .error .unsupported
+    else
+      let i := decodeScalar sv
+      let bits := floatRoundRatio w (decide (i < 0)) i.natAbs 1
+      .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 bits⟩)
+  | _ => .error .unsupported
+
+/-- Evaluate `CastKind::FloatToInt` from `MirTy.float w` to `.int iw isSigned`
+(Rust saturating truncation toward zero; NaN maps to 0, matching `FloatBits.toInteger`). -/
+noncomputable def evalFloatToIntCast (w : FloatWidth) (v : Val)
+    (iw : IntWidth) (isSigned : Bool) : Except FaultKind Val :=
+  match v with
+  | .scalar sv =>
+    if !(IntWidth.beq sv.width w.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported
+    else
+      let d := floatDecodeBits w sv.bits.toNat
+      let bw := iw.bitWidth
+      let minV : Int := if isSigned then -(2 ^ (bw - 1)) else 0
+      let maxV : Int := if isSigned then 2 ^ (bw - 1) - 1 else 2 ^ bw - 1
+      let resInt : Int :=
+        match d.value with
+        | .nan _ => 0
+        | .infinite => if d.negative then minV else maxV
+        | .finite n den =>
+          if Nat.beq den 0 then 0
+          else max minV (min maxV (floatSignedNum d.negative (n / den)))
+      .ok (.scalar ⟨iw, isSigned, truncateBits iw (bvOfInt 128 resInt)⟩)
+  | _ => .error .unsupported
+
+/-- Evaluate `CastKind::FloatToFloat` from `MirTy.float srcW` to `MirTy.float dstW`. -/
+noncomputable def evalFloatToFloatCast (srcW dstW : FloatWidth) (v : Val) :
+    Except FaultKind Val :=
+  match v with
+  | .scalar sv =>
+    if !(IntWidth.beq sv.width srcW.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported
+    else
+      let d := floatDecodeBits srcW sv.bits.toNat
+      let bits :=
+        match d.value with
+        | .finite n den => floatRoundRatio dstW d.negative n den
+        | .infinite => floatInfBits dstW d.negative
+        | .nan _ => floatPreferredNaNBits dstW
+      .ok (.scalar ⟨dstW.bitsWidth, false, BitVec.ofNat 128 bits⟩)
+  | _ => .error .unsupported
+
+/-- Exact IEEE 754 `next_down` (`nextDown`) on raw `f32`/`f64` bit patterns. -/
+noncomputable def floatNextDownBits (w : FloatWidth) (bits : Nat) : Nat :=
+  let sign := floatSignBitNat w
+  let infMag := floatInfMagnitude w
+  let neg := !Nat.blt bits sign
+  let mag := if neg then bits - sign else bits
+  if Nat.blt infMag mag then bits
+  else if neg && Nat.beq mag infMag then bits
+  else if Nat.beq mag 0 then sign + 1
+  else if neg then bits + 1
+  else bits - 1
+
+/-- Exact IEEE 754 `next_up` (`nextUp`) on raw `f32`/`f64` bit patterns. -/
+noncomputable def floatNextUpBits (w : FloatWidth) (bits : Nat) : Nat :=
+  let sign := floatSignBitNat w
+  let infMag := floatInfMagnitude w
+  let neg := !Nat.blt bits sign
+  let mag := if neg then bits - sign else bits
+  if Nat.blt infMag mag then bits
+  else if !neg && Nat.beq mag infMag then bits
+  else if Nat.beq mag 0 then 1
+  else if neg then bits - 1
+  else bits + 1
+
+/-- IEEE 754 `minNum` / `maxNum` matching Rust `f32`/`f64::{min, max}`. -/
+noncomputable def floatMinMaxBits (isMax : Bool) (w : FloatWidth)
+    (lBits rBits : Nat) : Nat :=
+  let sign := floatSignBitNat w
+  let infMag := floatInfMagnitude w
+  let lMag := if !Nat.blt lBits sign then lBits - sign else lBits
+  let rMag := if !Nat.blt rBits sign then rBits - sign else rBits
+  let lNaN := Nat.blt infMag lMag
+  let rNaN := Nat.blt infMag rMag
+  if lNaN then rBits
+  else if rNaN then lBits
+  else if Nat.beq lMag 0 && Nat.beq rMag 0 then
+    if isMax then (if Nat.blt lBits sign then lBits else rBits)
+    else (if !Nat.blt lBits sign then lBits else rBits)
+  else
+    match floatPartialCompare w lBits rBits with
+    | some .less => if isMax then rBits else lBits
+    | some .greater => if isMax then lBits else rBits
+    | _ => lBits
+
 /-- IEEE 754 partial ordering on raw `f32`/`f64` bit patterns (`lBits`,
 `rBits < 2^width`), matching `rustc_apfloat::Float::partial_cmp`
 (`compiler/rustc_const_eval/src/interpret/operator.rs`, `rust-lang/rust`
@@ -631,6 +886,10 @@ noncomputable def evalFloatBinOp (op : BinOp) (w : FloatWidth)
       | .gt => .ok (.bool (match ord with | some .greater => true | _ => false))
       | .ge =>
         .ok (.bool (match ord with | some .greater | some .equal => true | _ => false))
+      | .add | .sub | .mul | .div | .rem =>
+        match floatArithBits op w l.bits.toNat r.bits.toNat with
+        | .error k => .error k
+        | .ok bits => .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 bits⟩)
       | _ => .error .unsupported
   | _, _ => .error .unsupported
 

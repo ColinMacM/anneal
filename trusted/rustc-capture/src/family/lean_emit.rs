@@ -1542,6 +1542,9 @@ fn un_op_name(op: UnOp) -> Result<&'static str, String> {
 fn cast_kind_name(kind: CastKind) -> Result<&'static str, String> {
     Ok(match kind {
         CastKind::IntToInt => "intToInt",
+        CastKind::IntToFloat => "intToFloat",
+        CastKind::FloatToInt => "floatToInt",
+        CastKind::FloatToFloat => "floatToFloat",
         CastKind::PtrToPtr => "ptrToPtr",
         CastKind::IntToPtr => "intToPtr",
         CastKind::PtrToInt => "ptrToInt",

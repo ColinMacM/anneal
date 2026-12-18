@@ -14,7 +14,7 @@ use super::{
     body::Body,
     rvalues::{BinOp, Operand, Place},
     serialize::serialize_switch_targets_decimal,
-    types::{IntTy, IntWidth, Mutability, Ty, is_unicode_scalar},
+    types::{FloatWidth, IntTy, IntWidth, Mutability, Ty, is_unicode_scalar},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -298,6 +298,47 @@ pub enum CoreCallOp {
     OptionUnwrap {
         inner: Ty,
     },
+    /// `Option::<ok>::ok_or<err>(self, err: err) -> Result<ok, err>`.
+    OptionOkOr {
+        ok: Ty,
+        err: Ty,
+    },
+    OptionUnwrapOr {
+        inner: Ty,
+    },
+    /// Lossless primitive integer widening `From<src> for dst`.
+    IntFromInt {
+        src: IntTy,
+        dst: IntTy,
+    },
+    /// `From<bool> for dst` (`false => 0`, `true => 1`).
+    IntFromBool {
+        dst: IntTy,
+    },
+    FloatAbs {
+        width: FloatWidth,
+    },
+    FloatToBits {
+        width: FloatWidth,
+    },
+    FloatFromBits {
+        width: FloatWidth,
+    },
+    FloatMin {
+        width: FloatWidth,
+    },
+    FloatMax {
+        width: FloatWidth,
+    },
+    FloatClamp {
+        width: FloatWidth,
+    },
+    FloatNextDown {
+        width: FloatWidth,
+    },
+    FloatNextUp {
+        width: FloatWidth,
+    },
     /// `<Result<ok, err> as Try>::branch`.
     TryBranchResult {
         ok: Ty,
@@ -322,6 +363,10 @@ pub enum CoreCallOp {
     },
     RefIntPartialEq {
         int_ty: IntTy,
+        is_ne: bool,
+    },
+    RefValPartialEq {
+        ty: Ty,
         is_ne: bool,
     },
     /// `<int as core::cmp::Ord>::cmp(&self, other: &Self) -> Ordering` for
@@ -999,12 +1044,14 @@ impl Terminator {
                     | CoreCallOp::PtrWrite { ty }
                     | CoreCallOp::PtrSwap { ty }
                     | CoreCallOp::PartialEqNe { ty }
+                    | CoreCallOp::RefValPartialEq { ty, .. }
                     | CoreCallOp::DefaultVal { ty }
                     | CoreCallOp::ScalarClone { ty } => 1 + ty.ast_nodes(),
                     CoreCallOp::OptionIsSome { inner }
                     | CoreCallOp::OptionIsNone { inner }
                     | CoreCallOp::OptionTake { inner }
                     | CoreCallOp::OptionUnwrap { inner }
+                    | CoreCallOp::OptionUnwrapOr { inner }
                     | CoreCallOp::TryBranchOption { inner }
                     | CoreCallOp::FromResidualOption { inner }
                     | CoreCallOp::UnsafeCellNew { inner }
@@ -1035,7 +1082,8 @@ impl Terminator {
                     | CoreCallOp::AtomicAsPtr { inner }
                     | CoreCallOp::AtomicGetMut { inner }
                     | CoreCallOp::AtomicIntoInner { inner } => 1 + inner.ast_nodes(),
-                    CoreCallOp::TryBranchResult { ok, err }
+                    CoreCallOp::OptionOkOr { ok, err }
+                    | CoreCallOp::TryBranchResult { ok, err }
                     | CoreCallOp::FromResidualResult { ok, err }
                     | CoreCallOp::ResultIsOk { ok_ty: ok, err_ty: err }
                     | CoreCallOp::ResultIsErr { ok_ty: ok, err_ty: err } => {
@@ -1106,6 +1154,16 @@ impl Terminator {
                     | CoreCallOp::BoxDerefMut
                     | CoreCallOp::BoxClone
                     | CoreCallOp::RefIntPartialEq { .. }
+                    | CoreCallOp::IntFromInt { .. }
+                    | CoreCallOp::IntFromBool { .. }
+                    | CoreCallOp::FloatAbs { .. }
+                    | CoreCallOp::FloatToBits { .. }
+                    | CoreCallOp::FloatFromBits { .. }
+                    | CoreCallOp::FloatMin { .. }
+                    | CoreCallOp::FloatMax { .. }
+                    | CoreCallOp::FloatClamp { .. }
+                    | CoreCallOp::FloatNextDown { .. }
+                    | CoreCallOp::FloatNextUp { .. }
                     | CoreCallOp::RefIntOrdCmp { .. }
                     | CoreCallOp::UnitPartialEq { .. }
                     | CoreCallOp::AtomicFence

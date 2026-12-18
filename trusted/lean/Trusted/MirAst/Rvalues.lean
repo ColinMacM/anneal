@@ -188,6 +188,9 @@ end BinOp
   $M_{\text{anneal}}$ to fail closed with `FaultKind.unsupported`. -/
 inductive CastKind where
   | intToInt
+  | intToFloat
+  | floatToInt
+  | floatToFloat
   | ptrToPtr
   | intToPtr
   | ptrToInt

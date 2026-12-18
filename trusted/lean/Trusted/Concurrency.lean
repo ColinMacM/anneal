@@ -1415,7 +1415,12 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
   | .ptrNull _ _, _ | .ptrIsNull _ _, _ | .ptrIsAligned _ _, _
   | .ptrSliceFromRawParts _ _, _ | .nonNullNewUnchecked _, _
   | .manuallyDropNew _, _ | .manuallyDropIntoInner _, _
-  | .optionUnwrap _, _ | .tryBranchOption _, _ | .fromResidualOption _, _
+  | .optionUnwrap _, _ | .optionOkOr _ _, _ | .optionUnwrapOr _, _
+  | .intFromInt _ _ _ _, _ | .intFromBool _ _, _
+  | .floatAbs _, _ | .floatToBits _, _ | .floatFromBits _, _
+  | .floatMin _, _ | .floatMax _, _ | .floatClamp _, _
+  | .floatNextDown _, _ | .floatNextUp _, _
+  | .tryBranchOption _, _ | .fromResidualOption _, _
   | .tryBranchResult _ _, _ | .fromResidualResult _ _, _
   | .simdSplat _, _ | .simdFromArray _, _ | .simdToArray _, _ =>
     .ok []
@@ -1465,7 +1470,7 @@ noncomputable def nonAtomicCoreOpAccesses (mem : MemoryState) (op : CoreCallOp)
   | .sliceIndexRange _ _, _ | .sliceIndexRangeFrom _ _, _
   | .sliceIsEmpty _, _ | .sliceSplitAt _ _, _
   | .sliceAsPtr _, _ | .sliceAsMutPtr _, _
-  | .refIntPartialEq _ _ _, _ | .refIntOrdCmp _ _, _
+  | .refIntPartialEq _ _ _, _ | .refValPartialEq _ _, _ | .refIntOrdCmp _ _, _
   | .manuallyDropDeref _ _, _ | .strAsBytes, _ =>
     .ok (argRefValAccesses mem argVals)
   | _, _ => .error .unsupported

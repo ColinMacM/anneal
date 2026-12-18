@@ -118,6 +118,9 @@ pub enum UnOp {
 #[serde(rename_all = "snake_case")]
 pub enum CastKind {
     IntToInt,
+    IntToFloat,
+    FloatToInt,
+    FloatToFloat,
     PtrToPtr,
     IntToPtr,
     /// `CastKind::PointerExposeProvenance` ("Cast a pointer to an integer,
@@ -593,6 +596,16 @@ pub(super) fn check_binary_types(
             (Ty::Int(l_ity), Ty::Int(r_ity)) if l_ity == r_ity && *dst_ty == Ty::Int(*l_ity) => {
                 Ok(())
             }
+            (Ty::Float { width: lw }, Ty::Float { width: rw })
+                if lw == rw
+                    && matches!(
+                        op,
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                    )
+                    && *dst_ty == Ty::Float { width: *lw } =>
+            {
+                Ok(())
+            }
             _ => Err(format!(
                 "invalid arithmetic operand or destination types for {op:?}: \
                  ({l_ty:?}, {r_ty:?}) -> {dst_ty:?}"
@@ -870,6 +883,9 @@ pub(super) fn check_cast_types_for_mode(
         (CastKind::IntToInt, Ty::Int(IntTy { width: IntWidth::I8, signed: false }), Ty::Char) => {
             Ok(())
         }
+        (CastKind::IntToFloat, Ty::Int(_), Ty::Float { .. }) => Ok(()),
+        (CastKind::FloatToInt, Ty::Float { .. }, Ty::Int(_)) => Ok(()),
+        (CastKind::FloatToFloat, Ty::Float { .. }, Ty::Float { .. }) => Ok(()),
         (CastKind::PtrToPtr, Ty::Ref { .. }, _) => Err(format!(
             "PtrToPtr cast from reference {src_ty:?} is unsupported: runtime MIR \
              expresses reference-to-raw-pointer conversion as `&raw (*r)`, \

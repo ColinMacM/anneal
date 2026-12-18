@@ -38,13 +38,15 @@ fn float_unary_and_binary_type_checks() {
         assert!(check_binary_types(op, &f32_ty, &f32_ty, &f32_ty).is_err());
     }
 
-    // Float arithmetic, `Cmp`, bitwise, and shift operators stay refused.
+    // Same-width IEEE 754 float arithmetic is admitted; mixed widths fail closed.
+    for op in [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Rem] {
+        assert!(check_binary_types(op, &f32_ty, &f32_ty, &f32_ty).is_ok());
+        assert!(check_binary_types(op, &f64_ty, &f64_ty, &f64_ty).is_ok());
+        assert!(check_binary_types(op, &f32_ty, &f64_ty, &f64_ty).is_err());
+        assert!(check_binary_types(op, &f32_ty, &f32_ty, &Ty::Bool).is_err());
+    }
+    // `Cmp`, bitwise, and shift operators on floats stay refused.
     for op in [
-        BinOp::Add,
-        BinOp::Sub,
-        BinOp::Mul,
-        BinOp::Div,
-        BinOp::Rem,
         BinOp::BitAnd,
         BinOp::BitOr,
         BinOp::BitXor,

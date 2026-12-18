@@ -147,6 +147,11 @@ noncomputable def arrayValEqV2 : MirTy → Val → Val → Except FaultKind Bool
     | .ok (.bool b) => .ok b
     | .ok _ => .error .unsupported
     | .error k => .error k
+  | .float w, x, y =>
+    match evalFloatBinOp .eq w x y with
+    | .ok (.bool b) => .ok b
+    | .ok _ => .error .unsupported
+    | .error k => .error k
   | .unit, .unit, .unit => .ok true
   | .ordering, .ordering .less, .ordering .less
   | .ordering, .ordering .equal, .ordering .equal
@@ -893,6 +898,32 @@ noncomputable def execCoreCallOp (m : MemoryState) (op : CoreCallOp)
   -- (`library/core/src/cmp.rs`, `rust-lang/rust`
   -- `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
   -- "fn ne(&self, other: &Rhs) -> bool {" ... "!self.eq(other)".
+  -- `<&T as PartialEq<&T>>::{eq, ne}` for structural/float `T` (`isArrayEqElemSupported`).
+  | .refValPartialEq ty isNe,
+      [(.ref .shared (.ref .shared t1), .ptr p1),
+       (.ref .shared (.ref .shared t2), .ptr p2)] =>
+    if !MirTy.beq dstTy .bool || !MirTy.beq ty t1 || !MirTy.beq ty t2 ||
+        !isArrayEqElemSupported ty then
+      .error .unsupported
+    else
+      match loadRefPointeeV2 m (.ref .shared ty) p1,
+          loadRefPointeeV2 m (.ref .shared ty) p2 with
+      | .error k, _ => .error k
+      | _, .error k => .error k
+      | .ok (.ptr inner1), .ok (.ptr inner2) =>
+        match refValidInMem m .shared ty (.ptr inner1),
+            refValidInMem m .shared ty (.ptr inner2) with
+        | .error k, _ => .error k
+        | _, .error k => .error k
+        | .ok (), .ok () =>
+          match loadRefPointeeV2 m ty inner1, loadRefPointeeV2 m ty inner2 with
+          | .error k, _ => .error k
+          | _, .error k => .error k
+          | .ok v1, .ok v2 =>
+            match arrayValEqV2 ty v1 v2 with
+            | .ok b => .ok (.bool (if isNe then !b else b))
+            | .error k => .error k
+      | _, _ => .error .undefined
   | .partialEqNe ty, [(.ref m1 t1, .ptr p1), (.ref m2 t2, .ptr p2)] =>
     if !MirTy.beq dstTy .bool || !MirTy.beq ty t1 || !MirTy.beq ty t2 ||
         !isArrayEqElemSupported ty then
@@ -1170,6 +1201,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .manuallyDropDeref _ _
   | .usizeUncheckedSub | .intToLeBytes _ _ | .intFromLeBytes _ _ | .memSizeOf _
   | .arrayEq _ _
+  | .refValPartialEq _ _
   | .partialEqNe _
   | .simdSplat _ | .simdFromArray _ | .simdToArray _ =>
     match execCoreCallOp m op args dstTy with
@@ -1192,7 +1224,11 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
   | .ptrWriteUnaligned _
   | .ptrCopyNonoverlapping _ _ | .ptrCopyFromNonoverlapping _ | .ptrWrite _
   | .ptrCopy _ _ | .ptrCopyFrom _ | .ptrSwap _ | .optionIsSome _
-  | .optionIsNone _ | .optionTake _ | .optionUnwrap _ | .tryBranchResult _ _
+  | .optionIsNone _ | .optionTake _ | .optionUnwrap _ | .optionOkOr _ _
+  | .optionUnwrapOr _
+  | .intFromInt _ _ _ _ | .intFromBool _ _
+  | .floatAbs _ | .floatToBits _ | .floatFromBits _ | .floatMin _ | .floatMax _ | .floatClamp _
+  | .floatNextDown _ | .floatNextUp _ | .tryBranchResult _ _
   | .tryBranchOption _ | .fromResidualResult _ _ | .fromResidualOption _
   | .defaultVal _ | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _
   | .unitPartialEq _
@@ -1404,7 +1440,11 @@ noncomputable def isPureValueCoreCallOpTb : CoreCallOp → Bool
   | .numFromBe _ _ | .numNextPowerOfTwo _ _
   | .numOverflowingAdd _ _ | .numOverflowingSub _ _ | .numOverflowingMul _ _
   | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memSizeOf _ | .usizeUncheckedSub
-  | .intToLeBytes _ _ | .intFromLeBytes _ _ | .optionUnwrap _
+  | .intToLeBytes _ _ | .intFromLeBytes _ _ | .optionUnwrap _ | .optionOkOr _ _
+  | .optionUnwrapOr _
+  | .intFromInt _ _ _ _ | .intFromBool _ _
+  | .floatAbs _ | .floatToBits _ | .floatFromBits _ | .floatMin _ | .floatMax _ | .floatClamp _
+  | .floatNextDown _ | .floatNextUp _
   | .simdSplat _ | .simdFromArray _ | .simdToArray _
   | .tryBranchResult _ _ | .tryBranchOption _
   | .fromResidualResult _ _ | .fromResidualOption _ | .panicAbort => true

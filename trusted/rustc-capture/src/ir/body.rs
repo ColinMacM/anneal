@@ -2969,6 +2969,72 @@ impl Body {
                                 || (matches!(inner, Ty::NonZero(_))
                                     && opt_ty.adt_option_payload() == Some(inner)))
                                 && dst_ty == *inner => {}
+                        (CoreCallOp::OptionOkOr { ok, err }, [opt_ty, err_ty])
+                            if (*opt_ty == Ty::Option { elem: Box::new(ok.clone()) }
+                                || opt_ty.adt_option_payload() == Some(ok))
+                                && err_ty == err
+                                && dst_ty.adt_result_payloads() == Some((ok, err)) => {}
+                        (CoreCallOp::OptionUnwrapOr { inner }, [opt_ty, def_ty])
+                            if (*opt_ty == Ty::Option { elem: Box::new(inner.clone()) }
+                                || opt_ty.adt_option_payload() == Some(inner))
+                                && def_ty == inner
+                                && dst_ty == *inner => {}
+                        (CoreCallOp::IntFromInt { src, dst }, [arg_ty])
+                            if *arg_ty == Ty::Int(*src) && dst_ty == Ty::Int(*dst) => {}
+                        (CoreCallOp::IntFromBool { dst }, [arg_ty])
+                            if *arg_ty == Ty::Bool && dst_ty == Ty::Int(*dst) => {}
+                        (CoreCallOp::FloatAbs { width }, [arg_ty])
+                            if *arg_ty == Ty::Float { width: *width }
+                                && dst_ty == Ty::Float { width: *width } => {}
+                        (CoreCallOp::FloatToBits { width }, [arg_ty])
+                            if *arg_ty == Ty::Float { width: *width }
+                                && dst_ty
+                                    == Ty::Int(IntTy {
+                                        width: width.bits_width(),
+                                        signed: false,
+                                    }) => {}
+                        (CoreCallOp::FloatFromBits { width }, [arg_ty])
+                            if *arg_ty
+                                == Ty::Int(IntTy {
+                                    width: width.bits_width(),
+                                    signed: false,
+                                })
+                                && dst_ty == Ty::Float { width: *width } => {}
+                        (
+                            CoreCallOp::RefValPartialEq { ty, .. },
+                            [
+                                Ty::Ref { mutability: Mutability::Shared, pointee: pt1 },
+                                Ty::Ref { mutability: Mutability::Shared, pointee: pt2 },
+                            ],
+                        ) if ty.is_array_eq_elem_supported()
+                            && matches!(
+                                (&**pt1, &**pt2),
+                                (
+                                    Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee: inner1,
+                                    },
+                                    Ty::Ref {
+                                        mutability: Mutability::Shared,
+                                        pointee: inner2,
+                                    },
+                                ) if **inner1 == *ty && **inner2 == *ty
+                            )
+                            && dst_ty == Ty::Bool => {}
+                        (CoreCallOp::FloatMin { width } | CoreCallOp::FloatMax { width }, [a, b])
+                            if *a == Ty::Float { width: *width }
+                                && *b == Ty::Float { width: *width }
+                                && dst_ty == Ty::Float { width: *width } => {}
+                        (CoreCallOp::FloatClamp { width }, [v, lo, hi])
+                            if *v == Ty::Float { width: *width }
+                                && *lo == Ty::Float { width: *width }
+                                && *hi == Ty::Float { width: *width }
+                                && dst_ty == Ty::Float { width: *width } => {}
+                        (
+                            CoreCallOp::FloatNextDown { width } | CoreCallOp::FloatNextUp { width },
+                            [arg_ty],
+                        ) if *arg_ty == Ty::Float { width: *width }
+                            && dst_ty == Ty::Float { width: *width } => {}
                         (
                             CoreCallOp::PanicAbort,
                             [Ty::Ref { mutability: Mutability::Shared, pointee }],
@@ -4416,6 +4482,8 @@ impl Body {
                         | CoreCallOp::OptionIsNone { inner: ty }
                         | CoreCallOp::OptionTake { inner: ty }
                         | CoreCallOp::OptionUnwrap { inner: ty }
+                        | CoreCallOp::OptionUnwrapOr { inner: ty }
+                        | CoreCallOp::RefValPartialEq { ty, .. }
                         | CoreCallOp::TryBranchOption { inner: ty }
                         | CoreCallOp::FromResidualOption { inner: ty }
                         | CoreCallOp::VecNew { elem: ty }
@@ -4450,7 +4518,8 @@ impl Body {
                         | CoreCallOp::CellReplace { inner: ty }
                         | CoreCallOp::CellGetMut { inner: ty }
                         | CoreCallOp::CellIntoInner { inner: ty } => f(ty),
-                        CoreCallOp::TryBranchResult { ok, err }
+                        CoreCallOp::OptionOkOr { ok, err }
+                        | CoreCallOp::TryBranchResult { ok, err }
                         | CoreCallOp::FromResidualResult { ok, err }
                         | CoreCallOp::ResultIsOk { ok_ty: ok, err_ty: err }
                         | CoreCallOp::ResultIsErr { ok_ty: ok, err_ty: err } => {
@@ -4521,6 +4590,16 @@ impl Body {
                         | CoreCallOp::BoxDerefMut
                         | CoreCallOp::BoxClone
                         | CoreCallOp::PanicAbort
+                        | CoreCallOp::IntFromInt { .. }
+                        | CoreCallOp::IntFromBool { .. }
+                        | CoreCallOp::FloatAbs { .. }
+                        | CoreCallOp::FloatToBits { .. }
+                        | CoreCallOp::FloatFromBits { .. }
+                        | CoreCallOp::FloatMin { .. }
+                        | CoreCallOp::FloatMax { .. }
+                        | CoreCallOp::FloatClamp { .. }
+                        | CoreCallOp::FloatNextDown { .. }
+                        | CoreCallOp::FloatNextUp { .. }
                         | CoreCallOp::RefIntPartialEq { .. }
                         | CoreCallOp::RefIntOrdCmp { .. }
                         | CoreCallOp::UnitPartialEq { .. }

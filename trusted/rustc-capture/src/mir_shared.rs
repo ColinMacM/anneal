@@ -1568,6 +1568,9 @@ pub(crate) fn un_op(op: mir::UnOp) -> Result<ir::UnOp> {
 pub(crate) fn cast_kind(kind: mir::CastKind) -> Result<ir::CastKind> {
     match kind {
         mir::CastKind::IntToInt => Ok(ir::CastKind::IntToInt),
+        mir::CastKind::IntToFloat => Ok(ir::CastKind::IntToFloat),
+        mir::CastKind::FloatToInt => Ok(ir::CastKind::FloatToInt),
+        mir::CastKind::FloatToFloat => Ok(ir::CastKind::FloatToFloat),
         mir::CastKind::PtrToPtr => Ok(ir::CastKind::PtrToPtr),
         mir::CastKind::PointerWithExposedProvenance => Ok(ir::CastKind::IntToPtr),
         mir::CastKind::PointerExposeProvenance => Ok(ir::CastKind::PtrToInt),
@@ -1581,9 +1584,6 @@ pub(crate) fn cast_kind(kind: mir::CastKind) -> Result<ir::CastKind> {
         ) => Ok(ir::CastKind::UnsafeFnPointer),
         mir::CastKind::Transmute => Ok(ir::CastKind::Transmute),
         mir::CastKind::PointerCoercion(..)
-        | mir::CastKind::FloatToInt
-        | mir::CastKind::FloatToFloat
-        | mir::CastKind::IntToFloat
         | mir::CastKind::FnPtrToPtr
         | mir::CastKind::Subtype => Err(format!("unsupported cast kind: {kind:?}")),
     }

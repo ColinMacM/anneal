@@ -957,6 +957,88 @@ pub(in crate::extract) fn core_call_op<'tcx>(
                 inner: ty(tcx, inner_ty)?,
             })
         }
+        "core::option::Option::<T>::unwrap_or" => {
+            let inner_ty = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing Option inner type in {path}"))?;
+            Ok(ir::CoreCallOp::OptionUnwrapOr {
+                inner: ty(tcx, inner_ty)?,
+            })
+        }
+        "core::option::Option::<T>::ok_or" => {
+            let ok_ty = fn_args
+                .first()
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing Option ok type in {path}"))?;
+            let err_ty = fn_args
+                .get(1)
+                .and_then(|a| a.as_type())
+                .ok_or_else(|| format!("missing Option err type in {path}"))?;
+            Ok(ir::CoreCallOp::OptionOkOr {
+                ok: ty(tcx, ok_ty)?,
+                err: ty(tcx, err_ty)?,
+            })
+        }
+        p if p.starts_with("core::convert::num::<impl core::convert::From<")
+            || p == "core::convert::<impl core::convert::From<T> for T>::from"
+            || p == "core::convert::<impl core::convert::Into<U> for T>::into" =>
+        {
+            let sig = tcx.instantiate_bound_regions_with_erased(tcx.normalize_erasing_regions(
+                typing_env,
+                tcx.fn_sig(def_id).instantiate(tcx, fn_args),
+            ));
+            let [src_raw] = sig.inputs() else {
+                return Err(format!("unexpected arity in {path}"));
+            };
+            let src_ir = ty(tcx, *src_raw)?;
+            let dst_ir = ty(tcx, sig.output())?;
+            match (src_ir, dst_ir) {
+                (ir::Ty::Int(src), ir::Ty::Int(dst)) => {
+                    Ok(ir::CoreCallOp::IntFromInt { src, dst })
+                }
+                (ir::Ty::Bool, ir::Ty::Int(dst)) => Ok(ir::CoreCallOp::IntFromBool { dst }),
+                (src, dst) => Err(format!(
+                    "unsupported core/alloc call `{path}` ({src:?} -> {dst:?})"
+                )),
+            }
+        }
+        "core::f32::<impl f32>::abs" => Ok(ir::CoreCallOp::FloatAbs { width: ir::FloatWidth::F32 }),
+        "core::f64::<impl f64>::abs" => Ok(ir::CoreCallOp::FloatAbs { width: ir::FloatWidth::F64 }),
+        "core::f32::<impl f32>::to_bits" => {
+            Ok(ir::CoreCallOp::FloatToBits { width: ir::FloatWidth::F32 })
+        }
+        "core::f64::<impl f64>::to_bits" => {
+            Ok(ir::CoreCallOp::FloatToBits { width: ir::FloatWidth::F64 })
+        }
+        "core::f32::<impl f32>::from_bits" => {
+            Ok(ir::CoreCallOp::FloatFromBits { width: ir::FloatWidth::F32 })
+        }
+        "core::f64::<impl f64>::from_bits" => {
+            Ok(ir::CoreCallOp::FloatFromBits { width: ir::FloatWidth::F64 })
+        }
+        "core::f32::<impl f32>::min" => Ok(ir::CoreCallOp::FloatMin { width: ir::FloatWidth::F32 }),
+        "core::f64::<impl f64>::min" => Ok(ir::CoreCallOp::FloatMin { width: ir::FloatWidth::F64 }),
+        "core::f32::<impl f32>::max" => Ok(ir::CoreCallOp::FloatMax { width: ir::FloatWidth::F32 }),
+        "core::f64::<impl f64>::max" => Ok(ir::CoreCallOp::FloatMax { width: ir::FloatWidth::F64 }),
+        "core::f32::<impl f32>::clamp" => {
+            Ok(ir::CoreCallOp::FloatClamp { width: ir::FloatWidth::F32 })
+        }
+        "core::f64::<impl f64>::clamp" => {
+            Ok(ir::CoreCallOp::FloatClamp { width: ir::FloatWidth::F64 })
+        }
+        "core::f32::<impl f32>::next_down" => {
+            Ok(ir::CoreCallOp::FloatNextDown { width: ir::FloatWidth::F32 })
+        }
+        "core::f64::<impl f64>::next_down" => {
+            Ok(ir::CoreCallOp::FloatNextDown { width: ir::FloatWidth::F64 })
+        }
+        "core::f32::<impl f32>::next_up" => {
+            Ok(ir::CoreCallOp::FloatNextUp { width: ir::FloatWidth::F32 })
+        }
+        "core::f64::<impl f64>::next_up" => {
+            Ok(ir::CoreCallOp::FloatNextUp { width: ir::FloatWidth::F64 })
+        }
         "core::ptr::const_ptr::<impl *const T>::add" => {
             let pt = fn_args
                 .first()

@@ -668,6 +668,8 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .optionIsNone ty
   | .optionTake ty
   | .optionUnwrap ty
+  | .optionUnwrapOr ty
+  | .refValPartialEq ty _
   | .tryBranchOption ty
   | .fromResidualOption ty
   | .defaultVal ty
@@ -719,7 +721,7 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
   | .partialEqNe ty | .scalarClone ty
   | .simdSplat ty | .simdFromArray ty | .simdToArray ty =>
     tyDynTraitIdsAdmittedV2 vtables ty
-  | .tryBranchResult ok err | .fromResidualResult ok err
+  | .optionOkOr ok err | .tryBranchResult ok err | .fromResidualResult ok err
   | .resultIsOk ok err | .resultIsErr ok err =>
     tyDynTraitIdsAdmittedV2 vtables ok && tyDynTraitIdsAdmittedV2 vtables err
   | .sliceLen | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom

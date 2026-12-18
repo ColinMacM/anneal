@@ -1251,7 +1251,11 @@ noncomputable def evalFloatBinOpRvalueV2 (bodyLocals : List MirTy)
     (locals : List LocalSlot) (mem : MemoryState) (dstTy : MirTy)
     (op : BinOp) (lhs rhs : Operand) :
     Except FaultKind (Val × List LocalSlot × MemoryState) :=
-  if !isFloatCmpBinOp op || !MirTy.beq dstTy .bool then
+  let isCmp := isFloatCmpBinOp op
+  let isArith := isFloatArithBinOp op
+  if !isCmp && !isArith then
+    .error .unsupported
+  else if isCmp && !MirTy.beq dstTy .bool then
     .error .unsupported
   else
     match evalOperandToSlotV2 bodyLocals locals mem lhs with
@@ -1260,24 +1264,27 @@ noncomputable def evalFloatBinOpRvalueV2 (bodyLocals : List MirTy)
       match floatWidthOfTy? lTy with
       | none => .error .unsupported
       | some lw =>
-        match optLVal with
-        | none => .error .undefined
-        | some lVal =>
-          match evalOperandToSlotV2 bodyLocals locals1 mem1 rhs with
-          | .error k => .error k
-          | .ok (rTy, optRVal, locals2, mem2) =>
-            match floatWidthOfTy? rTy with
-            | none => .error .unsupported
-            | some rw =>
-              if !FloatWidth.beq lw rw then
-                .error .unsupported
-              else
-                match optRVal with
-                | none => .error .undefined
-                | some rVal =>
-                  match evalFloatBinOp op lw lVal rVal with
-                  | .error k => .error k
-                  | .ok res => .ok (res, locals2, mem2)
+        if isArith && !MirTy.beq dstTy (.float lw) then
+          .error .unsupported
+        else
+          match optLVal with
+          | none => .error .undefined
+          | some lVal =>
+            match evalOperandToSlotV2 bodyLocals locals1 mem1 rhs with
+            | .error k => .error k
+            | .ok (rTy, optRVal, locals2, mem2) =>
+              match floatWidthOfTy? rTy with
+              | none => .error .unsupported
+              | some rw =>
+                if !FloatWidth.beq lw rw then
+                  .error .unsupported
+                else
+                  match optRVal with
+                  | none => .error .undefined
+                  | some rVal =>
+                    match evalFloatBinOp op lw lVal rVal with
+                    | .error k => .error k
+                    | .ok res => .ok (res, locals2, mem2)
 
 /-- Evaluate IEEE 754 unary negation (`UnOp.neg`) on a `MirTy.float w` operand
 into `dstTy = .float w` in Profile v2. Non-`.neg` operators, non-float
@@ -1869,6 +1876,51 @@ noncomputable def evalRvalueV2 (bodyLocals : List MirTy) (locals : List LocalSlo
           | .error k => .error k
           | .ok res => .ok (res, locals1, mem1)
         | none => .error .undefined
+  | .cast .intToFloat opnd castTy =>
+    match evalOperandToSlotV2 bodyLocals locals mem opnd with
+    | .error k => .error k
+    | .ok (srcTy, optCastVal, locals1, mem1) =>
+      match srcTy, castTy with
+      | .int _ _, .float w =>
+        if !MirTy.beq dstTy castTy then .error .unsupported
+        else
+          match optCastVal with
+          | some castV =>
+            match evalIntToFloatCast castV w with
+            | .error k => .error k
+            | .ok res => .ok (res, locals1, mem1)
+          | none => .error .undefined
+      | _, _ => .error .unsupported
+  | .cast .floatToInt opnd castTy =>
+    match evalOperandToSlotV2 bodyLocals locals mem opnd with
+    | .error k => .error k
+    | .ok (srcTy, optCastVal, locals1, mem1) =>
+      match srcTy, castTy with
+      | .float w, .int iw isSigned =>
+        if !MirTy.beq dstTy castTy then .error .unsupported
+        else
+          match optCastVal with
+          | some castV =>
+            match evalFloatToIntCast w castV iw isSigned with
+            | .error k => .error k
+            | .ok res => .ok (res, locals1, mem1)
+          | none => .error .undefined
+      | _, _ => .error .unsupported
+  | .cast .floatToFloat opnd castTy =>
+    match evalOperandToSlotV2 bodyLocals locals mem opnd with
+    | .error k => .error k
+    | .ok (srcTy, optCastVal, locals1, mem1) =>
+      match srcTy, castTy with
+      | .float sw, .float dw =>
+        if !MirTy.beq dstTy castTy then .error .unsupported
+        else
+          match optCastVal with
+          | some castV =>
+            match evalFloatToFloatCast sw dw castV with
+            | .error k => .error k
+            | .ok res => .ok (res, locals1, mem1)
+          | none => .error .undefined
+      | _, _ => .error .unsupported
   | .cast .ptrToPtr opnd castTy =>
     if !MirTy.beq dstTy castTy then
       .error .unsupported
@@ -2908,7 +2960,11 @@ noncomputable def evalFloatBinOpRvalueTb (bodyLocals : List MirTy)
     (locals : List LocalSlot) (lTags : List TbTagVal) (st : StateTb)
     (dstTy : MirTy) (op : BinOp) (lhs rhs : Operand) :
     Except FaultKind (Val × TbTagVal × List LocalSlot × List TbTagVal × StateTb) :=
-  if !isFloatCmpBinOp op || !MirTy.beq dstTy .bool then
+  let isCmp := isFloatCmpBinOp op
+  let isArith := isFloatArithBinOp op
+  if !isCmp && !isArith then
+    .error .unsupported
+  else if isCmp && !MirTy.beq dstTy .bool then
     .error .unsupported
   else
     match evalOperandToSlotTb bodyLocals locals lTags st lhs with
@@ -2917,24 +2973,27 @@ noncomputable def evalFloatBinOpRvalueTb (bodyLocals : List MirTy)
       match floatWidthOfTy? lTy with
       | Option.none => .error .unsupported
       | Option.some lw =>
-        match optLVal with
-        | Option.none => .error .undefined
-        | Option.some lVal =>
-          match evalOperandToSlotTb bodyLocals ls1 ts1 st1 rhs with
-          | .error k => .error k
-          | .ok (rTy, optRVal, _, ls2, ts2, st2) =>
-            match floatWidthOfTy? rTy with
-            | Option.none => .error .unsupported
-            | Option.some rw =>
-              if !FloatWidth.beq lw rw then
-                .error .unsupported
-              else
-                match optRVal with
-                | Option.none => .error .undefined
-                | Option.some rVal =>
-                  match evalFloatBinOp op lw lVal rVal with
-                  | .error k => .error k
-                  | .ok res => .ok (res, .none, ls2, ts2, st2)
+        if isArith && !MirTy.beq dstTy (.float lw) then
+          .error .unsupported
+        else
+          match optLVal with
+          | Option.none => .error .undefined
+          | Option.some lVal =>
+            match evalOperandToSlotTb bodyLocals ls1 ts1 st1 rhs with
+            | .error k => .error k
+            | .ok (rTy, optRVal, _, ls2, ts2, st2) =>
+              match floatWidthOfTy? rTy with
+              | Option.none => .error .unsupported
+              | Option.some rw =>
+                if !FloatWidth.beq lw rw then
+                  .error .unsupported
+                else
+                  match optRVal with
+                  | Option.none => .error .undefined
+                  | Option.some rVal =>
+                    match evalFloatBinOp op lw lVal rVal with
+                    | .error k => .error k
+                    | .ok res => .ok (res, .none, ls2, ts2, st2)
 
 /-- Evaluate an equal-typed function-pointer comparison on `MirTy.fnPtr`
 operands into `.bool` under Tree Borrows (mirroring `evalFnPtrCmpRvalueV2`). -/
@@ -3093,6 +3152,27 @@ noncomputable def evalRvalueTb (tmeta : TbTypeMeta) (dstIdOpt : Option LocalId)
     andThen (evalSomeOp opnd) fun (srcTy, castV, _, ls1, ts1, st1) =>
       if !isIntLikeTy srcTy || !MirTy.beq dstTy castTy then .error .unsupported
       else andThen (evalIntToIntCast castV castTy) fun res => .ok (res, .none, ls1, ts1, st1)
+  | .cast .intToFloat opnd castTy =>
+    andThen (evalSomeOp opnd) fun (srcTy, castV, _, ls1, ts1, st1) =>
+      match srcTy, castTy with
+      | .int _ _, .float w =>
+        if !MirTy.beq dstTy castTy then .error .unsupported
+        else andThen (evalIntToFloatCast castV w) fun res => .ok (res, .none, ls1, ts1, st1)
+      | _, _ => .error .unsupported
+  | .cast .floatToInt opnd castTy =>
+    andThen (evalSomeOp opnd) fun (srcTy, castV, _, ls1, ts1, st1) =>
+      match srcTy, castTy with
+      | .float w, .int iw isSigned =>
+        if !MirTy.beq dstTy castTy then .error .unsupported
+        else andThen (evalFloatToIntCast w castV iw isSigned) fun res => .ok (res, .none, ls1, ts1, st1)
+      | _, _ => .error .unsupported
+  | .cast .floatToFloat opnd castTy =>
+    andThen (evalSomeOp opnd) fun (srcTy, castV, _, ls1, ts1, st1) =>
+      match srcTy, castTy with
+      | .float sw, .float dw =>
+        if !MirTy.beq dstTy castTy then .error .unsupported
+        else andThen (evalFloatToFloatCast sw dw castV) fun res => .ok (res, .none, ls1, ts1, st1)
+      | _, _ => .error .unsupported
   | .cast .ptrToPtr opnd castTy =>
     if !MirTy.beq dstTy castTy then .error .unsupported
     else andThen (evalSomeOp opnd) fun (srcTy, v, tval, ls1, ts1, st1) =>

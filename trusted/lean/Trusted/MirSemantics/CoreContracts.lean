@@ -1425,6 +1425,149 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
           .ok (.adtVal 0 (.tuple [v]), m)
       | 0, .tuple [] => .ok (.adtVal 1 (.tuple [.adtVal 0 (.tuple [])]), m)
       | _, _ => .error .undefined
+  -- `Option::<inner>::unwrap_or(self, default: inner) -> inner`
+  | .optionUnwrapOr inner, [(.option inInner, .optionVal o), (defTy, defV)] =>
+    if !MirTy.beq inner inInner || !MirTy.beq inner defTy || !MirTy.beq inner dstTy then
+      .error .unsupported
+    else if tyHasDynV2 inner then
+      .error .unsupported
+    else
+      match o with
+      | some v =>
+        if !tryPayloadValidV2 m inner v then .error .undefined
+        else .ok (v, m)
+      | none =>
+        if !tryPayloadValidV2 m inner defV then .error .undefined
+        else .ok (defV, m)
+  | .optionUnwrapOr inner, [(.adtEnum _ ovs, .adtVal i p), (defTy, defV)] =>
+    if !adtOptionShapeV2 inner ovs || !MirTy.beq inner defTy || !MirTy.beq inner dstTy then
+      .error .unsupported
+    else if tyHasDynV2 inner then
+      .error .unsupported
+    else
+      match i, p with
+      | 1, .tuple [v] =>
+        if !tryPayloadValidV2 m inner v then .error .undefined
+        else .ok (v, m)
+      | 0, .tuple [] =>
+        if !tryPayloadValidV2 m inner defV then .error .undefined
+        else .ok (defV, m)
+      | _, _ => .error .undefined
+  -- `Option::<ok>::ok_or<err>(self, err: err) -> Result<ok, err>`
+  -- (`library/core/src/option.rs`): `Some(v) => Ok(v)`, `None => Err(err)`.
+  | .optionOkOr ok err, [(.option inInner, .optionVal o), (errArgTy, e)] =>
+    if !MirTy.beq ok inInner || !MirTy.beq err errArgTy then
+      .error .unsupported
+    else if tyHasDynV2 ok || tyHasDynV2 err then
+      .error .unsupported
+    else
+      match dstTy with
+      | .adtEnum _ vs =>
+        if !adtResultShapeV2 ok err vs then
+          .error .unsupported
+        else
+          match o with
+          | some v =>
+            if !tryPayloadValidV2 m ok v then .error .undefined
+            else .ok (.adtVal 0 (.tuple [v]), m)
+          | none =>
+            if !tryPayloadValidV2 m err e then .error .undefined
+            else .ok (.adtVal 1 (.tuple [e]), m)
+      | _ => .error .unsupported
+  | .optionOkOr ok err, [(.adtEnum _ ovs, .adtVal i p), (errArgTy, e)] =>
+    if !adtOptionShapeV2 ok ovs || !MirTy.beq err errArgTy then
+      .error .unsupported
+    else if tyHasDynV2 ok || tyHasDynV2 err then
+      .error .unsupported
+    else
+      match dstTy with
+      | .adtEnum _ rvs =>
+        if !adtResultShapeV2 ok err rvs then
+          .error .unsupported
+        else
+          match i, p with
+          | 1, .tuple [v] =>
+            if !tryPayloadValidV2 m ok v then .error .undefined
+            else .ok (.adtVal 0 (.tuple [v]), m)
+          | 0, .tuple [] =>
+            if !tryPayloadValidV2 m err e then .error .undefined
+            else .ok (.adtVal 1 (.tuple [e]), m)
+          | _, _ => .error .undefined
+      | _ => .error .unsupported
+  -- Lossless primitive integer widening `From<src> for dst` (`core::convert::num`).
+  | .intFromInt sw ss dw ds, [(.int aw asg, .scalar sv)] =>
+    if !IntWidth.beq sw aw || !(ss == asg) || !MirTy.beq dstTy (.int dw ds) then
+      .error .unsupported
+    else if !checkVal (.scalar sv) (.int sw ss) then
+      .error .undefined
+    else
+      match evalIntToIntCast (.scalar sv) (.int dw ds) with
+      | .error k => .error k
+      | .ok res => .ok (res, m)
+  -- `From<bool> for dst` (`core::convert::num`): `false => 0`, `true => 1`.
+  | .intFromBool dw ds, [(.bool, .bool b)] =>
+    if !MirTy.beq dstTy (.int dw ds) then
+      .error .unsupported
+    else
+      match evalIntToIntCast (.bool b) (.int dw ds) with
+      | .error k => .error k
+      | .ok res => .ok (res, m)
+  -- `f32`/`f64::abs`: clear IEEE 754 sign bit.
+  | .floatAbs w, [(.float aw, .scalar sv)] =>
+    if !FloatWidth.beq w aw || !MirTy.beq dstTy (.float w) ||
+        !(IntWidth.beq sv.width w.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported
+    else
+      let sign := floatSignBitNat w
+      let raw := sv.bits.toNat
+      let mag := if Nat.blt raw sign then raw else raw - sign
+      .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 mag⟩, m)
+  -- `f32`/`f64::to_bits`: raw IEEE 754 unsigned bit pattern.
+  | .floatToBits w, [(.float aw, .scalar sv)] =>
+    if !FloatWidth.beq w aw || !MirTy.beq dstTy (.int w.bitsWidth false) ||
+        !(IntWidth.beq sv.width w.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported
+    else
+      .ok (.scalar ⟨w.bitsWidth, false, sv.bits⟩, m)
+  -- `f32`/`f64::from_bits`: construct float from raw IEEE 754 unsigned bit pattern.
+  | .floatFromBits w, [(.int aw asg, .scalar sv)] =>
+    if !IntWidth.beq w.bitsWidth aw || asg || !MirTy.beq dstTy (.float w) ||
+        !(IntWidth.beq sv.width w.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported
+    else
+      .ok (.scalar ⟨w.bitsWidth, false, sv.bits⟩, m)
+  -- `f32`/`f64::{min, max}`: IEEE 754 `minNum` / `maxNum`.
+  | .floatMin w, [(.float lw, .scalar lsv), (.float rw, .scalar rsv)] =>
+    if !FloatWidth.beq w lw || !FloatWidth.beq w rw || !MirTy.beq dstTy (.float w) ||
+        !(IntWidth.beq lsv.width w.bitsWidth && !lsv.signed && ScalarVal.wf lsv &&
+          IntWidth.beq rsv.width w.bitsWidth && !rsv.signed && ScalarVal.wf rsv) then
+      .error .unsupported
+    else
+      let bits := floatMinMaxBits false w lsv.bits.toNat rsv.bits.toNat
+      .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 bits⟩, m)
+  | .floatMax w, [(.float lw, .scalar lsv), (.float rw, .scalar rsv)] =>
+    if !FloatWidth.beq w lw || !FloatWidth.beq w rw || !MirTy.beq dstTy (.float w) ||
+        !(IntWidth.beq lsv.width w.bitsWidth && !lsv.signed && ScalarVal.wf lsv &&
+          IntWidth.beq rsv.width w.bitsWidth && !rsv.signed && ScalarVal.wf rsv) then
+      .error .unsupported
+    else
+      let bits := floatMinMaxBits true w lsv.bits.toNat rsv.bits.toNat
+      .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 bits⟩, m)
+  -- `f32`/`f64::{next_down, next_up}`: exact IEEE 754 `nextDown` / `nextUp`.
+  | .floatNextDown w, [(.float aw, .scalar sv)] =>
+    if !FloatWidth.beq w aw || !MirTy.beq dstTy (.float w) ||
+        !(IntWidth.beq sv.width w.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported
+    else
+      let bits := floatNextDownBits w sv.bits.toNat
+      .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 bits⟩, m)
+  | .floatNextUp w, [(.float aw, .scalar sv)] =>
+    if !FloatWidth.beq w aw || !MirTy.beq dstTy (.float w) ||
+        !(IntWidth.beq sv.width w.bitsWidth && !sv.signed && ScalarVal.wf sv) then
+      .error .unsupported
+    else
+      let bits := floatNextUpBits w sv.bits.toNat
+      .ok (.scalar ⟨w.bitsWidth, false, BitVec.ofNat 128 bits⟩, m)
   -- `FromResidual<Result<Infallible, err>>` for `Result<ok, err>`
   -- (`library/core/src/result.rs:2192-2196`): "Err(e) => Err(From::from(e))",
   -- where `From` is the identity because both error types are `err`.
@@ -1865,8 +2008,29 @@ noncomputable def execCoreContractOpOutcome (m : MemoryState) (op : CoreCallOp)
       .ok (.scalar hiSv) m
     else
       .ok (.scalar vSv) m
+  | .floatClamp w,
+      [(.float vw, .scalar vSv), (.float loW, .scalar loSv), (.float hiW, .scalar hiSv)] =>
+    if !FloatWidth.beq w vw || !FloatWidth.beq w loW || !FloatWidth.beq w hiW ||
+        !MirTy.beq dstTy (.float w) ||
+        !(IntWidth.beq vSv.width w.bitsWidth && !vSv.signed && ScalarVal.wf vSv &&
+          IntWidth.beq loSv.width w.bitsWidth && !loSv.signed && ScalarVal.wf loSv &&
+          IntWidth.beq hiSv.width w.bitsWidth && !hiSv.signed && ScalarVal.wf hiSv) then
+      .fault .unsupported
+    else
+      match floatPartialCompare w loSv.bits.toNat hiSv.bits.toNat with
+      | some .less | some .equal =>
+        let clampedLo :=
+          match floatPartialCompare w vSv.bits.toNat loSv.bits.toNat with
+          | some .less => loSv
+          | _ => vSv
+        let clamped :=
+          match floatPartialCompare w clampedLo.bits.toNat hiSv.bits.toNat with
+          | some .greater => hiSv
+          | _ => clampedLo
+        .ok (.scalar clamped) m
+      | _ => .panicked
   | .sliceIndexRange _ _, _ | .sliceIndexRangeFrom _ _, _
-  | .optionUnwrap _, _ | .cmpClamp _ _, _ =>
+  | .optionUnwrap _, _ | .cmpClamp _ _, _ | .floatClamp _, _ =>
     .fault .unsupported
   | _, _ =>
     CoreCallOutcome.ofExcept (execCoreContractOpInfallible m op args dstTy)

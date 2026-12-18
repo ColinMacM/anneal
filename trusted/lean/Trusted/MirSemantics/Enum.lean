@@ -593,7 +593,7 @@ non-structural (`library/core/src/marker.rs` and `library/core/src/cmp.rs`,
 > ...
 > pub enum Ordering {" -/
 noncomputable def isArrayEqElemSupported : MirTy → Bool
-  | .bool | .int _ _ | .char | .unit | .ordering => true
+  | .bool | .int _ _ | .float _ | .char | .unit | .ordering => true
   | .array elem _ => isArrayEqElemSupported elem
   | _ => false
 
