@@ -390,9 +390,9 @@ fn whole_crate_admits_safe_traits_impls_consts_and_refuses_unsafe_or_extern_obli
             "unsupported constant type",
         ),
         (
-            "float_const",
-            b"pub const F: f64 = 1.0;\npub fn ok() -> u8 { 0 }\n",
-            "unsupported constant type",
+            "unsafe_float_array_const",
+            b"pub const F: [f64; 1] = [unsafe { 1.0 }];\npub fn ok() -> u8 { 0 }\n",
+            "unsafe blocks are unsupported in constants",
         ),
         (
             "generic_assoc_const",

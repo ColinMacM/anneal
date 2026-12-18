@@ -45,6 +45,13 @@ pub(in crate::capture) fn const_ty_is_pure_value<'tcx>(
 ) -> extract::Result<()> {
     match *ty.kind() {
         ty::Bool | ty::Char | ty::Never | ty::Int(_) | ty::Uint(_) => Ok(()),
+        // Require the operand width and layout checks even for unused
+        // constants. Only the bit patterns are modeled, not arithmetic.
+        //
+        // > The IEEE 754-2008 "binary32" and "binary64" floating-point types
+        // > are `f32` and `f64`, respectively.
+        // https://github.com/rust-lang/reference/blob/a286e1ecb8ce193d50056e4bb042eea9b23876ef/src/types/numeric.md?plain=1#L32
+        ty::Float(_) => extract::ty(tcx, ty).map(|_| ()),
         ty::FnPtr(_, hdr)
             if extract::admitted_fn_ptr_abi(tcx, hdr.abi(), hdr.c_variadic()).is_ok() =>
         {
@@ -232,8 +239,7 @@ pub(in crate::capture) fn check_const_value_pure<'tcx>(
                 && matches!(ty.kind(), ty::FnPtr(..))
                 && let (prov, offset) = ptr.prov_and_relative_offset()
                 && offset == Size::ZERO
-                && let GlobalAlloc::Function { instance } =
-                    tcx.global_alloc(prov.alloc_id())
+                && let GlobalAlloc::Function { instance } = tcx.global_alloc(prov.alloc_id())
                 && matches!(instance.def, ty::InstanceKind::Item(_))
                 && instance.def_id().is_local()
                 && !tcx.is_foreign_item(instance.def_id())

@@ -827,6 +827,73 @@ pub fn selected(x: u64) -> u64 {
 }
 
 #[test]
+fn whole_crate_preserves_float_const_bits_in_scalars_arrays_and_structs() {
+    let fixture = Capture::new(
+        br#"
+pub struct Samples { pub values: [f32; 2] }
+impl Samples {
+    pub const DEFAULT: Self = Self { values: [-0.0, f32::from_bits(0x7fc0_1234)] };
+}
+pub const OFFSET: f64 = -0.0;
+pub const UNUSED: f64 = 1.0;
+pub const DATA: [f32; 2] = Samples::DEFAULT.values;
+pub fn read_offset() -> f64 { OFFSET }
+pub fn read_values() -> [f32; 2] { DATA }
+pub fn read_default() -> Samples { Samples::DEFAULT }
+"#,
+    );
+    let out = fixture.command().arg("--scope=crate").output().unwrap();
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let manifest = fixture.manifest();
+    let census = manifest["census"].as_array().unwrap();
+
+    for path in ["Samples::DEFAULT", "OFFSET", "UNUSED", "DATA"] {
+        let item = census.iter().find(|item| item["path"] == path).unwrap();
+        assert_eq!(item["required"], true, "{item}");
+        assert_eq!(item["selected"], true, "{item}");
+    }
+
+    let bodies = manifest["program"]["bodies"].as_array().unwrap();
+    let returned = |identity: &str| {
+        let body = bodies.iter().find(|body| body["identity"] == identity).unwrap();
+        &body["blocks"][0]["statements"][0]["value"]["operand"]
+    };
+    let offset = returned("rust-path-v1::read_offset");
+    assert_eq!(offset["ty"]["width"], "f64", "{offset}");
+    assert_eq!(offset["lit"]["bits"], "9223372036854775808", "{offset}");
+
+    let data = returned("rust-path-v1::read_values");
+    let samples = returned("rust-path-v1::read_default");
+    assert_eq!(data["ty"]["elem"]["width"], "f32", "{data}");
+    assert_eq!(data["ty"]["len"], 2, "{data}");
+    assert_eq!(samples["ty"]["fields"][0], data["ty"], "{samples}");
+    assert_eq!(samples["lit"], data["lit"], "{samples}");
+    // Little-endian negative zero followed by a NaN with a nonzero payload.
+    let bytes = data["lit"]["bytes"].as_array().unwrap();
+    assert!(
+        bytes.iter().map(|b| b["byte"].as_u64().unwrap()).eq([0, 0, 0, 128, 52, 18, 192, 127]),
+        "{data}"
+    );
+    compile_captured_lean_if_trusted_sources_present(&fixture.output.join("Captured.lean"));
+}
+
+#[test]
+fn whole_crate_float_consts_do_not_admit_runtime_arithmetic_or_ambient_ctfe() {
+    let arithmetic =
+        Capture::new(b"const SCALE: f32 = 2.0;\npub fn scale(x: f32) -> f32 { x * SCALE }\n");
+    let out = arithmetic.command().arg("--scope=crate").output().unwrap();
+    assert_refused("runtime float multiplication", &arithmetic, &out, "invalid arithmetic operand");
+
+    let ambient = Capture::new(
+        b"pub const LINE: f64 = core::panic::Location::caller().line() as f64;\n\
+          pub fn ok() -> u8 { 0 }\n",
+    );
+    let out = ambient.command().arg("--scope=crate").output().unwrap();
+    assert_unsupported_location_audit(&out, "unused float constant");
+    ambient.assert_no_capture_artifacts();
+}
+
+#[test]
 fn whole_crate_admits_struct_and_enum_consts_and_refuses_invalid_consts() {
     // Struct-typed `AssocConst` / `Const` items, shaped like ebpf_core's
     // `#[repr(transparent)] MapFlags(u32)` bitflags, a struct-of-struct
