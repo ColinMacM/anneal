@@ -64,6 +64,7 @@ fn ndjson_comparator_rejects_over_depth_and_over_length_names_at_audit_boundary(
         subject_declaration: "Captured.program".into(),
         specification_declaration: "Spec.specs".into(),
         allow_sorry_in_proof: false,
+        family_claims: Vec::new(),
         bindings: cargo_anneal::TargetBindings {
             request_sha256: z.clone(),
             capture_sha256: z.clone(),
@@ -146,6 +147,7 @@ fn build_name_limit_fixture(
         subject_declaration: "Captured.program".into(),
         specification_declaration: "Spec.specs".into(),
         allow_sorry_in_proof: false,
+        family_claims: Vec::new(),
         bindings: cargo_anneal::TargetBindings {
             request_sha256: z.clone(),
             capture_sha256: z.clone(),

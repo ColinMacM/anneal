@@ -583,6 +583,7 @@ else:
             subject_declaration: "Captured.program".to_owned(),
             specification_declaration: "Spec.specs".to_owned(),
             allow_sorry_in_proof: cfg.allow_sorry_in_proof,
+            family_claims: Vec::new(),
             bindings: TargetBindings {
                 request_sha256: zero_hash.clone(),
                 capture_sha256: zero_hash.clone(),

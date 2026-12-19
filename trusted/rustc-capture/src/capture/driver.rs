@@ -323,6 +323,7 @@ pub(crate) struct CaptureArtifacts {
     pub(crate) manifest: ir::Manifest,
     pub(crate) ffi_exports: Option<crate::ffi_exports::FfiExportsManifest>,
     pub(crate) families_lean: Option<String>,
+    pub(crate) families_shards: Vec<(usize, String)>,
 }
 
 pub(super) struct Callbacks<'a> {

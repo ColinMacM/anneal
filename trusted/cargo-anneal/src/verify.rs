@@ -981,6 +981,63 @@ const CONCURRENT_MIR_V2_SEMANTICS_ASSUMPTION: &str = "\
     weak-memory semantics is unbridged (OracleGrade.unbridged \
     concurrent_mir_v2)";
 
+fn push_family_claim(out: &mut String, claims: &[String]) {
+    debug_assert!(!claims.is_empty());
+    if let [slug] = claims {
+        out.push_str("(_root_.Anneal.Generics.WitnessedUniversalClaim ");
+        out.push_str("_root_.CapturedFamilies.bodyOf_");
+        out.push_str(slug);
+        out.push_str(" _root_.Anneal.Generics.defaultSafetySpec ");
+        out.push_str("_root_.CapturedFamilies.hyp_");
+        out.push_str(slug);
+        out.push(')');
+        return;
+    }
+    let mid = claims.len() / 2;
+    out.push_str("(_root_.And ");
+    push_family_claim(out, &claims[..mid]);
+    out.push(' ');
+    push_family_claim(out, &claims[mid..]);
+    out.push(')');
+}
+
+fn family_expected_source(
+    header: &str,
+    is_module: bool,
+    spec_module: &str,
+    specification: &str,
+    claims: &[String],
+) -> String {
+    debug_assert!(!claims.is_empty());
+    let mut out = String::from(header);
+    if is_module {
+        out.push_str("module\nprelude\n");
+        out.push_str("public import Trusted.MirSemantics\n");
+        out.push_str("public import Captured\n");
+        out.push_str("public import Families\n");
+        out.push_str("public import ");
+        out.push_str(spec_module);
+        out.push_str("\n\n@[expose] public section\n\n");
+    } else {
+        out.push_str("prelude\nimport Trusted.MirSemantics\n");
+        out.push_str("import Captured\nimport Families\nimport ");
+        out.push_str(spec_module);
+        out.push_str("\n\n");
+    }
+    out.push_str("namespace Expected\ndef claim : Prop := _root_.And ");
+    out.push_str("(_root_.Trusted.MirSemantics.CrateTheoremV2 ");
+    out.push_str("(_root_.Trusted.MirSemantics.CrateV2.mk ");
+    out.push_str("_root_.Captured.program _root_.");
+    out.push_str(specification);
+    out.push_str(")) ");
+    push_family_claim(&mut out, claims);
+    out.push_str("\nend Expected\n");
+    if is_module {
+        out.push_str("\nend\n");
+    }
+    out
+}
+
 /// Render the generated `Expected` module of a `--concurrent` request. Only
 /// validated declaration identifiers enter this fixed template.
 fn concurrent_expected_source(
@@ -2452,6 +2509,12 @@ struct CaptureReceipt {
     source_files: Vec<CapturedSourceFile>,
     census: Value,
     selected: Value,
+    #[serde(default)]
+    selected_families: Vec<crate::core::inspect::schema::ReceiptSelectedFamily>,
+    #[serde(default)]
+    families_lean_sha256: Option<String>,
+    #[serde(default)]
+    families_shards: Vec<crate::core::inspect::schema::FamilyShardEntry>,
     program: CaptureProgram,
 }
 
@@ -2654,6 +2717,8 @@ fn reserved_proof_module(module: &str) -> bool {
         module.split('.').next(),
         Some(
             "Captured"
+                | "CapturedFamilies"
+                | "Families"
                 | "Expected"
                 | "Trusted"
                 | "Anneal"
@@ -5619,7 +5684,7 @@ fn run_capture_process(
     }
     let capture_ms = capture_start.elapsed().as_millis();
     let capture_bytes = fs::read(capture_dir.join("capture.json")).map_err(|e| io("capture", e))?;
-    let manifest = parse_capture_receipt(&capture_bytes)?;
+    let mut manifest = parse_capture_receipt(&capture_bytes)?;
     // Authenticate configuration and scope before compiling any authored
     // Lean. A valid theorem about another target or a narrower selection
     // cannot satisfy this request. Default requests do not pass
@@ -5728,6 +5793,69 @@ fn run_capture_process(
         }
     }
     let capture_sha256 = sha256_bytes(&capture_bytes);
+
+    manifest.selected_families.sort_unstable_by(|a, b| a.slug.cmp(&b.slug));
+    crate::core::inspect::schema::validate_family_records(&manifest.selected_families)
+        .map_err(|msg| error("tool_failed", "capture", msg))?;
+    crate::core::inspect::schema::validate_family_shards(&manifest.families_shards)
+        .map_err(|msg| error("tool_failed", "capture", msg))?;
+    if manifest.selected_families.is_empty() {
+        if manifest.families_lean_sha256.is_some() || !manifest.families_shards.is_empty() {
+            return Err(error(
+                "tool_failed",
+                "capture",
+                "family artifact metadata without selected families",
+            ));
+        }
+    } else {
+        if !matches!(scope, Scope::Crate { .. })
+            || manifest.program.mir_profile_version != 2
+            || compilation.concurrent
+        {
+            return Err(error(
+                "unsupported_profile",
+                "capture",
+                "quantified families require non-concurrent crate scope and MIR Profile v2",
+            ));
+        }
+        let digest = manifest.families_lean_sha256.as_deref().ok_or_else(|| {
+            error("tool_failed", "capture", "missing families_lean_sha256")
+        })?;
+        if !crate::is_sha256_hex(digest) {
+            return Err(error("tool_failed", "capture", "invalid families_lean_sha256"));
+        }
+        let validate_family_file = |path: &Path, expected: &str| -> Result<()> {
+            let metadata = fs::symlink_metadata(path).map_err(|e| io("capture", e))?;
+            if !metadata.file_type().is_file() {
+                return Err(error(
+                    "tool_failed",
+                    "capture",
+                    format!("{} must be a regular file", path.display()),
+                ));
+            }
+            let bytes = fs::read(path).map_err(|e| io("capture", e))?;
+            let actual = sha256_bytes(&bytes);
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(error(
+                    "tool_failed",
+                    "capture",
+                    format!("family artifact digest mismatch: {}", path.display()),
+                ));
+            }
+            Ok(())
+        };
+        if !manifest.families_shards.is_empty() {
+            let metadata = fs::symlink_metadata(capture_dir.join("Families"))
+                .map_err(|e| io("capture", e))?;
+            if !metadata.file_type().is_dir() {
+                return Err(error("tool_failed", "capture", "Families must be a real directory"));
+            }
+        }
+        for shard in &manifest.families_shards {
+            validate_family_file(&capture_dir.join(&shard.path), &shard.sha256)?;
+        }
+        validate_family_file(&capture_dir.join("Families.lean"), digest)?;
+    }
 
     let shards_path = capture_dir.join("capture_shards.json");
     let shards = match fs::symlink_metadata(&shards_path) {
@@ -6998,6 +7126,22 @@ fn run_inner<Out: std::io::Write + Send, ErrOut: std::io::Write + Send>(
         source: captured_lean,
         role: TargetRole::Capture,
     });
+    if let Some(ref root_sha) = manifest.families_lean_sha256 {
+        for shard in &manifest.families_shards {
+            modules.push(TargetModule {
+                module: shard.module.clone(),
+                expected_sha256: shard.sha256.clone(),
+                source: capture_dir.join(&shard.path),
+                role: TargetRole::Capture,
+            });
+        }
+        modules.push(TargetModule {
+            module: "Families".to_owned(),
+            expected_sha256: root_sha.clone(),
+            source: capture_dir.join("Families.lean"),
+            role: TargetRole::Capture,
+        });
+    }
     let mut generated_modules = BTreeSet::new();
     if let Some(ref shards) = shards_outcome {
         let id_tree_path = work.join("generated/Proof/IdTree.lean");
@@ -7182,6 +7326,13 @@ fn run_inner<Out: std::io::Write + Send, ErrOut: std::io::Write + Send>(
              foreign-ABI exports",
         ));
     }
+    if !manifest.selected_families.is_empty() && (is_envelope_request || is_concurrent_request) {
+        return Err(error(
+            "unsupported",
+            "verification",
+            "quantified family claims require the legacy Profile v2 crate theorem",
+        ));
+    }
     let (root_name, crate_ctor_ty) = if is_envelope_request {
         request.scope.envelope_root_theorem()
     } else if is_concurrent_request {
@@ -7210,7 +7361,17 @@ fn run_inner<Out: std::io::Write + Send, ErrOut: std::io::Write + Send>(
     // Only validated declaration identifiers enter this fixed template. The
     // authored proof package never supplies an expected proposition or model.
     let header = "-- Copyright 2026 The Fuchsia Authors\n--\n-- Licensed under a BSD-style license <LICENSE-BSD>, Apache License, Version 2.0\n-- <LICENSE-APACHE or https://www.apache.org/licenses/LICENSE-2.0>, or the MIT\n-- license <LICENSE-MIT or https://opensource.org/licenses/MIT>, at your option.\n-- This file may not be copied, modified, or distributed except according to\n-- those terms.\n\n";
-    let expected = if is_envelope_request {
+    let family_claims: Vec<String> =
+        manifest.selected_families.iter().map(|family| family.slug.clone()).collect();
+    let expected = if !family_claims.is_empty() {
+        family_expected_source(
+            header,
+            expected_is_module,
+            &spec_module,
+            &request.proof.specification,
+            &family_claims,
+        )
+    } else if is_envelope_request {
         if expected_is_module {
             format!(
                 "{header}module\nprelude\npublic import Trusted.MirSemantics\npublic import Trusted.Framework.Bridge\npublic import Captured\npublic import {spec_module}\n\n@[expose] public section\n\nnamespace Expected\ndef claim : Prop := _root_.Trusted.Framework.{root_name} (_root_.Trusted.Framework.{crate_ctor_ty}.mk _root_.Captured.program _root_.{})\nend Expected\n\nend\n",
@@ -7259,6 +7420,7 @@ fn run_inner<Out: std::io::Write + Send, ErrOut: std::io::Write + Send>(
         subject_declaration: "Captured.program".to_owned(),
         specification_declaration: request.proof.specification.clone(),
         allow_sorry_in_proof: args.allow_sorry_in_proof,
+        family_claims,
         bindings: TargetBindings {
             request_sha256: request_sha256.clone(),
             capture_sha256: capture_sha256.clone(),
@@ -7770,6 +7932,38 @@ fn run_inner<Out: std::io::Write + Send, ErrOut: std::io::Write + Send>(
         "assumptions": assumptions,
         "deferred": deferred
     });
+    if !manifest.selected_families.is_empty() {
+        let claims = audit.get("familyClaims").and_then(Value::as_array).ok_or_else(|| {
+            error("tool_failed", "audit", "missing audit.familyClaims")
+                .with_sandbox(Some(active_sandbox.as_str()))
+        })?;
+        if claims.len() != manifest.selected_families.len()
+            || !claims
+                .iter()
+                .zip(&manifest.selected_families)
+                .all(|(claim, family)| claim.as_str() == Some(family.slug.as_str()))
+        {
+            return Err(error(
+                "tool_failed",
+                "audit",
+                "audit.familyClaims differs from selected_families",
+            )
+            .with_sandbox(Some(active_sandbox.as_str())));
+        }
+        let digest = manifest.families_lean_sha256.as_deref().ok_or_else(|| {
+            error("tool_failed", "capture", "missing families_lean_sha256")
+        })?;
+        let obj = result.as_object_mut().expect("receipt object");
+        obj.insert("selected_families".into(), json!(manifest.selected_families));
+        obj.insert("families_lean_sha256".into(), json!(digest));
+    } else if audit.get("familyClaims").is_some() {
+        return Err(error(
+            "tool_failed",
+            "audit",
+            "unexpected audit.familyClaims without selected families",
+        )
+        .with_sandbox(Some(active_sandbox.as_str())));
+    }
     if args.allow_unpinned_lean {
         let Some(unpinned_lean) = audit.get("unpinnedLean").and_then(Value::as_object) else {
             return Err(error(
@@ -12496,6 +12690,7 @@ mod tests {
                 subject_declaration: "Captured.program".to_owned(),
                 specification_declaration: "Spec.specs".to_owned(),
                 allow_sorry_in_proof: false,
+                family_claims: Vec::new(),
                 bindings: TargetBindings {
                     request_sha256: "0".repeat(64),
                     capture_sha256: "0".repeat(64),

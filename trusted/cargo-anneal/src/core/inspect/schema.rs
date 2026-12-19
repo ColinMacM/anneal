@@ -488,6 +488,97 @@ pub struct ReceiptSelectedBody {
     pub body_index: u64,
 }
 
+/// Typed selected quantified generic family record (`def_id`, `path`, `slug`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptSelectedFamily {
+    pub def_id: u32,
+    pub path: String,
+    pub slug: String,
+}
+
+/// Typed emitted family shard metadata record from `capture.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FamilyShardEntry {
+    pub module: String,
+    pub path: String,
+    pub sha256: String,
+}
+
+pub(crate) fn valid_family_slug(slug: &str) -> bool {
+    let mut bytes = slug.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(crate) fn valid_family_claims(claims: &[String]) -> bool {
+    claims.iter().all(|s| valid_family_slug(s))
+        && claims.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+pub(crate) fn is_family_module(module: &str) -> bool {
+    module == "Families" || module.starts_with("Families.")
+}
+
+pub(crate) fn is_family_capture_module(module: &str) -> bool {
+    if module == "Families" {
+        return true;
+    }
+    let Some(digits) = module.strip_prefix("Families.Shard_") else {
+        return false;
+    };
+    digits.len() >= 3
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 3 || !digits.starts_with('0'))
+}
+
+pub(crate) fn validate_family_records(rows: &[ReceiptSelectedFamily]) -> Result<(), String> {
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        if row.path.is_empty() || !valid_family_slug(&row.slug) {
+            return Err(format!("invalid selected family `{}`", row.slug));
+        }
+        if !ids.insert(row.def_id) {
+            return Err(format!("duplicate family def_id {}", row.def_id));
+        }
+        let mut expected = String::with_capacity(row.path.len());
+        for ch in row.path.chars() {
+            expected.push(if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' });
+        }
+        if expected.as_bytes()[0].is_ascii_digit() {
+            expected.insert(0, 'f');
+        }
+        if expected != row.slug {
+            return Err(format!(
+                "family slug `{}` does not match path `{}`",
+                row.slug, row.path
+            ));
+        }
+    }
+    if rows.windows(2).any(|pair| pair[0].slug >= pair[1].slug) {
+        return Err("selected_families must be strictly sorted by slug".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_family_shards(shards: &[FamilyShardEntry]) -> Result<(), String> {
+    for (i, shard) in shards.iter().enumerate() {
+        let module = format!("Families.Shard_{i:03}");
+        let path = format!("Families/Shard_{i:03}.lean");
+        if shard.module != module
+            || shard.path != path
+            || !is_sha256_hex(&shard.sha256)
+        {
+            return Err(format!("invalid family shard metadata at index {i}"));
+        }
+    }
+    Ok(())
+}
+
 /// Typed compiler census entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReceiptCensusItem {
@@ -648,6 +739,12 @@ pub struct SuccessReceipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub experimental_tree_borrows: bool,
     pub selected: Vec<ReceiptSelectedBody>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_families: Vec<ReceiptSelectedFamily>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub families_lean_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub family_claims: Vec<String>,
     pub census: Vec<ReceiptCensusItem>,
     pub sources: Vec<ReceiptSourceIdentity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1353,6 +1450,39 @@ fn parse_success_receipt(
     scope.collect_unrecognized(unknown);
 
     let selected = parse_selected(root.req_array("selected")?, unknown)?;
+    let selected_families = match root.get("selected_families") {
+        None => Vec::new(),
+        Some(Value::Array(rows)) if !rows.is_empty() => {
+            let mut families = Vec::with_capacity(rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                let obj = row
+                    .as_object()
+                    .ok_or_else(|| format!("selected_families[{i}] must be an object"))?;
+                let mut c = ObjectCursor::nested(format!("/selected_families/{i}"), obj);
+                let def_id = u32::try_from(c.req_u64("def_id")?)
+                    .map_err(|_| format!("selected_families[{i}].def_id exceeds u32"))?;
+                families.push(ReceiptSelectedFamily {
+                    def_id,
+                    path: c.req_str("path")?.to_owned(),
+                    slug: c.req_str("slug")?.to_owned(),
+                });
+                c.collect_unrecognized(unknown);
+            }
+            families
+        }
+        Some(_) => return Err("field `/selected_families` must be a non-empty array".into()),
+    };
+    if let Err(message) = validate_family_records(&selected_families) {
+        violations.push(message);
+    }
+    let families_lean_sha256 = if selected_families.is_empty() {
+        if root.get("families_lean_sha256").is_some() {
+            violations.push("`families_lean_sha256` requires `selected_families`".into());
+        }
+        None
+    } else {
+        Some(req_sha256(root, "families_lean_sha256", violations)?)
+    };
     let census = parse_census_entries(root.req_array("census")?, "/census", "census", unknown)?;
     let excluded_items = match root.get("excluded_items") {
         None => None,
@@ -1692,6 +1822,33 @@ fn parse_success_receipt(
     let theorem = audit.req_str("theorem")?.to_owned();
     let canonical_root = audit.req_str("canonicalRoot")?.to_owned();
     let subject = audit.req_str("subject")?.to_owned();
+    let family_claims = if selected_families.is_empty() {
+        if audit.get("familyClaims").is_some() {
+            violations.push("`audit.familyClaims` requires `selected_families`".into());
+        }
+        Vec::new()
+    } else {
+        let claims = audit.req_str_array("familyClaims")?;
+        if !valid_family_claims(&claims)
+            || claims.len() != selected_families.len()
+            || !claims
+                .iter()
+                .zip(&selected_families)
+                .all(|(slug, row)| slug == &row.slug)
+        {
+            violations.push("`audit.familyClaims` differs from `selected_families`".into());
+        }
+        if scope_kind != "crate"
+            || canonical_root != "Trusted.MirSemantics.CrateTheoremV2"
+            || subject != "Captured.program"
+        {
+            violations.push(
+                "quantified families require crate scope, Profile v2, and `Captured.program`"
+                    .into(),
+            );
+        }
+        claims
+    };
     let specification = audit.req_str("specification")?.to_owned();
     let expected = audit.req_str("expected")?.to_owned();
     let graph_obj = audit.req_obj("graph")?;
@@ -1994,6 +2151,61 @@ fn parse_success_receipt(
         Some(Value::Array(arr)) => parse_audit_sources(arr, unknown, violations)?,
         Some(_) => return Err("field `/audit/sources` must be an array".into()),
     };
+    let family_sources: BTreeMap<&str, &AuditSourceEntry> = audit_sources
+        .iter()
+        .filter(|entry| is_family_module(&entry.module))
+        .map(|entry| (entry.module.as_str(), entry))
+        .collect();
+    if selected_families.is_empty() {
+        if !family_sources.is_empty()
+            || subject_closure.iter().any(|row| {
+                row.name == "CapturedFamilies" || row.name.starts_with("CapturedFamilies.")
+            })
+        {
+            violations.push("family audit evidence without `selected_families`".into());
+        }
+    } else {
+        for entry in family_sources.values() {
+            if entry.role != "capture" || !is_family_capture_module(&entry.module) {
+                violations.push(format!("invalid family source `{}`", entry.module));
+            }
+        }
+        match (family_sources.get("Families"), families_lean_sha256.as_deref()) {
+            (Some(entry), Some(digest))
+                if entry.role == "capture"
+                    && entry.source_sha256.eq_ignore_ascii_case(digest) => {}
+            _ => violations.push(
+                "`Families` source digest differs from `families_lean_sha256`".into(),
+            ),
+        }
+        let family_subjects: BTreeSet<&str> = subject_closure
+            .iter()
+            .filter(|row| {
+                family_sources
+                    .get(row.module.as_str())
+                    .is_some_and(|source| source.role == "capture")
+            })
+            .map(|row| row.name.as_str())
+            .collect();
+        for family in &selected_families {
+            for prefix in ["bodyOf_", "hyp_"] {
+                let name = format!("CapturedFamilies.{prefix}{}", family.slug);
+                if !family_subjects.contains(name.as_str()) {
+                    violations.push(format!("`audit.subjectClosure` lacks `{name}`"));
+                }
+            }
+        }
+        for name in [
+            "Anneal.Generics.WitnessedUniversalClaim",
+            "Anneal.Generics.defaultSafetySpec",
+        ] {
+            if !model_closure.iter().any(|row| {
+                row.name == name && row.module == "Trusted.MirSemantics.Generics.ClaimShape"
+            }) {
+                violations.push(format!("`audit.modelClosure` lacks `{name}`"));
+            }
+        }
+    }
     let mut spec_entries: BTreeMap<String, String> = BTreeMap::new();
     let mut spec_entry_count = 0usize;
     for entry in &audit_sources {
@@ -2286,6 +2498,9 @@ fn parse_success_receipt(
         pruned_native_libraries,
         experimental_tree_borrows,
         selected,
+        selected_families,
+        families_lean_sha256,
+        family_claims,
         census,
         sources,
         audit_sources,

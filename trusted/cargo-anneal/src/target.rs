@@ -185,6 +185,9 @@ pub struct TargetAuditRequest {
     /// ceiling.
     #[serde(default)]
     pub allow_sorry_in_proof: bool,
+    /// Ordered quantified generic-family slugs bound into `Expected.claim`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub family_claims: Vec<String>,
     /// Holds the subject identities reported with acceptance.
     pub bindings: TargetBindings,
 }
@@ -352,6 +355,8 @@ struct InspectorTargetAuditRequest<'a> {
     subject_declaration: &'a str,
     specification_declaration: &'a str,
     allow_sorry_in_proof: bool,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    family_claims: &'a [String],
     bindings: &'a TargetBindings,
 }
 
@@ -396,6 +401,7 @@ impl<'a> InspectorTargetAuditRequest<'a> {
             subject_declaration: &request.subject_declaration,
             specification_declaration: &request.specification_declaration,
             allow_sorry_in_proof: request.allow_sorry_in_proof,
+            family_claims: &request.family_claims,
             bindings: &request.bindings,
         })
     }
@@ -667,6 +673,8 @@ struct TargetAuditReport {
     target_consts: Option<Vec<Json>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     canonical_closures: Option<CanonicalClosuresReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    family_claims: Vec<String>,
 }
 
 fn validate_closure_entries(
@@ -773,6 +781,40 @@ fn validate_target_audit_report(
                 request.subject_declaration, report.subject
             ),
         ));
+    }
+    if report.family_claims != request.family_claims {
+        return Err(Failure::operational(
+            "target-audit",
+            "target-audit familyClaims differs from request",
+        ));
+    }
+    if !request.family_claims.is_empty() {
+        let capture_family_mods: BTreeSet<&str> = request
+            .modules
+            .iter()
+            .filter(|m| {
+                m.role == TargetRole::Capture
+                    && crate::core::inspect::schema::is_family_capture_module(&m.module)
+            })
+            .map(|m| m.module.as_str())
+            .collect();
+        let subject_names: BTreeSet<&str> = report
+            .subject_closure
+            .iter()
+            .filter(|e| capture_family_mods.contains(e.module.as_str()))
+            .map(|e| e.name.as_str())
+            .collect();
+        for slug in &request.family_claims {
+            for prefix in ["bodyOf_", "hyp_"] {
+                let name = format!("CapturedFamilies.{prefix}{slug}");
+                if !subject_names.contains(name.as_str()) {
+                    return Err(Failure::operational(
+                        "target-audit",
+                        format!("missing authenticated family subject `{name}`"),
+                    ));
+                }
+            }
+        }
     }
     if report.specification != request.specification_declaration {
         return Err(Failure::operational(
@@ -1053,6 +1095,12 @@ fn merge_pinned_replay_and_ndjson_report(
         .as_object_mut()
         .ok_or_else(|| Failure::operational("target-audit", "non-object comparator result"))?;
 
+    if replay_obj.get("familyClaims") != report_obj.get("familyClaims") {
+        return Err(Failure::operational(
+            "target-audit",
+            "TrustedBoundary and NDJSON familyClaims differ",
+        ));
+    }
     for key in ["subjectClosure", "modelClosure", "specificationClosure"] {
         let replay_set = closure_entry_set(replay_obj, key, "TrustedBoundary replay")?;
         let ndjson_set = closure_entry_set(report_obj, key, "NDJSON comparator")?;
@@ -2541,6 +2589,16 @@ impl Checker {
                 ));
             }
         }
+        if !crate::core::inspect::schema::valid_family_claims(&request.family_claims)
+            || (!request.family_claims.is_empty()
+                && (request.canonical_root != "Trusted.MirSemantics.CrateTheoremV2"
+                    || request.subject_declaration != "Captured.program"))
+        {
+            return Err(Failure::policy(
+                "target-input",
+                "invalid quantified family claim list or canonical root",
+            ));
+        }
         // Authenticate each source before using its claimed role or name.
         // Compiling adjacent caller artifacts would bypass this ownership
         // partition even when their import names looked correct.
@@ -2565,6 +2623,22 @@ impl Checker {
                 return Err(Failure::policy(
                     "target-input",
                     format!("duplicate, reserved or invalid module {}", module.module),
+                ));
+            }
+            if root_pkg == "CapturedFamilies" {
+                return Err(Failure::policy(
+                    "target-input",
+                    format!("reserved target module {}", module.module),
+                ));
+            }
+            if root_pkg == "Families"
+                && (request.family_claims.is_empty()
+                    || module.role != TargetRole::Capture
+                    || !crate::core::inspect::schema::is_family_capture_module(&module.module))
+            {
+                return Err(Failure::policy(
+                    "target-input",
+                    format!("invalid family capture module {}", module.module),
                 ));
             }
             if !is_sha256_hex(&module.expected_sha256) {
@@ -2639,8 +2713,14 @@ impl Checker {
             subject_declaration: request.subject_declaration.clone(),
             specification_declaration: request.specification_declaration.clone(),
             allow_sorry_in_proof: request.allow_sorry_in_proof,
+            family_claims: request.family_claims.clone(),
             bindings: request.bindings.clone(),
         };
+        if !filtered_request.family_claims.is_empty()
+            && !roles.get("Families").is_some_and(|r| *r == TargetRole::Capture)
+        {
+            return Err(Failure::policy("target-input", "missing Families capture module"));
+        }
         if self.admitted()?.unpinned {
             let external_imports: Vec<String> = imports
                 .values()
@@ -3216,6 +3296,7 @@ impl Checker {
                     subject_declaration: &request.subject_declaration,
                     specification_declaration: &request.specification_declaration,
                     allow_sorry_in_proof: request.allow_sorry_in_proof,
+                    family_claims: &request.family_claims,
                     forbidden_expected_roots,
                     forbidden_expected_modules,
                     sysroot_const_to_module: &sysroot_const_to_module,
@@ -3399,6 +3480,7 @@ impl Checker {
             subject_closure: summary.subject_closure,
             model_closure: summary.model_closure,
             specification_closure: summary.specification_closure,
+            family_claims: request.family_claims.clone(),
         };
         let canonical_parity = summary.canonical_parity;
         validate_ndjson_verdict(
@@ -3408,6 +3490,7 @@ impl Checker {
             &request.subject_declaration,
             &request.specification_declaration,
             &request.expected_declaration,
+            &request.family_claims,
             request.allow_sorry_in_proof,
             unpinned,
         )?;
@@ -3978,6 +4061,7 @@ exit 4
                 subject_declaration: "Captured.program".to_owned(),
                 specification_declaration: "Spec.specs".to_owned(),
                 allow_sorry_in_proof: false,
+                family_claims: Vec::new(),
                 bindings: TargetBindings {
                     request_sha256: digest.clone(),
                     capture_sha256: digest.clone(),
@@ -4340,6 +4424,7 @@ mod unpinned_admission_tests {
             subject_declaration: "Captured.program".to_owned(),
             specification_declaration: "Spec.specs".to_owned(),
             allow_sorry_in_proof: false,
+            family_claims: Vec::new(),
             bindings: TargetBindings {
                 request_sha256: digest.clone(),
                 capture_sha256: digest.clone(),
@@ -7733,6 +7818,7 @@ mod tests {
             subject_declaration: "Captured.program".to_string(),
             specification_declaration: "Spec.specs".to_string(),
             allow_sorry_in_proof: false,
+            family_claims: Vec::new(),
             bindings: TargetBindings {
                 request_sha256: "0".repeat(64),
                 capture_sha256: "0".repeat(64),
@@ -7947,6 +8033,7 @@ mod tests {
             subject_declaration: "Captured.program".to_string(),
             specification_declaration: "Spec.specs".to_string(),
             allow_sorry_in_proof: false,
+            family_claims: Vec::new(),
             bindings: TargetBindings {
                 request_sha256: "0".repeat(64),
                 capture_sha256: "0".repeat(64),

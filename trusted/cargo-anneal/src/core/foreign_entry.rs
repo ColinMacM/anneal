@@ -226,15 +226,29 @@ pub fn extract_captured_foreign_info_from_capture_json(
 /// validated against `t`, preventing a non-Linux receipt from passing
 /// inspection when paired with a Linux `capture.json` containing an
 /// `extern "system"` stub.
+pub(crate) fn parse_retained_capture_dom(
+    capture_bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Value, String> {
+    StrictJsonDom::parse_with_limits(capture_bytes, max_bytes, MAX_FOREIGN_ARTIFACT_JSON_DEPTH)
+        .map_err(|e| format!("malformed retained capture.json: {e}"))
+}
+
 pub fn extract_captured_foreign_info_from_capture_json_with_max_bytes(
     capture_bytes: &[u8],
     require_foreign_metadata: bool,
     expected_target: Option<&str>,
     max_bytes: usize,
 ) -> Result<CapturedForeignCaptureInfo, String> {
-    let dom =
-        StrictJsonDom::parse_with_limits(capture_bytes, max_bytes, MAX_FOREIGN_ARTIFACT_JSON_DEPTH)
-            .map_err(|e| format!("malformed retained capture.json: {e}"))?;
+    let dom = parse_retained_capture_dom(capture_bytes, max_bytes)?;
+    extract_captured_foreign_info_from_dom(dom, require_foreign_metadata, expected_target)
+}
+
+pub(crate) fn extract_captured_foreign_info_from_dom(
+    dom: Value,
+    require_foreign_metadata: bool,
+    expected_target: Option<&str>,
+) -> Result<CapturedForeignCaptureInfo, String> {
     let root: CaptureJsonRoot =
         serde_json::from_value(dom).map_err(|e| format!("malformed retained capture.json: {e}"))?;
     let (allow_foreign_exports, target) = match root.configuration {

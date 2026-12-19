@@ -90,6 +90,7 @@ pub(super) fn target_audit_rejects_overrides_in_module_parts(
         subject_declaration: "Captured.program".into(),
         specification_declaration: "Spec.specs".into(),
         allow_sorry_in_proof: false,
+        family_claims: Vec::new(),
         bindings: TargetBindings {
             request_sha256: mod_h.clone(),
             capture_sha256: mod_h.clone(),

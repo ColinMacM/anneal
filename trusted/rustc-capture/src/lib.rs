@@ -780,7 +780,7 @@ fn run(mut args: Args) -> Result<serde_json::Value, Failure> {
     shard_config.validate().map_err(Failure::tool)?;
     let verify_shard_plan =
         resolve_verify_shard_plan(args.verify_shard_plan.take(), &mut resolver)?;
-    let capture::CaptureArtifacts { mut manifest, ffi_exports, families_lean } =
+    let capture::CaptureArtifacts { mut manifest, ffi_exports, families_lean, families_shards } =
         capture::run(&args, &declared_env, &declared_externs, &sysroot, &verified)?;
     let prepared_shards =
         shard::maybe_shard_manifest(&mut manifest, shard_config).map_err(Failure::tool)?;
@@ -815,6 +815,7 @@ fn run(mut args: Args) -> Result<serde_json::Value, Failure> {
                     None,
                     ffi_exports_bytes.as_deref(),
                     families_lean.as_deref().map(str::as_bytes),
+                    &families_shards,
                 )
                 .map_err(Failure::io)?;
             (destination, 0usize)
@@ -830,6 +831,7 @@ fn run(mut args: Args) -> Result<serde_json::Value, Failure> {
                     }),
                     ffi_exports_bytes.as_deref(),
                     families_lean.as_deref().map(str::as_bytes),
+                    &families_shards,
                 )
                 .map_err(Failure::io)?;
             (destination, prepared.manifest.total_shards)

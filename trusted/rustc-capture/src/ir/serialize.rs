@@ -796,6 +796,13 @@ pub struct SelectedFamily {
     pub slug: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FamilyShardEntry {
+    pub module: String,
+    pub path: String,
+    pub sha256: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Unsupported {
     pub def_id: u32,
@@ -818,6 +825,10 @@ pub struct Manifest {
     pub selected: Vec<SelectedBody>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_families: Vec<SelectedFamily>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub families_lean_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub families_shards: Vec<FamilyShardEntry>,
     pub unsupported: Vec<Unsupported>,
     pub program: Program,
 }

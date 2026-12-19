@@ -1220,6 +1220,7 @@ fn rejects_unlisted_and_wrong_arity_envelope_canonical_roots() {
             subject_declaration: "Captured.program".into(),
             specification_declaration: "Spec.specs".into(),
             allow_sorry_in_proof: false,
+            family_claims: Vec::new(),
             bindings: TargetBindings {
                 request_sha256: h.clone(),
                 capture_sha256: h.clone(),

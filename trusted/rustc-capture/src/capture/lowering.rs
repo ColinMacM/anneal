@@ -2193,32 +2193,40 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
              overflow checks or Assert terminators",
         ));
     }
-    let families_lean = if raw_families.is_empty() {
-        None
-    } else {
-        let mut seen_slugs: BTreeMap<&str, &str> = BTreeMap::new();
-        for (sf, (_, path, _)) in selected_families.iter().zip(&raw_families) {
-            if let Some(prev_path) = seen_slugs.insert(sf.slug.as_str(), path.as_str()) {
-                return Err(Failure::unsupported(format!(
-                    "generic family Lean slug collision `{}` between `{prev_path}` and `{path}`",
-                    sf.slug
-                )));
+    let (families_lean, families_shards, families_lean_sha256, families_shard_entries) =
+        if raw_families.is_empty() {
+            (None, Vec::new(), None, Vec::new())
+        } else {
+            let mut seen_slugs: BTreeMap<&str, &str> = BTreeMap::new();
+            for (sf, (_, path, _)) in selected_families.iter().zip(&raw_families) {
+                if let Some(prev_path) = seen_slugs.insert(sf.slug.as_str(), path.as_str()) {
+                    return Err(Failure::unsupported(format!(
+                        "generic family Lean slug collision `{}` between `{prev_path}` and `{path}`",
+                        sf.slug
+                    )));
+                }
             }
-        }
-        let mut out = String::new();
-        let pairs: Vec<(String, crate::family::FamilyBody)> = selected_families
-            .iter()
-            .zip(raw_families)
-            .map(|(sf, (_, _, body))| (sf.slug.clone(), body))
-            .collect();
-        crate::family::lean_emit::try_emit_lean_families_ordered(
-            &mut out,
-            "CapturedFamilies",
-            &pairs,
-        )
-        .map_err(Failure::unsupported)?;
-        Some(out)
-    };
+            let pairs: Vec<(String, crate::family::FamilyBody)> = selected_families
+                .iter()
+                .zip(raw_families)
+                .map(|(sf, (_, _, body))| (sf.slug.clone(), body))
+                .collect();
+            let (root_lean, shards) = crate::family::lean_emit::try_emit_lean_families_sharded(
+                "CapturedFamilies",
+                &pairs,
+            )
+            .map_err(Failure::unsupported)?;
+            let root_sha = identity::sha256_bytes(root_lean.as_bytes());
+            let entries: Vec<ir::FamilyShardEntry> = shards
+                .iter()
+                .map(|(idx, src)| ir::FamilyShardEntry {
+                    module: format!("Families.Shard_{idx:03}"),
+                    path: format!("Families/Shard_{idx:03}.lean"),
+                    sha256: identity::sha256_bytes(src.as_bytes()),
+                })
+                .collect();
+            (Some(root_lean), shards, Some(root_sha), entries)
+        };
     let ffi_exports = crate::ffi_exports::assemble_manifest(
         tcx,
         &args.target,
@@ -2272,10 +2280,13 @@ pub(super) fn collect<'tcx>(tcx: TyCtxt<'tcx>, ctx: &Callbacks<'_>) -> Result<Ca
             census,
             selected,
             selected_families,
+            families_lean_sha256,
+            families_shards: families_shard_entries,
             unsupported,
             program,
         },
         ffi_exports,
         families_lean,
+        families_shards,
     })
 }

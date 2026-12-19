@@ -49,7 +49,7 @@ use crate::{
     sys_util::SafeFs,
 };
 
-const MAX_ARTIFACT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ARTIFACT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 
 /// CLI-facing output format selector converted into pure [`InspectFormat`].
@@ -1083,12 +1083,24 @@ fn verify_retained_artifacts(
                             s.capture_sha256
                         ));
                     }
-                    match crate::core::foreign_entry::extract_captured_foreign_info_from_capture_json_with_max_bytes(
+                    let dom_res = crate::core::foreign_entry::parse_retained_capture_dom(
                         &cap_bytes,
-                        s.ffi_exports_manifest_sha256.is_some() || s.allow_foreign_exports,
-                        Some(s.target.as_str()),
                         (MAX_ARTIFACT_FILE_BYTES as usize).max(max_receipt_bytes),
-                    ) {
+                    );
+                    let foreign_res = match dom_res {
+                        Ok(dom) => {
+                            if let Err(msg) = validate_retained_families(&dom, s) {
+                                failures.push(msg);
+                            }
+                            crate::core::foreign_entry::extract_captured_foreign_info_from_dom(
+                                dom,
+                                s.ffi_exports_manifest_sha256.is_some() || s.allow_foreign_exports,
+                                Some(s.target.as_str()),
+                            )
+                        }
+                        Err(msg) => Err(msg),
+                    };
+                    match foreign_res {
                         Ok(info) => {
                             if let Some(ref cap_target) = info.target
                                 && cap_target != &s.target
@@ -2329,6 +2341,74 @@ mod tests {
             mismatch.failures
         );
     }
+}
+
+fn validate_retained_families(
+    dom: &serde_json::Value,
+    receipt: &crate::core::inspect::schema::SuccessReceipt,
+) -> Result<(), String> {
+    use crate::core::inspect::schema::{
+        FamilyShardEntry, ReceiptSelectedFamily, is_family_module, validate_family_records,
+        validate_family_shards,
+    };
+    use serde::Deserialize as _;
+
+    let root = dom
+        .as_object()
+        .ok_or_else(|| "retained capture.json must be an object".to_owned())?;
+    let mut selected: Vec<ReceiptSelectedFamily> = match root.get("selected_families") {
+        None => Vec::new(),
+        Some(value) => Vec::<ReceiptSelectedFamily>::deserialize(value)
+            .map_err(|e| format!("malformed retained selected_families: {e}"))?,
+    };
+    selected.sort_unstable_by(|a, b| a.slug.cmp(&b.slug));
+    validate_family_records(&selected)?;
+    if selected != receipt.selected_families {
+        return Err("retained selected_families differs from receipt".into());
+    }
+    let shards: Vec<FamilyShardEntry> = match root.get("families_shards") {
+        None => Vec::new(),
+        Some(value) => Vec::<FamilyShardEntry>::deserialize(value)
+            .map_err(|e| format!("malformed retained families_shards: {e}"))?,
+    };
+    validate_family_shards(&shards)?;
+    if selected.is_empty() {
+        if root.contains_key("families_lean_sha256") || !shards.is_empty() {
+            return Err("retained family metadata without selected families".into());
+        }
+        return Ok(());
+    }
+    let digest = root
+        .get("families_lean_sha256")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "missing retained families_lean_sha256".to_owned())?;
+    if !receipt
+        .families_lean_sha256
+        .as_deref()
+        .is_some_and(|expected| expected.eq_ignore_ascii_case(digest))
+    {
+        return Err("retained families_lean_sha256 differs from receipt".into());
+    }
+    let sources: std::collections::BTreeMap<&str, &str> = receipt
+        .audit_sources
+        .iter()
+        .filter(|entry| entry.role == "capture" && is_family_module(&entry.module))
+        .map(|entry| (entry.module.as_str(), entry.source_sha256.as_str()))
+        .collect();
+    if sources.len() != shards.len() + 1
+        || !sources.get("Families").is_some_and(|sha| sha.eq_ignore_ascii_case(digest))
+    {
+        return Err("retained family source inventory differs from audit.sources".into());
+    }
+    for shard in &shards {
+        if !sources
+            .get(shard.module.as_str())
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(&shard.sha256))
+        {
+            return Err(format!("retained family shard mismatch: {}", shard.module));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

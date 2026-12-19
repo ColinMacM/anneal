@@ -1135,6 +1135,35 @@ impl CanonicalArena {
         let crate_val = self.intern_expr(CanonExpr::App(crate_arg1, spec_expr));
         self.intern_expr(CanonExpr::App(root_expr, crate_val))
     }
+
+    fn family_const(&mut self, name: &str) -> CanonExprId {
+        let id = self.intern_dotted_name(name);
+        self.intern_expr(CanonExpr::Const(id, Vec::new()))
+    }
+
+    fn family_and(
+        &mut self,
+        and: CanonExprId,
+        left: CanonExprId,
+        right: CanonExprId,
+    ) -> CanonExprId {
+        let first = self.intern_expr(CanonExpr::App(and, left));
+        self.intern_expr(CanonExpr::App(first, right))
+    }
+
+    fn balanced_family_expr(
+        &mut self,
+        and: CanonExprId,
+        leaves: &[CanonExprId],
+    ) -> CanonExprId {
+        if let [leaf] = leaves {
+            return *leaf;
+        }
+        let mid = leaves.len() / 2;
+        let left = self.balanced_family_expr(and, &leaves[..mid]);
+        let right = self.balanced_family_expr(and, &leaves[mid..]);
+        self.family_and(and, left, right)
+    }
 }
 
 impl Default for CanonicalArena {
@@ -2424,6 +2453,8 @@ pub struct NdjsonAuditVerdict {
     pub subject_closure: Vec<ClosureEntry>,
     pub model_closure: Vec<ClosureEntry>,
     pub specification_closure: Vec<ClosureEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub family_claims: Vec<String>,
 }
 
 fn is_non_empty_digits(s: &str) -> bool {
@@ -2482,6 +2513,7 @@ pub fn validate_ndjson_verdict(
     expected_subject: &str,
     expected_specification: &str,
     expected_decl: &str,
+    expected_family_claims: &[String],
     allow_sorry_in_proof: bool,
     require_nanoda: bool,
 ) -> Result<(), Failure> {
@@ -2505,6 +2537,7 @@ pub fn validate_ndjson_verdict(
         || verdict.subject != expected_subject
         || verdict.specification != expected_specification
         || verdict.expected != expected_decl
+        || verdict.family_claims != expected_family_claims
     {
         return Err(Failure::policy(
             "ndjson-comparator",
@@ -2719,6 +2752,7 @@ pub struct StructuralCompareRequest<'a> {
     pub subject_declaration: &'a str,
     pub specification_declaration: &'a str,
     pub allow_sorry_in_proof: bool,
+    pub family_claims: &'a [String],
     /// Root namespace prefixes reserved for `TargetRole::Proof` modules
     /// (for example `"Anneal"`, `"Proof"`, or custom authored proof modules)
     /// that must never appear in `expected_cone`.
@@ -3243,8 +3277,30 @@ pub fn verify_ndjson_structure(
     // 3. Every `expected_cone` constant also present in `proof_full` must be
     // DAG-identical there, and the cone of `expected_declaration` must appear
     // in `proof_full` in full.
+    if !crate::core::inspect::schema::valid_family_claims(req.family_claims)
+        || (!req.family_claims.is_empty()
+            && (req.canonical_root != "Trusted.MirSemantics.CrateTheoremV2"
+                || req.subject_declaration != "Captured.program"))
+    {
+        return Err(Failure::policy(phase, "invalid quantified family claim request"));
+    }
+    let subject_id = arena.intern_dotted_name(req.subject_declaration);
+    let mut subject_roots = Vec::with_capacity(1 + 2 * req.family_claims.len());
+    subject_roots.push(subject_id);
+    for slug in req.family_claims {
+        subject_roots.push(arena.intern_dotted_name(&format!("CapturedFamilies.bodyOf_{slug}")));
+        subject_roots.push(arena.intern_dotted_name(&format!("CapturedFamilies.hyp_{slug}")));
+    }
     let expected_decl_id = arena.intern_dotted_name(req.expected_declaration);
     let expected_bfs = bfs_cone(arena, expected_cone, &[expected_decl_id], "expected_cone")?;
+    for &cid in &subject_roots[1..] {
+        if !expected_bfs.visited.contains(&cid) {
+            return Err(Failure::policy(
+                phase,
+                format!("family input `{}` absent from expected cone", arena.name_str(cid)),
+            ));
+        }
+    }
     for &name_id in &expected_bfs.visited {
         if !proof_full.constants.contains_key(&name_id) {
             return Err(Failure::policy(
@@ -3273,7 +3329,27 @@ pub fn verify_ndjson_structure(
     // Statement-origin isolation on `expected_cone` (with `optParam` default
     // stripping): reject any constant belonging to a `Proof` / `Anneal`
     // namespace or any `TargetRole::Proof` module.
+    let is_generics_model_origin = |arena: &CanonicalArena, cid: CanonNameId| -> bool {
+        let parts = arena.name_parts(cid);
+        let user = CanonicalArena::user_parts(&parts);
+        matches!(user, [NamePart::Str("Anneal"), NamePart::Str("Generics"), ..])
+            && req
+                .target_const_origins
+                .get(&arena.encode_canon_name(cid))
+                .is_some_and(|origin| {
+                    origin.role == TargetOriginRole::Model
+                        && matches!(
+                            origin.module.as_str(),
+                            "Trusted.MirSemantics.Generics.ClaimShape"
+                                | "Trusted.MirSemantics.Generics.SymTy"
+                                | "Trusted.MirSemantics.Generics.ConstSkel"
+                        )
+                })
+    };
     let is_forbidden_expected_const = |arena: &CanonicalArena, cid: CanonNameId| -> bool {
+        if is_generics_model_origin(arena, cid) {
+            return false;
+        }
         let root = arena.user_name_root(cid);
         if req.forbidden_expected_roots.contains(root) {
             return true;
@@ -3436,7 +3512,21 @@ pub fn verify_ndjson_structure(
                     .get(&CanonicalArena::encode_parts(parts))
                     .is_some_and(|o| o.role == TargetOriginRole::Expected)
             };
-            if root == "Captured" {
+            if root == "CapturedFamilies" {
+                if !origin.is_some_and(|o| {
+                    o.role == TargetOriginRole::Capture
+                        && crate::core::inspect::schema::is_family_capture_module(&o.module)
+                }) && !arena.is_generated_eq_helper(cid, ci, &is_capture_parts)
+                {
+                    return Err(Failure::policy(
+                        phase,
+                        format!(
+                            "{label} declares constant `{}` under reserved root `CapturedFamilies` outside family capture modules",
+                            arena.name_str(cid)
+                        ),
+                    ));
+                }
+            } else if root == "Captured" {
                 if !origin.is_some_and(|o| o.role == TargetOriginRole::Capture)
                     && !arena.is_generated_eq_helper(cid, ci, &is_capture_parts)
                 {
@@ -3471,7 +3561,9 @@ pub fn verify_ndjson_structure(
                     ));
                 }
             } else if root == "Anneal" {
-                if origin.is_some() || label != "proof_full" {
+                if !is_generics_model_origin(arena, cid)
+                    && (origin.is_some() || label != "proof_full")
+                {
                     return Err(Failure::policy(
                         phase,
                         format!(
@@ -3583,12 +3675,72 @@ pub fn verify_ndjson_structure(
         }
     }
     let prop_sort = arena.intern_expr(CanonExpr::Sort(arena.zero_level));
-    let canonical_expr = arena.build_canonical_claim_expr(
+    let crate_expr = arena.build_canonical_claim_expr(
         req.canonical_root,
         crate_mk_name,
         req.subject_declaration,
         req.specification_declaration,
     );
+    let canonical_expr = if req.family_claims.is_empty() {
+        crate_expr
+    } else {
+        let model_module = "Trusted.MirSemantics.Generics.ClaimShape";
+        let witness_name = "Anneal.Generics.WitnessedUniversalClaim";
+        let safety_name = "Anneal.Generics.defaultSafetySpec";
+        for name in [witness_name, safety_name] {
+            let cid = arena.intern_dotted_name(name);
+            if !target_origin(arena, cid)
+                .is_some_and(|o| o.role == TargetOriginRole::Model && o.module == model_module)
+                || !expected_cone
+                    .constants
+                    .get(&cid)
+                    .is_some_and(|ci| ci.level_params().is_empty())
+            {
+                return Err(Failure::policy(
+                    phase,
+                    format!("invalid generic model input `{name}`"),
+                ));
+            }
+        }
+        let and_id = arena.intern_dotted_name("And");
+        if !is_sysroot_id(arena, and_id)
+            || !expected_cone
+                .constants
+                .get(&and_id)
+                .is_some_and(|ci| ci.level_params().is_empty())
+        {
+            return Err(Failure::policy(phase, "invalid foundation And constant"));
+        }
+        for &cid in &subject_roots[1..] {
+            let origin_ok = target_origin(arena, cid).is_some_and(|o| {
+                o.role == TargetOriginRole::Capture
+                    && crate::core::inspect::schema::is_family_capture_module(&o.module)
+            });
+            let definition_ok = matches!(
+                expected_cone.constants.get(&cid),
+                Some(CanonConstInfo::Defn { level_params, .. }) if level_params.is_empty()
+            );
+            if !origin_ok || !definition_ok {
+                return Err(Failure::policy(
+                    phase,
+                    format!("invalid family capture input `{}`", arena.name_str(cid)),
+                ));
+            }
+        }
+        let and = arena.family_const("And");
+        let witness = arena.family_const(witness_name);
+        let safety = arena.family_const(safety_name);
+        let mut leaves = Vec::with_capacity(req.family_claims.len());
+        for pair in subject_roots[1..].chunks_exact(2) {
+            let body = arena.intern_expr(CanonExpr::Const(pair[0], Vec::new()));
+            let hyp = arena.intern_expr(CanonExpr::Const(pair[1], Vec::new()));
+            let first = arena.intern_expr(CanonExpr::App(witness, body));
+            let second = arena.intern_expr(CanonExpr::App(first, safety));
+            leaves.push(arena.intern_expr(CanonExpr::App(second, hyp)));
+        }
+        let family_expr = arena.balanced_family_expr(and, &leaves);
+        arena.family_and(and, crate_expr, family_expr)
+    };
     let expected_body = match expected_ci {
         CanonConstInfo::Defn { level_params, ty, value, safety, .. } => {
             if !level_params.is_empty() {
@@ -3925,8 +4077,7 @@ pub fn verify_ndjson_structure(
     };
     let model_roots = reached_roots(TargetOriginRole::Model);
     let spec_report_roots = reached_roots(TargetOriginRole::Specification);
-    let subject_id = arena.intern_dotted_name(req.subject_declaration);
-    let subject_bfs = bfs_cone(arena, expected_cone, &[subject_id], "expected_cone")?;
+    let subject_bfs = bfs_cone(arena, expected_cone, &subject_roots, "expected_cone")?;
     let model_bfs = bfs_cone(arena, expected_cone, &model_roots, "expected_cone")?;
     let spec_report_bfs = bfs_cone(arena, expected_cone, &spec_report_roots, "expected_cone")?;
     let (subject_closure, canon_subject_closure) =
@@ -4300,6 +4451,7 @@ mod tests {
             subject_declaration: "Captured.program",
             specification_declaration: "Spec.specs",
             allow_sorry_in_proof: allow_sorry,
+            family_claims: &[],
             forbidden_expected_roots: BTreeSet::from(["Anneal".to_owned(), "Proof".to_owned()]),
             forbidden_expected_modules: BTreeSet::from(["Proof".to_owned()]),
             sysroot_const_to_module,
@@ -4893,6 +5045,7 @@ mod tests {
             subject_declaration: "Captured.program",
             specification_declaration: "MyCrate.Spec.specs",
             allow_sorry_in_proof: false,
+            family_claims: &[],
             forbidden_expected_roots: BTreeSet::from(["Anneal".to_owned(), "Proof".to_owned()]),
             forbidden_expected_modules: BTreeSet::from(["MyCrate.Proof".to_owned()]),
             sysroot_const_to_module: &sysroot,
@@ -4963,6 +5116,7 @@ mod tests {
                 name: "Spec.specs".to_owned(),
                 module: "Spec".to_owned(),
             }],
+            family_claims: vec![],
         };
         let check = |v: &NdjsonAuditVerdict, allow_sorry: bool, require_nanoda: bool| {
             validate_ndjson_verdict(
@@ -4972,6 +5126,7 @@ mod tests {
                 "Captured.program",
                 "Spec.specs",
                 "Expected.claim",
+                &[],
                 allow_sorry,
                 require_nanoda,
             )

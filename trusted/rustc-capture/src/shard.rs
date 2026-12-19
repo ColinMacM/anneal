@@ -1144,6 +1144,8 @@ mod tests {
             census: Vec::new(),
             selected,
             selected_families: Vec::new(),
+            families_lean_sha256: None,
+            families_shards: Vec::new(),
             unsupported: Vec::new(),
             program: ir::Program::try_new(
                 Scope::Crate { excluded_traits: BTreeSet::new() },

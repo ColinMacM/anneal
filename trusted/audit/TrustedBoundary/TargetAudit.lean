@@ -145,6 +145,52 @@ environment and compiler-override maps) alongside `"canonicalClosures"`
 (canonical `encodeCanonName`-encoded closures and sorry declarations), allowing
 pinned comparator runs to reuse that inventory without spawning a second
 `SpecPreflight` process. -/
+private def validFamilySlug (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | c :: cs =>
+    let alpha := fun x : Char =>
+      ('a' ≤ x && x ≤ 'z') || ('A' ≤ x && x ≤ 'Z') || x == '_'
+    alpha c && cs.all (fun x => alpha x || ('0' ≤ x && x ≤ '9'))
+
+private def familyBodyName (slug : String) : Name :=
+  .str `CapturedFamilies ("bodyOf_" ++ slug)
+
+private def familyHypName (slug : String) : Name :=
+  .str `CapturedFamilies ("hyp_" ++ slug)
+
+private def familyLeaf (slug : String) : Expr :=
+  mkApp3 (mkConst `Anneal.Generics.WitnessedUniversalClaim)
+    (mkConst (familyBodyName slug))
+    (mkConst `Anneal.Generics.defaultSafetySpec)
+    (mkConst (familyHypName slug))
+
+private partial def balancedFamilyClaim
+    (claims : Array String) (lo hi : Nat) : Expr :=
+  if hi - lo ≤ 1 then
+    familyLeaf claims[lo]!
+  else
+    let mid := lo + (hi - lo) / 2
+    mkApp2 (mkConst `And)
+      (balancedFamilyClaim claims lo mid)
+      (balancedFamilyClaim claims mid hi)
+
+private def isGenericsModelModule (m : Name) : Bool :=
+  m == `Trusted.MirSemantics.Generics.ClaimShape ||
+  m == `Trusted.MirSemantics.Generics.SymTy ||
+  m == `Trusted.MirSemantics.Generics.ConstSkel
+
+private def isFamilyCaptureModule (m : Name) : Bool :=
+  if m == `Families then true
+  else
+    match m with
+    | .str pre component =>
+      pre == `Families && component.startsWith "Shard_" &&
+        let digits := (component.drop 6).toString
+        digits.length ≥ 3 && digits.toList.all Char.isDigit &&
+          (digits.length == 3 || !digits.startsWith "0")
+    | _ => false
+
 def targetAuditObligation (sess : SessionState) (j : Json)
     (useSessionCache : Bool := false)
     (defaultAxioms? : Option (Array (String × String)) := none) :
@@ -159,6 +205,17 @@ def targetAuditObligation (sess : SessionState) (j : Json)
   let allowSorryInProof ← match target.getObjVal? "allowSorryInProof" with
     | .error _ => pure false
     | .ok val => IO.ofExcept (fromJson? (α := Bool) val)
+  let familyClaims ← match target.getObjVal? "familyClaims" with
+    | .error _ => pure (#[] : Array String)
+    | .ok val => IO.ofExcept (fromJson? (α := Array String) val)
+  let mut previousFamily : Option String := none
+  for slug in familyClaims do
+    unless validFamilySlug slug do
+      fail s!"invalid family slug {slug}"
+    if let some prev := previousFamily then
+      unless prev < slug do
+        fail "familyClaims must be strictly sorted and unique"
+    previousFamily := some slug
   let includeTargetConsts ← match j.getObjVal? "includeTargetConsts" with
     | .error _ => pure false
     | .ok val => IO.ofExcept (fromJson? (α := Bool) val)
@@ -178,6 +235,12 @@ def targetAuditObligation (sess : SessionState) (j : Json)
     let rawRole ← field (α := String) item "role"
     let some role := TargetRole.parse? rawRole
       | fail s!"unknown target role {rawRole}"
+    if m.getRoot == `Families then
+      unless !familyClaims.isEmpty && role == .capture &&
+          isFamilyCaptureModule m do
+        fail s!"invalid family capture module {m}"
+    if m.getRoot == `CapturedFamilies then
+      fail s!"reserved target module {m}"
     let expectedIsModule ← field (α := Bool) item "isModule"
     let admission ← match item.getObjVal? "admission" with
       | .error _ => pure ModuleAdmission.replayed
@@ -205,6 +268,9 @@ def targetAuditObligation (sess : SessionState) (j : Json)
         | fail s!"missing target artifacts for {m}"
       validateTargetArtifactPreImport m art expectedIsModule
       nonProofTargets := nonProofTargets.push m
+  unless familyClaims.isEmpty do
+    unless roles.get? `Families == some (.source .capture) do
+      fail "missing Families capture module"
   -- Match the sorted `BTreeMap` target order `cargo-anneal` passes to
   -- standalone `SpecPreflight` `"target-consts"`
   -- (`foundation ++ libraries ++ sorted targets`) so realized-theorem ownership
@@ -317,10 +383,15 @@ def targetAuditObligation (sess : SessionState) (j : Json)
         acc.insert pm.moduleName parents
   let isReservedTargetRootForbidden (modName : Name) (targetRole : TargetRole)
       (ci : ConstantInfo) (allowUnimportedProofSparse : Bool := false) : Bool :=
-    let userRoot := (stripRootAndPrivatePrefixes ci.name).getRoot
+    let userName := stripRootAndPrivatePrefixes ci.name
+    let userRoot := userName.getRoot
     let (modBundledDefs, modBundledCongr) :=
       bundledParentsByMod.getD modName ({}, {})
-    if userRoot == `Captured then
+    if userRoot == `CapturedFamilies then
+      !(targetRole == .capture && isFamilyCaptureModule modName) &&
+        !isRealizedOrCompilerHelper env allMatchers isCaptureConst ci
+          allowUnimportedProofSparse
+    else if userRoot == `Captured then
       targetRole != .capture &&
         !isRealizedOrCompilerHelper env allMatchers isCaptureConst ci
           allowUnimportedProofSparse
@@ -330,6 +401,10 @@ def targetAuditObligation (sess : SessionState) (j : Json)
           allowUnimportedProofSparse
     else if userRoot == `Proof then
       targetRole != .proof || isAnnealModuleName modName
+    else if userRoot == `Anneal &&
+        (`Anneal.Generics).isPrefixOf userName &&
+        targetRole == .model && isGenericsModelModule modName then
+      false
     else if userRoot == `Anneal then
       -- `Anneal.*` belongs to bundled theory (`TargetRole::Proof` modules
       -- under `Anneal.*`). An authored module or non-proof module that
@@ -713,11 +788,45 @@ def targetAuditObligation (sess : SessionState) (j : Json)
       fail s!"canonical input has universe parameters {n}"
   let some (_, isEnvelopeRoot) := rootInfo?
     | fail s!"unexpected canonical root {canonicalRoot}"
+  let mut familyRoots : Array Name := #[]
+  unless familyClaims.isEmpty do
+    unless canonicalRoot == `Trusted.MirSemantics.CrateTheoremV2 &&
+        crateCtor == `Trusted.MirSemantics.CrateV2.mk &&
+        subjectName == `Captured.program do
+      fail "quantified families require the Profile v2 crate root"
+    for n in [`Anneal.Generics.WitnessedUniversalClaim,
+        `Anneal.Generics.defaultSafetySpec] do
+      let (m, role) ← provenance n
+      unless role == .source .model &&
+          m == `Trusted.MirSemantics.Generics.ClaimShape do
+        fail s!"incorrect generic model input origin {n}"
+      unless (← lookup n).levelParams.isEmpty do
+        fail s!"generic model input has universe parameters {n}"
+    let (_, andRole) ← provenance `And
+    unless andRole == .foundation do
+      fail "And must originate in the foundation"
+    unless (← lookup `And).levelParams.isEmpty do
+      fail "And has unexpected universe parameters"
+    for slug in familyClaims do
+      for n in [familyBodyName slug, familyHypName slug] do
+        let (m, role) ← provenance n
+        unless role == .source .capture && isFamilyCaptureModule m do
+          fail s!"incorrect family input origin {n}"
+        let ci ← lookup n
+        unless ci.levelParams.isEmpty do
+          fail s!"family input has universe parameters {n}"
+        unless ci matches .defnInfo _ do
+          fail s!"family input is not a definition {n}"
+        familyRoots := familyRoots.push n
   -- Build the proposition directly from authenticated kernel names. Imported
   -- syntax, namespaces and elaborators may change the compiled Expected body;
   -- that convenience definition is therefore checked against this expression.
-  let canonical := mkApp (mkConst canonicalRoot)
+  let crateClaim := mkApp (mkConst canonicalRoot)
     (mkApp2 (mkConst crateCtor) (mkConst subjectName) (mkConst specName))
+  let canonical :=
+    if familyClaims.isEmpty then crateClaim
+    else mkApp2 (mkConst `And) crateClaim
+      (balancedFamilyClaim familyClaims 0 familyClaims.size)
   -- The request cannot widen the logical foundation by listing more axioms.
   -- Checked libraries contribute replayed declarations, not new assumptions.
   let axiomPolicy ← match j.getObjVal? "axioms", defaultAxioms? with
@@ -828,7 +937,8 @@ def targetAuditObligation (sess : SessionState) (j : Json)
   -- Phase 1: Claim and whole-specification closure (strict 3-axiom ceiling,
   -- zero `sorryAx`, non-opaque specs, no direct `Lean.Syntax` edges).
   let claimRoots := [
-    expectedName, canonicalRoot, crateCtor, subjectName, specName]
+    expectedName, canonicalRoot, crateCtor, subjectName, specName] ++
+    familyRoots.toList
   let phase1State ← runTargetClosurePhase lookup provenance axiomPolicy
     libraryInventories libraryExports true allowSorryInProof {}
     (claimRoots ++ specAllConsts ++ specAltDeps) {}
@@ -1111,6 +1221,9 @@ def targetAuditObligation (sess : SessionState) (j : Json)
     fail "canonical root application must have type Prop"
   let some expectedBody := expectedInfo.value? true
     | fail "Expected has no stored body"
+  unless familyClaims.isEmpty do
+    unless expectedBody == canonical do
+      fail "compiled Expected body differs structurally from quantified family claim"
   requireKernelEquality "compiled Expected comparison"
     "compiled Expected body differs from the canonical root"
     (Kernel.isDefEq checkedEnv {} expectedBody canonical)
@@ -1203,10 +1316,17 @@ def targetAuditObligation (sess : SessionState) (j : Json)
               fail (s!"non-model target module {m.module} cannot export " ++
                 s!"alias {aliasName} in Trusted namespace")
             let badAliasReserved :=
-              if aliasRoot == `Captured then targetRole != TargetRole.capture
+              if aliasRoot == `CapturedFamilies then
+                targetRole != TargetRole.capture || !isFamilyCaptureModule m.module
+              else if aliasRoot == `Captured then targetRole != TargetRole.capture
               else if aliasRoot == `Expected then targetRole != TargetRole.expected
               else if aliasRoot == `Proof then
                 targetRole != TargetRole.proof || isAnnealModuleName m.module
+              else if aliasRoot == `Anneal &&
+                  (`Anneal.Generics).isPrefixOf aliasUser &&
+                  targetRole == TargetRole.model &&
+                  isGenericsModelModule m.module then
+                false
               else if aliasRoot == `Anneal then
                 targetRole != TargetRole.proof || !isAnnealModuleName m.module
               else reservedKernelRoots.contains aliasRoot
@@ -1271,8 +1391,8 @@ def targetAuditObligation (sess : SessionState) (j : Json)
   -- helpers or every imported module. `logicalEdges` follows stored values:
   -- Lean's value? "Returns the value of a definition."
   -- https://github.com/leanprover/lean4/blob/5045d0056413266e57c625dcd7c365b10e377c52/src/Lean/Declaration.lean#L479-L488
-  let (_, subjectClosure) ← closure lookup provenance axiomPolicy [subjectName]
-    (edgesOf := logicalEdges)
+  let (_, subjectClosure) ← closure lookup provenance axiomPolicy
+    (subjectName :: familyRoots.toList) (edgesOf := logicalEdges)
   let (_, modelClosure) ← closure lookup provenance axiomPolicy modelRoots
     (edgesOf := logicalEdges)
   let (_, specClosure) ← closure lookup provenance axiomPolicy specRoots
@@ -1341,7 +1461,11 @@ def targetAuditObligation (sess : SessionState) (j : Json)
       ]
     else
       pure []
-  return (.ok (Json.mkObj (baseFields ++ envFields ++ targetConstsField)),
+  let familyFields :=
+    if familyClaims.isEmpty then []
+    else [("familyClaims", toJson familyClaims)]
+  return (.ok (Json.mkObj
+    (baseFields ++ familyFields ++ envFields ++ targetConstsField)),
     nextSess)
 
 /-- Execute Phase 4 (`"target-audit"`) as a single-obligation session with

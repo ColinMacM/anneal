@@ -93,7 +93,7 @@ impl Publication {
 
     #[cfg(test)]
     pub(crate) fn publish(self, json: &[u8], lean: &[u8]) -> io::Result<PathBuf> {
-        self.publish_with_options(json, lean, None, None, None)
+        self.publish_with_options(json, lean, None, None, None, &[])
     }
 
     pub(crate) fn publish_with_options(
@@ -103,6 +103,7 @@ impl Publication {
         sharded: Option<ShardedPublication<'_>>,
         ffi_exports_json: Option<&[u8]>,
         families_lean: Option<&[u8]>,
+        families_shards: &[(usize, String)],
     ) -> io::Result<PathBuf> {
         let art = self.artifact_dir();
         fs::write(art.join("capture.json"), json)?;
@@ -112,6 +113,16 @@ impl Publication {
         }
         if let Some(families) = families_lean {
             fs::write(art.join("Families.lean"), families)?;
+        }
+        if !families_shards.is_empty() {
+            let families_subdir = art.join("Families");
+            fs::create_dir(&families_subdir)?;
+            for (shard_idx, shard_lean) in families_shards {
+                fs::write(
+                    families_subdir.join(format!("Shard_{shard_idx:03}.lean")),
+                    shard_lean.as_bytes(),
+                )?;
+            }
         }
         if let Some(sharded) = sharded {
             fs::write(art.join("capture_shards.json"), sharded.shards_json)?;

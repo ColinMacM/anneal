@@ -29,8 +29,8 @@ pub use rvalues::{
 pub(crate) use rvalues::is_coerce_shared_struct_pair_v2;
 pub use serialize::{
     CensusItem, Compiler, Configuration, CrateType, DriverIdentity, DriverLinkage, ExcludedTrait,
-    Instantiation, Manifest, PanicStrategy, Program, Scope, SelectedBody, SelectedFamily,
-    SourceFile, StdlibCrate,
+    FamilyShardEntry, Instantiation, Manifest, PanicStrategy, Program, Scope, SelectedBody,
+    SelectedFamily, SourceFile, StdlibCrate,
     Unsupported,
 };
 pub use terminators::{

@@ -815,6 +815,7 @@ fn rejects_spec_preflight_and_target_audit_admission_and_namespace_violations() 
             subject_declaration: "Captured.program".into(),
             specification_declaration: "Spec.specs".into(),
             allow_sorry_in_proof: false,
+            family_claims: Vec::new(),
             bindings: TargetBindings {
                 request_sha256: h.clone(),
                 capture_sha256: h.clone(),

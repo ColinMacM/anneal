@@ -221,6 +221,7 @@ def Expected.claim : Prop :=
             subject_declaration: "Captured.program".to_owned(),
             specification_declaration: "Spec.specs".to_owned(),
             allow_sorry_in_proof: false,
+            family_claims: Vec::new(),
             bindings: TargetBindings {
                 request_sha256: "a".repeat(64),
                 capture_sha256: "b".repeat(64),
@@ -1375,6 +1376,7 @@ end Proof
         subject_declaration: "Captured.program".to_owned(),
         specification_declaration: "Spec.specs".to_owned(),
         allow_sorry_in_proof: false,
+        family_claims: Vec::new(),
         bindings: TargetBindings {
             request_sha256: "a".repeat(64),
             capture_sha256: "b".repeat(64),
@@ -1652,6 +1654,7 @@ end Proof
         subject_declaration: "Captured.program".to_owned(),
         specification_declaration: "Spec.specs".to_owned(),
         allow_sorry_in_proof: false,
+        family_claims: Vec::new(),
         bindings: TargetBindings {
             request_sha256: "a".repeat(64),
             capture_sha256: "b".repeat(64),

@@ -204,6 +204,7 @@ fn balances_large_captured_lists_through_lean_and_target_audit() {
                 specification_manifest_sha256: h,
             },
             allow_sorry_in_proof: false,
+            family_claims: Vec::new(),
         };
 
         let mut checker = Checker::new(&bundle_root, Some(&tools.lean)).unwrap();
