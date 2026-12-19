@@ -553,13 +553,12 @@ pub fn try_emit_lean_family(out: &mut String, slug: &str, body: &FamilyBody) -> 
     for callee in &body.schema.callees {
         let id_expr = format!("(a.callees[{}]?.getD (0 : Trusted.MirAst.DefId))", callee.slot);
         match &callee.kind {
-            CalleeSlotKind::Closed { expected_identity } => {
+            CalleeSlotKind::Closed { expected_identity, param_tys, ret_ty } => {
                 let escaped = escape_lean_string(expected_identity);
+                let params_expr = try_balanced_list(param_tys, render_family_ty)?;
+                let ret_expr = render_family_ty(ret_ty)?;
                 conjuncts.push(format!(
-                    "(∃ calleeBody : Trusted.MirAst.Body, \
-                      Trusted.MirSemantics.getElem? p.bodies {id_expr} = some calleeBody ∧ \
-                      calleeBody.identity = {escaped} ∧ \
-                      Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true)"
+                    "Anneal.Generics.ClosedCalleeLinkedV2 p {id_expr} {escaped} {params_expr} {ret_expr}"
                 ));
             }
             CalleeSlotKind::OpenFamily { callee_slug, callee_args } => {
@@ -592,7 +591,8 @@ pub fn try_emit_lean_family(out: &mut String, slug: &str, body: &FamilyBody) -> 
                       hyp_{safe_callee_slug} p calleeArgs ∧ \
                       Trusted.MirSemantics.getElem? p.bodies {id_expr} = \
                         some (bodyOf_{safe_callee_slug} calleeArgs) ∧ \
-                      Trusted.MirSemantics.bodyCallAdmittedV2 (bodyOf_{safe_callee_slug} calleeArgs) = true)"
+                      Trusted.MirSemantics.bodyCallAdmittedV2 (bodyOf_{safe_callee_slug} calleeArgs) = true ∧ \
+                      Anneal.Generics.BodySafeV2 p {id_expr} (bodyOf_{safe_callee_slug} calleeArgs) (fun _ => True))"
                 ));
             }
             CalleeSlotKind::TraitMethod { param_tys, ret_ty, .. } => {

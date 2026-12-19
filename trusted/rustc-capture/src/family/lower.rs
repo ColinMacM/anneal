@@ -2529,10 +2529,20 @@ impl<'tcx> LoweringCtx<'tcx> {
                                 if !self.closed_local_callees.contains(&closure_local) {
                                     self.closed_local_callees.push(closure_local);
                                 }
+                                let env_ty = self.lower_ty(args[0].node.ty(local_decls, self.tcx))?;
+                                let ret_ty =
+                                    self.lower_ty(destination.ty(local_decls, self.tcx).ty)?;
+                                let mut param_tys = Vec::with_capacity(1 + plan.arg_tys.len());
+                                param_tys.push(env_ty);
+                                param_tys.extend(plan.arg_tys.iter().cloned());
                                 let expected_identity = format!("rust-path-v1::{closure_path}");
                                 (
                                     CalleeDedupeKey::Closed(expected_identity.clone()),
-                                    CalleeSlotKind::Closed { expected_identity },
+                                    CalleeSlotKind::Closed {
+                                        expected_identity,
+                                        param_tys,
+                                        ret_ty,
+                                    },
                                 )
                             } else {
                                 let gens = self.tcx.generics_of(closure_def);
@@ -2909,10 +2919,15 @@ impl<'tcx> LoweringCtx<'tcx> {
                     if !self.closed_local_callees.contains(&callee_local) {
                         self.closed_local_callees.push(callee_local);
                     }
+                    let mut param_tys = Vec::with_capacity(callee_sig.inputs().len());
+                    for &input_ty in callee_sig.inputs() {
+                        param_tys.push(self.lower_ty(input_ty)?);
+                    }
+                    let ret_ty = self.lower_ty(callee_sig.output())?;
                     let expected_identity = format!("rust-path-v1::{path}");
                     (
                         CalleeDedupeKey::Closed(expected_identity.clone()),
-                        CalleeSlotKind::Closed { expected_identity },
+                        CalleeSlotKind::Closed { expected_identity, param_tys, ret_ty },
                     )
                 } else if !fn_args.has_non_region_param() {
                     let inst = crate::mono::resolve_concrete_instance(
@@ -2951,11 +2966,16 @@ impl<'tcx> LoweringCtx<'tcx> {
                     if !self.closed_instance_callees.contains(&inst) {
                         self.closed_instance_callees.push(inst);
                     }
+                    let mut param_tys = Vec::with_capacity(callee_sig.inputs().len());
+                    for &input_ty in callee_sig.inputs() {
+                        param_tys.push(self.lower_ty(input_ty)?);
+                    }
+                    let ret_ty = self.lower_ty(callee_sig.output())?;
                     let expected_identity =
                         format!("rust-path-v1::{}", instance_path(self.tcx, inst));
                     (
                         CalleeDedupeKey::Closed(expected_identity.clone()),
-                        CalleeSlotKind::Closed { expected_identity },
+                        CalleeSlotKind::Closed { expected_identity, param_tys, ret_ty },
                     )
                 } else {
                     if let Some((shadow_local, shadow_name)) =
@@ -3007,7 +3027,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                 {
                     *slot
                 } else {
-                    if let CalleeSlotKind::Closed { expected_identity } = &slot_kind
+                    if let CalleeSlotKind::Closed { expected_identity, .. } = &slot_kind
                         && let Some(&prev_local) = self.callee_identity_owner.get(expected_identity)
                         && prev_local != callee_local
                     {
@@ -3017,7 +3037,7 @@ impl<'tcx> LoweringCtx<'tcx> {
                         ));
                     }
                     let slot = self.callees.len();
-                    if let CalleeSlotKind::Closed { expected_identity } = &slot_kind {
+                    if let CalleeSlotKind::Closed { expected_identity, .. } = &slot_kind {
                         self.callee_identity_owner.insert(expected_identity.clone(), callee_local);
                     }
                     self.callee_dedupe.push((dedupe_key, slot));
@@ -3092,10 +3112,15 @@ impl<'tcx> LoweringCtx<'tcx> {
             if !self.closed_instance_callees.contains(&inst) {
                 self.closed_instance_callees.push(inst);
             }
+            let ret_ty = self.lower_ty(destination.ty(local_decls, self.tcx).ty)?;
+            let mut param_tys = Vec::with_capacity(args.len());
+            for arg in args.iter() {
+                param_tys.push(self.lower_ty(arg.node.ty(local_decls, self.tcx))?);
+            }
             let expected_identity = format!("rust-path-v1::{}", instance_path(self.tcx, inst));
             (
                 CalleeDedupeKey::Closed(expected_identity.clone()),
-                CalleeSlotKind::Closed { expected_identity },
+                CalleeSlotKind::Closed { expected_identity, param_tys, ret_ty },
             )
         } else {
             let combinator_args = self.lower_generic_args(callee_did, fn_args, &core_path)?;
@@ -5769,7 +5794,7 @@ pub fn extract_closed_gen_args<'tcx>(
     let mut seen_callee_body_indices: BTreeMap<usize, String> = BTreeMap::new();
     for slot in &family.schema.callees {
         let expected_identity = match &slot.kind {
-            CalleeSlotKind::Closed { expected_identity } => {
+            CalleeSlotKind::Closed { expected_identity, .. } => {
                 if let Ok(callee_local) = find_unique_local_callable_by_path(tcx, &slot.def_path) {
                     check_local_def_not_shadowing_external_crate(
                         tcx,
@@ -7781,7 +7806,10 @@ fn family_uses_param_nested(family: &FamilyBody, slot: usize) -> bool {
         return true;
     }
     if family.schema.callees.iter().any(|callee| match &callee.kind {
-        CalleeSlotKind::Closed { .. } => false,
+        CalleeSlotKind::Closed { param_tys, ret_ty, .. } => {
+            param_tys.iter().any(|t| family_ty_mentions_param_nested(t, slot))
+                || family_ty_mentions_param_nested(ret_ty, slot)
+        }
         CalleeSlotKind::OpenFamily { callee_args, .. } => {
             generic_args_mention_param(callee_args, slot)
         }
@@ -7962,7 +7990,12 @@ fn visit_concrete_tys_in_family_body<'a>(
     }
     for callee in &body.schema.callees {
         match &callee.kind {
-            CalleeSlotKind::Closed { .. } => {}
+            CalleeSlotKind::Closed { param_tys, ret_ty, .. } => {
+                for pty in param_tys {
+                    visit_concrete_tys_in_family_ty(pty, f)?;
+                }
+                visit_concrete_tys_in_family_ty(ret_ty, f)?;
+            }
             CalleeSlotKind::OpenFamily { callee_args, .. } => {
                 visit_concrete_tys_in_family_generic_args(callee_args, f)?;
             }

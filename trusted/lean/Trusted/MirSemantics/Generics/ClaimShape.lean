@@ -308,10 +308,30 @@ theorem canary_contradictory_hyp_not_witnessed (family : BodyFamily) :
       | intro _ h3 =>
         exact h3.2.2
 
+/-- `HypClass.programLink` obligation for a closed monomorphic callee slot in
+`GenArgs.callees`: binds `calleeId` to a safe `extern "Rust"`, Profile v2
+call-admitted, verified-safe `Body` in `p.bodies` matching `expectedIdentity`,
+return local (`locals[0] = some retTy`), and parameter locals
+(`locals[1..=argumentCount] = paramTys`). -/
+def ClosedCalleeLinkedV2 (p : Program) (calleeId : DefId)
+    (expectedIdentity : String)
+    (paramTys : List MirTy) (retTy : MirTy) : Prop :=
+  ∃ calleeBody : Body,
+    Trusted.MirSemantics.getElem? p.bodies calleeId = some calleeBody ∧
+    calleeBody.identity = expectedIdentity ∧
+    calleeBody.isUnsafe = false ∧
+    calleeBody.abi = AbiKind.rust ∧
+    calleeBody.argumentCount = paramTys.length ∧
+    Trusted.MirSemantics.getElem? calleeBody.locals 0 = some retTy ∧
+    (calleeBody.locals.drop 1).take calleeBody.argumentCount = paramTys ∧
+    Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true ∧
+    BodySafeV2 p calleeId calleeBody (fun _ => True)
+
 /-- `HypClass.programLink` obligation for an open safe trait-method callee slot
 in `GenArgs.callees`: binds `calleeId` to a safe `extern "Rust"`, Profile v2
-call-admitted `Body` in `p.bodies` whose return local (`locals[0]`) and
-parameter locals (`locals[1..=argumentCount]`) match `(retTy, paramTys)`. -/
+call-admitted, verified-safe `Body` in `p.bodies` whose return local
+(`locals[0]`) and parameter locals (`locals[1..=argumentCount]`) match
+`(retTy, paramTys)`. -/
 def TraitCalleeLinkedV2 (p : Program) (calleeId : DefId)
     (paramTys : List MirTy) (retTy : MirTy) : Prop :=
   ∃ calleeBody : Body,
@@ -321,7 +341,8 @@ def TraitCalleeLinkedV2 (p : Program) (calleeId : DefId)
     calleeBody.argumentCount = paramTys.length ∧
     Trusted.MirSemantics.getElem? calleeBody.locals 0 = some retTy ∧
     (calleeBody.locals.drop 1).take calleeBody.argumentCount = paramTys ∧
-    Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true
+    Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true ∧
+    BodySafeV2 p calleeId calleeBody (fun _ => True)
 
 /-- Every body linked by `TraitCalleeLinkedV2` has an admitted Profile v2 ABI
 and passes `bodyCallAdmittedV2`. -/
@@ -334,7 +355,7 @@ theorem traitCalleeLinkedV2_abi_admitted {p : Program} {cid : DefId}
       Trusted.MirSemantics.bodyCallAdmittedV2 calleeBody = true := by
   cases h with
   | intro b hb =>
-    refine ⟨b, hb.1, ?_, hb.2.2.2.2.2.2⟩
+    refine ⟨b, hb.1, ?_, hb.2.2.2.2.2.2.1⟩
     rw [hb.2.2.1]
     rfl
 
@@ -352,6 +373,40 @@ theorem canary_traitCalleeLinkedV2_rejects_unsafe
     have hFalse : b'.isUnsafe = false := hb'.2.1
     rw [hEq, hUnsafe] at hFalse
     nomatch hFalse
+
+/-- Negative canary: a closed callee whose arity disagrees with `paramTys`
+cannot satisfy `ClosedCalleeLinkedV2` (blocks `PointLink`-style signature
+spoofing). -/
+theorem canary_closedCalleeLinkedV2_rejects_wrong_arity
+    {p : Program} {cid : DefId} {b : Body} {expectedId : String}
+    {paramTys : List MirTy} {retTy : MirTy}
+    (hAt : Trusted.MirSemantics.getElem? p.bodies cid = some b)
+    (hNe : b.argumentCount ≠ paramTys.length) :
+    ¬ ClosedCalleeLinkedV2 p cid expectedId paramTys retTy := by
+  intro h
+  cases h with
+  | intro b' hb' =>
+    have hEq : b' = b := Option.some.inj (Eq.trans hb'.1.symm hAt)
+    have hArity : b'.argumentCount = paramTys.length := hb'.2.2.2.2.1
+    rw [hEq] at hArity
+    exact hNe hArity
+
+/-- Negative canary: a trait callee that fails `BodySafeV2` (e.g. a reachable
+`unreachable` terminator) cannot satisfy `TraitCalleeLinkedV2` (blocks
+`BoundsLink`-style faulting-body spoofing). -/
+theorem canary_traitCalleeLinkedV2_rejects_unsafe_body
+    {p : Program} {cid : DefId} {b : Body}
+    {paramTys : List MirTy} {retTy : MirTy}
+    (hAt : Trusted.MirSemantics.getElem? p.bodies cid = some b)
+    (hNotSafe : ¬ BodySafeV2 p cid b (fun _ => True)) :
+    ¬ TraitCalleeLinkedV2 p cid paramTys retTy := by
+  intro h
+  cases h with
+  | intro b' hb' =>
+    have hEq : b' = b := Option.some.inj (Eq.trans hb'.1.symm hAt)
+    have hSafe : BodySafeV2 p cid b' (fun _ => True) := hb'.2.2.2.2.2.2.2
+    rw [hEq] at hSafe
+    exact hNotSafe hSafe
 
 /-- Negative canary: an instance-scoped claim over `[u32]` cannot be cited at
 `u64`. -/

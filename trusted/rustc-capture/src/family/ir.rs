@@ -229,7 +229,11 @@ pub struct FamilyEnumLayoutVal {
 pub enum CalleeSlotKind {
     /// Non-generic crate-local function or closed concrete instantiation
     /// (e.g. `math::dot::<4>`, `math::normalize::<3>`).
-    Closed { expected_identity: String },
+    Closed {
+        expected_identity: String,
+        param_tys: Vec<FamilyTy>,
+        ret_ty: FamilyTy,
+    },
     /// Open call to another crate-local generic family
     /// (e.g. `compose::<A, B, C>`, `rotate_pair::<M, N>`).
     OpenFamily {
